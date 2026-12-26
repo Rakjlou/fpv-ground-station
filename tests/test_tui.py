@@ -1574,3 +1574,41 @@ def test_failed_flash_erase_never_says_safe_to_unplug(rig, monkeypatch):
     for _ in range(5):
         rig.poll()
     assert s.drone.lamp == "ready"
+
+
+@pytest.mark.parametrize("phase, detail", [
+    (importer.Phase.SAFE, "Safe to remove"), (importer.Phase.EJECT_REQUIRED, "Eject it before removing it")])
+def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch, phase, detail):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    release = Event()
+
+    def commit(cfg, clips, dump, *, status, **options):
+        for device, step in ((importer.Device.CARD, importer.Phase.ERASING), (importer.Device.CARD, phase),
+                             (importer.Device.DRONE, importer.Phase.ERASING)):
+            status(device, step)
+        assert release.wait(TIMEOUT)
+        return rig.commit(cfg, clips, dump, status=status, **options)
+
+    monkeypatch.setattr(importer, "commit_import", commit)
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await until_importable(pilot, app, s)
+            await pilot.press("g")
+            try:
+                await until(pilot, lambda: "Erasing" in str(app.painted.get("drone-state")))
+                assert "Imported" in str(app.painted["card-state"]) and app.painted["card-detail"] == detail
+                if phase == importer.Phase.SAFE:  # the ejected card leaves the system during the erase
+                    monkeypatch.setattr("fpv_uploader.tui.station._mount_stamp", lambda root: None)
+                    rig.card = None
+                    rig.time += 1
+                    await until(pilot, lambda: s.card_root is None)
+                    await pilot.pause()
+                    assert "Imported" in str(app.painted["card-state"])
+            finally:
+                release.set()
+
+    asyncio.run(drive())

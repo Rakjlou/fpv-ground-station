@@ -804,6 +804,11 @@ class FpvUploaderApp(App[None]):
         spin = False
         if lane.phase == Phase.ERASING:
             state, color, fraction = "Erasing", RED, 1
+        elif committing and lane.phase in (Phase.SAFE, Phase.EJECT_REQUIRED):
+            # This device is done, even if the import still works on the other one.
+            state, color, fraction = "Imported", GREEN, 1
+            detail = ("Eject it before removing it" if lane.phase == Phase.EJECT_REQUIRED else
+                      "Safe to remove" if card else "Safe to unplug")
         elif ejecting or committing:
             state, color, spin = ("Ejecting…" if ejecting else "Importing…"), AMBER, True
         elif active and lane.cancelled.is_set() and live:
