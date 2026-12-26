@@ -44,11 +44,10 @@ SelectCurrent { border: none; padding: 0; }
 Select:focus SelectCurrent { border: none; text-style: bold; color: $accent; }
 TextArea { height: 5; scrollbar-size: 1 1; }
 TextArea:focus { padding-right: 1; }
-Readout { height: auto; margin: 0 0 1 0; }
 #preview-image { content-align: center middle; }
 #preview-image { height: 14; margin-top: 1; }
 #timeline { height: 3; }
-#lanes, #timeline, #pipeline { text-wrap: nowrap; text-overflow: ellipsis; }
+#timeline, #pipeline { text-wrap: nowrap; text-overflow: ellipsis; }
 #description { height: 1fr; min-height: 3; }
 #help-dialog, #confirm-dialog, #templates-dialog {
     background: $surface; border-top: solid $accent; padding: 1 2;
@@ -68,14 +67,23 @@ SyncScope { height: 1fr; text-wrap: nowrap; overflow: hidden; }
 .-narrow .left { margin-right: 1; }
 .-narrow #actions { padding: 0 1; }
 #template-sample { height: 5; scrollbar-size: 1 1; }
-.importing-idle #view { padding: 0; align: center middle; }
+.import-stage #view { padding: 0; align: center middle; }
 #import-layout { height: auto; width: 80; max-width: 100%; align: center middle; }
-#sources { height: 12; width: 100%; padding: 0 8; }
+#sources { height: auto; width: 100%; }
 .source { width: 1fr; height: auto; }
-.icon { height: 9; content-align: center middle; }
-.source-info { height: 2; margin-top: 1; text-align: center; }
-#sources.multiple { height: 3; }
+.source-icon { width: 100%; height: auto; align-horizontal: center; }
+.icon { width: 18; height: 1; text-align: center; }
+#sources.sprite .icon { width: 22; height: 10; }
+#sources.ring .icon { width: 34; height: 17; }
+.source-info, #import-result { height: 1; text-align: center; text-wrap: nowrap; text-overflow: ellipsis; }
+.source-action, #import-outcome { width: 100%; height: 1; align-horizontal: center; }
+#import-result { width: auto; max-width: 100%; }
+#import-outcome Button { margin-left: 1; }
 #import-options, #render-options, #publish-options { height: 1; align-horizontal: center; margin: 1 0; }
+#import-options { margin: 0; }
+#import-layout #clips { margin-top: 1; }
+.source-action .source-info { width: auto; }
+#eject { margin-left: 1; }
 #import-options Checkbox, #render-options Checkbox { margin: 0 1; padding: 0 1; background: $panel; }
 #default-panels { width: 18; }
 #publish-options { margin-top: 0; }

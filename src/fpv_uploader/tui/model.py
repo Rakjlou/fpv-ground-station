@@ -50,7 +50,6 @@ class Device:
     identity: str = ""
     detail: str = ""
     lamp: str = "absent"
-    phase: Phase | None = None
     short_detail: str = ""
 
 
@@ -61,6 +60,7 @@ class Clip:
     seconds: float | None = None
     imported: bool = False
     selected: bool = True
+    stamp: tuple[int, int, int, int] | None = None
 
     @property
     def name(self):
@@ -91,6 +91,10 @@ class Lane:
     device: ImportDevice
     phase: Phase = Phase.WAITING
     meter: Meter = field(default_factory=Meter)
+    stopped: bool = False
+    error: str = ""
+    cancelled: Event = field(default_factory=Event)
+    clip: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -100,21 +104,20 @@ class ImportPlan:
     port: str | None
     erase: bool
     erase_flash: bool
+    flash_size: int
+    card_epoch: int
 
 
 @dataclass
 class ImportJob:
     plan: ImportPlan
     auto_render: bool
-    lanes: dict[ImportDevice, Lane]
+    automatic: bool = False
     cancelled: Event = field(default_factory=Event)
     done: bool = False
     error: str = ""
+    result: str = ""
     folders: tuple[Path, ...] = ()
-
-    @property
-    def percent(self):
-        return min((p for lane in self.lanes.values() if (p := lane.meter.percent) is not None), default=None)
 
 
 @dataclass

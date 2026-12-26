@@ -23,27 +23,17 @@ from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT
 from ..console import format_clock
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
-from .icons import CARD, DRONE, sprite
+from .icons import CARD, DRONE, PAUSE, PLAY, RETRY, RING_COLUMNS, RING_ROWS, ring, sprite
 from .model import ALL_CLIPS, PANELS, VISIBILITIES, Status, Templates, metadata_error
 from .scope import SyncReplay, SyncScope, playback
 from .preview import RenderPreview
 from .station import EVENT_LIMIT, Station
 from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SURFACE,
-                      Checkbox, Readout, Rows, Thumbnail, checked, gauge, timeline)
+                      Checkbox, Rows, SyncControl, Thumbnail, checked, gauge, timeline)
 
 STAGES = ("Import", "Render", "Publish")  # the first letter of each name is its key
 DEVICE_NAMES = {ImportDevice.CARD: "SD CARD", ImportDevice.DRONE: "DRONE"}
-PHASE_NAMES = {
-    Phase.WAITING: "Waiting",
-    Phase.COPYING: "Copy",
-    Phase.VERIFYING: "Verify",
-    Phase.VERIFIED: "Verified",
-    Phase.ERASING: "Erase",
-    Phase.SAFE: "Safe to unplug",
-    Phase.EJECT_REQUIRED: "Eject in the operating system",
-}
-DRONE_PHASE_NAMES = {Phase.COPYING: "Download", Phase.VERIFYING: "Decode check"}
-PHASE_COLORS = {Phase.ERASING: RED, Phase.VERIFIED: GREEN, Phase.SAFE: GREEN}
+SYNC_SYMBOLS = {"pause": PAUSE, "resume": PLAY, "retry": RETRY}
 FIELDS = (Input, TextArea)
 GO_GUARD_SECONDS = .6
 
@@ -75,29 +65,21 @@ def split(left, right, id=None):
                       id=id, classes="split")
 
 
-def phase_name(device, phase):
-    return DRONE_PHASE_NAMES.get(phase, PHASE_NAMES[phase]) if device == ImportDevice.DRONE else PHASE_NAMES[phase]
-
-
 def import_caption(station, plan):
-    retrying = station.retrying_import
     if station.config_error:
         return "CHECK CONFIGURATION"
-    if not plan.card:
-        return "INSERT THE DVR CARD"
-    if not station.card_loaded:
-        return "CHECKING CARD CLIPS"
     if not plan.clips:
-        return "NO CLIPS LEFT TO RETRY" if retrying else "SELECT CARD CLIPS"
-    verb = "RETRY" if retrying else "IMPORT"
+        if not plan.card:
+            return "INSERT THE DVR CARD"
+        return "SELECT CARD CLIPS" if station.card_loaded else "CHECKING CARD CLIPS"
     count = len(plan.clips)
-    data = "+ BLACKBOX" if plan.port else "WITHOUT BLACKBOX"
-    if not plan.erase:
-        result = "KEEP ORIGINALS"
-    else:
-        flash = " + FLASH" if plan.erase_flash else " · KEEP FLASH" if plan.port else ""
+    data = "+ BLACKBOX" if plan.flash_size else "WITHOUT BLACKBOX"
+    if plan.erase:
+        flash = " + FLASH" if plan.erase_flash else " · KEEP FLASH" if plan.flash_size else ""
         result = "ERASE COPIED CLIPS" + flash
-    return f"{verb} {count} {'CLIP' if count == 1 else 'CLIPS'} {data}\n{result}"
+    else:
+        result = "ERASE FLASH · KEEP CLIPS" if plan.erase_flash else "KEEP ORIGINALS"
+    return f"IMPORT {count} {'CLIP' if count == 1 else 'CLIPS'} {data}\n{result}"
 
 
 class Confirm(ModalScreen[bool]):
@@ -265,6 +247,7 @@ class FpvUploaderApp(App[None]):
         self.handoff = None
         self.go_guard = 0.0
         self.body_key = None
+        self.focus_import = True
 
     def compose(self):
         with Horizontal(id="stages"):
@@ -385,12 +368,7 @@ class FpvUploaderApp(App[None]):
     def layout_key(self):
         s = self.station
         if self.stage == 1:
-            j = s.import_job
-            if j:
-                return (1, id(j), j.done)
-            return (1, tuple((c.path, c.imported) for c in s.clips), s.drone.lamp, s.flash,
-                    s.drone.detail, s.card.detail, s.card_loaded, s.erase, s.config_error, s.auto, bool(s.cfg),
-                    "card" in s.working, "probe" in s.working)
+            return (1,)
         if self.stage == 2:
             if self.linking:
                 return (2, "link", id(s.links), s.link_error, "link" in s.working)
@@ -424,7 +402,8 @@ class FpvUploaderApp(App[None]):
         if key != self.body_key:
             self.body_key = key
             view = self.query_one("#view")
-            self.screen.set_class(self.stage == 1 and not s.import_job, "importing-idle")
+            self.screen.set_class(self.stage == 1, "import-stage")
+            self.focus_import = self.stage == 1
             old = self.query_one_optional(Rows)
             old_row = old.cursor_row if old else 0
             old_id = old.id if old else None
@@ -471,15 +450,15 @@ class FpvUploaderApp(App[None]):
     def device_lamp(self, name, device):
         s = self.station
         if device is s.drone:
-            working = "probe" in s.working or bool(s.drone.short_detail)
+            working = "probe" in s.working or s.syncing(ImportDevice.DRONE) or bool(s.drone.short_detail)
             online = bool(s.port)
         elif device is s.card:
-            working = "card" in s.working
+            working = bool(s.working.keys() & {"card", "eject"}) or s.syncing(ImportDevice.CARD)
             online = bool(s.card_root)
         else:
             working = bool(s.working.keys() & {"account", "publish", "preview"})
             online = s.authorized
-        if working or device.lamp == "busy" or device.phase == Phase.EJECT_REQUIRED:
+        if working or device.lamp == "busy" or (device is s.card and device.lamp == "attention"):
             symbol, color = "◆", AMBER
         elif online and device.lamp in ("ready", "safe"):
             symbol, color = "●", GREEN
@@ -498,7 +477,7 @@ class FpvUploaderApp(App[None]):
             auto.label = label
         auto.set_class(s.auto, "on")
         auto.disabled = not self.can_toggle_auto()
-        counts = (len(s.plan.clips) if not s.import_job else 0, len(self.render_queue), len(self.publish_records))
+        counts = (len(s.plan.clips) if not s.importing else 0, len(self.render_queue), len(self.publish_records))
         for index, (name, count) in enumerate(zip(STAGES, counts), 1):
             tab = self.query_one(f"#stage-{index}", Button)
             label = f"{name[0].lower()}  {name}" + (f" {count}" if count else "")
@@ -514,7 +493,6 @@ class FpvUploaderApp(App[None]):
     async def action_auto(self):
         if self.can_toggle_auto():
             self.station.set_auto(not self.station.auto)
-            self.body_key = None
             self.leave_flow()
             if self.station.auto:
                 self.stage = 1
@@ -524,58 +502,43 @@ class FpvUploaderApp(App[None]):
         return (self.import_view, self.render_view, self.publish_view)[self.stage - 1]()
 
     def import_view(self):
-        s, j = self.station, self.station.import_job
-        if j:
-            yield Readout(id="readout")
-            if j.done:
-                if j.error:
-                    yield line(Text(j.error, RED))
-                else:
-                    yield line(f"{len(j.plan.clips)} clip(s) imported · "
-                               + ("Copied clips erased" if j.plan.erase else "Originals kept"))
-                    yield line(id="auto-progress", classes="muted")
-            yield line(id="lanes")
-            if j.done:
-                yield Horizontal(secondary("Import another flight", "new-import"),
-                                 button("Stop render", "stop-render"), classes="chips")
-            else:
-                yield button("Cancel import", "stop-import", classes="gap")
-            return
-        if s.config_error:
-            yield line(Text(s.config_error, RED))
-            yield button("Reload configuration", "reload", classes="gap")
-            return
-        many = len(s.clips) > 1 or any(c.imported for c in s.clips)
+        s = self.station
         with Vertical(id="import-layout"):
-            with Horizontal(id="sources", classes="multiple" if many else ""):
-                if s.card_root:
-                    count = len(s.clips)
-                    card = f"{count} clip" + ("" if count == 1 else "s") if s.card_loaded else "Reading…"
-                else:
-                    card = "Ejected" if s.card.lamp == "safe" else "No card"
-                drone = (s.drone.short_detail or s.drone.detail if s.drone.lamp == "attention" else
-                         f"Blackbox  {s.flash / 1e6:.1f} MB" if s.flash else "Empty" if s.port else "Optional")
-                for name, icon, device, detail in (("SD", CARD, s.card, card), ("Drone", DRONE, s.drone, drone)):
-                    lamp = self.device_lamp(name, device)
+            with Horizontal(id="sources"):
+                for device in ImportDevice:
+                    key = device.name.lower()
                     with Vertical(classes="source"):
-                        if not many:
-                            yield line(sprite(icon, lamp.plain.startswith("●")), classes="icon")
-                        yield line(lamp.append("\n" + detail, OSD_WHITE), classes="source-info")
-            if many:
-                rows = [(str(c.path), self.clip_cells(c)) for c in s.clips]
-                yield Rows(("", "Clip", "Time", "Size", "Status"), rows, id="clips", widths=(1, 24, 7, 10, 9))
-            if not s.card_root and s.card.lamp != "safe" and s.card.detail != "Insert the DVR card":
-                yield line(s.card.detail, classes="muted")
+                        with Horizontal(classes="source-icon"):
+                            yield SyncControl(partial(self.activate_sync, device), partial(self.paint_source, device),
+                                              id=f"{key}-ring", classes="icon", markup=False)
+                        yield line(id=f"{key}-state", classes="source-info")
+                        yield line(id=f"{key}-detail", classes="source-info muted")
+                        with Horizontal(classes="source-action"):
+                            yield line(id=f"{key}-hint", classes="source-info muted")
+                            if device == ImportDevice.CARD:
+                                yield button("Eject", "eject")
+            table = Rows(("", "Clip", "Time", "Size", "Status"), [], id="clips", widths=(1, 24, 7, 10, 9))
+            table.display = False
+            yield table
             with Horizontal(id="import-options"):
-                yield Checkbox("Erase after verify", s.auto or s.erase, id="default-erase", compact=True,
-                               disabled=s.auto or not s.cfg)
-                yield Checkbox("Blackbox", bool(s.flash and (s.auto or s.download)), id="download",
-                               disabled=s.auto or not s.flash, compact=True)
+                yield Checkbox("Erase after import", s.erase, id="default-erase", compact=True)
+                yield Checkbox("Blackbox", s.download, id="download", compact=True)
+            with Horizontal(id="import-outcome"):
+                yield line(id="import-result")
+                yield button("Cancel import", "stop-import")
+                yield button("Reload", "reload")
 
-    @staticmethod
-    def clip_cells(clip):
+    def clip_cells(self, clip):
         return (checked(clip.selected), clip.name, duration(clip.seconds),
-                f"{clip.size / 1e6:.0f} MB", "IMPORTED" if clip.imported else "NEW")
+                f"{clip.size / 1e6:.0f} MB", self.station.clip_status(clip))
+
+    def activate_sync(self, device):
+        s = self.station
+        action = s.sync_action(device)
+        if action == "pause":
+            s.stop_sync(device)
+        elif action:
+            s.resume_sync(device)
 
     def flight_name(self, record):
         name = record.display_name
@@ -747,10 +710,7 @@ class FpvUploaderApp(App[None]):
     def paint_view(self):
         s = self.station
         if self.stage == 1:
-            if j := s.import_job:
-                self.paint_import(j)
-            elif self.query_one_optional("#clips"):
-                self.paint_rows("clips", [self.clip_cells(clip) for clip in s.clips])
+            self.paint_import()
         elif self.stage == 2:
             if self.linking:
                 if self.query_one_optional("#logs"):
@@ -795,39 +755,157 @@ class FpvUploaderApp(App[None]):
     def paint_scope(self, scope, record):
         scope.play(self.station.clock(), error=record.sync_error, synced=not record.sync_running)
 
-    def paint_import(self, job):
+    @property
+    def shows_clips(self):
+        clips = self.station.clips
+        return len(clips) > 1 or any(c.imported for c in clips)
+
+    def import_icon_mode(self):
+        """Reserve five table rows and their margin before spending space on the device art."""
         s = self.station
-        safe = all(lane.phase == Phase.SAFE for lane in job.lanes.values())
-        if job.done:
-            readout = ("IMPORT FAILED", RED) if job.error else ("SAFE TO UNPLUG" if safe else "IMPORTED", GREEN)
+        available = self.size.height - (13 if self.log_open else 8)
+        text_rows = 5  # device state, detail and action, options, and outcome
+        table = 6 if self.shows_clips else 0
+        if self.size.width >= 2 * RING_COLUMNS + 4 and available >= RING_ROWS + text_rows + table:
+            return "ring"
+        if self.size.width >= 48 and available >= 10 + text_rows + table:
+            return "sprite"
+        return "gauge"
+
+    def paint_source(self, device, mode=None):
+        s = self.station
+        key = device.name.lower()
+        control = self.query_one_optional(f"#{key}-ring", SyncControl)
+        if control is None or not control.is_mounted:
+            return
+        mode = mode or self.import_icon_mode()
+        lane = s.lanes[device]
+        card = device == ImportDevice.CARD
+        lamp = s.card if card else s.drone
+        live, active, action = s.connected(device), s.syncing(device), s.sync_action(device)
+        control.available = bool(action)
+        ejecting = card and "eject" in s.working
+        job = s.import_job
+        committing = bool(s.committing and job and (job.plan.clips if card else job.plan.flash_size) and not active)
+        if card:
+            meter, verified, wanted = s.card_meter
+            synced = bool(wanted and verified == wanted) or bool(s.staged_clips and not wanted)
+            if live or s.staged_clips:
+                detail = f"{verified} / {wanted} clips" if wanted else f"{len(s.clips)} clips"
+            else:
+                detail = lamp.detail
         else:
-            readout = (f"{job.percent}%" if job.percent is not None else "IMPORT", AMBER)
-        self.query_one("#readout", Readout).show(*readout)
-        if stop := self.query_one_optional("#stop-import"):
-            stop.display = not s.erasing and not s.stopping
-        if stop_render := self.query_one_optional("#stop-render"):
-            active = s.imported_record(job, Status.QUEUED, Status.RENDERING)
-            stop_render.display = bool(active and active.status == Status.RENDERING)
-            if not job.error:
-                self.set_text("auto-progress", f"RENDER  {active.display_name}" if active else "")
-        lanes = self.query_one("#lanes")
-        width = lanes.size.width or self.query_one("#view").content_region.width
-        parts = []
-        for lane in job.lanes.values():
-            phase = lane.phase
-            name = phase_name(lane.device, phase)
-            part = Text(DEVICE_NAMES[lane.device], "bold").append(f"  {name}\n", PHASE_COLORS.get(phase, ""))
-            percent = lane.meter.percent
-            if percent is not None:
-                bar = gauge(percent / 100, width)
-                part.append_text(bar)
-                if self.size.height >= 30:
-                    part.append("\n").append_text(bar)
-                part.append(f"\n{percent:>3}%  {lane.meter.amount / 1e6:.1f} / {lane.meter.total / 1e6:.1f} MB")
-                if (not job.error and phase == Phase.COPYING) or lane.meter.amount == lane.meter.total:
-                    part.append(transfer(lane.meter), MUTED)
-            parts.append(part)
-        self.set_text("lanes", Text("\n\n", no_wrap=True).join(parts))
+            meter = lane.meter
+            synced = s.staged_flash is not None
+            size = s.staged_flash.size if synced else s.flash
+            detail = f"{size / 1e6:.1f} MB blackbox" if size else lamp.detail or "Empty"
+        percent = meter.percent or 0
+        fraction = percent / 100
+        spin = False
+        if lane.phase == Phase.ERASING:
+            state, color, fraction = "Erasing", RED, 1
+        elif ejecting or committing:
+            state, color, spin = ("Ejecting…" if ejecting else "Importing…"), AMBER, True
+        elif active and lane.cancelled.is_set() and live:
+            state, color = "Pausing…", MUTED
+        elif lane.error and live:
+            state, color, fraction = lane.error, RED, max(.12, fraction)
+        elif live and lane.stopped:
+            state, color = "Paused", MUTED
+            detail = "Eject it before removing it" if card else "Safe to unplug"
+        elif active:
+            checking = lane.phase == Phase.VERIFYING
+            state, color = "Checking" if checking else f"Syncing {percent}%", AMBER
+            spin = checking and (not card or percent == 100)
+            detail += transfer(meter).replace("  ", " · ") if meter.rate else ""
+        elif synced:
+            state, color, fraction = "Synced", GREEN, 1
+            if not live:
+                detail = "Safe to unplug · Copies kept" if lamp.lamp == "safe" else "Not connected · Copies kept"
+            elif not card:
+                detail = "Safe to unplug"
+            elif lamp.lamp == "attention":
+                detail = "Eject it before removing it"
+        elif not live:
+            state, color = ("Safe to unplug" if card and lamp.lamp == "safe" else "Not connected"), MUTED
+        elif not card and lamp.lamp == "attention":
+            state, color, spin = lamp.short_detail or "Checking", AMBER, not lamp.short_detail
+        elif card and not s.card_loaded:
+            state, color, spin = "Checking", AMBER, True
+        else:
+            state, color = ("Eject it before removing it" if card else "Safe to unplug"), MUTED
+        if lane.error:
+            control.tooltip = lane.error
+        else:
+            control.tooltip = None
+        icon = CARD if card else DRONE
+        icon_live = live and not lane.stopped
+        if action and (control.is_mouse_over or control.has_focus):
+            icon, icon_live = SYNC_SYMBOLS[action], True
+        start = (int(s.clock() * 12) % 48) / 48 if spin else 0
+        width = 18
+        if mode == "ring":
+            art = ring(icon, icon_live, color, start, start + (.16 if spin else fraction))
+        else:
+            bar = gauge(fraction, width, color)
+            if spin:
+                at = int(start * width)
+                bar = Text.assemble(*[("█", color) if (col - at) % width < 3 else ("░", MUTED)
+                                      for col in range(width)])
+            if mode == "sprite":
+                art = sprite(icon, icon_live).copy()
+                art.append("\n" * (10 - len(art.split("\n")))).append_text(bar)
+            else:
+                art = bar
+        self.set_text(f"{key}-ring", art, layout=False)
+        self.set_text(f"{key}-state", Text(DEVICE_NAMES[device], "bold").append(f"  {state}", color))
+        self.set_text(f"{key}-detail", detail)
+        eject = card and s.can_eject  # also while paused, which is the way to take the card out early
+        self.set_text(f"{key}-hint", f"Click to {action}" if action else "")
+        if card:
+            self.query_one("#eject", Button).display = eject
+            self.query_one("#card-hint").display = bool(action) or not eject
+
+    def paint_import(self):
+        s = self.station
+        mode = self.import_icon_mode()
+        sources = self.query_one("#sources")
+        for name in ("ring", "sprite"):
+            sources.set_class(name == mode, name)
+        for device in ImportDevice:
+            self.paint_source(device, mode)
+        table = self.query_one("#clips", Rows)
+        show_table = self.shows_clips
+        rows = [(str(c.path), self.clip_cells(c)) for c in s.clips] if show_table else []
+        if [key for key, _ in table.cells] != [key for key, _ in rows]:
+            table.replace(rows)
+        elif rows:
+            self.paint_rows("clips", [cells for _, cells in rows])
+        if table.display != show_table:
+            table.display = show_table
+        if self.focus_import and not isinstance(self.focused, SyncControl):
+            go = self.query_one("#go", Button)
+            if show_table or not go.disabled:
+                (table if show_table else go).focus(scroll_visible=False)
+                self.focus_import = False
+        has_flash = bool(s.flash or s.staged_flash)
+        frozen = s.auto or s.importing
+        for key, value, disabled in (
+            ("default-erase", s.auto or s.erase, frozen or not s.cfg),
+            ("download", has_flash and (s.auto or s.download), frozen or not has_flash),
+        ):
+            option = self.query_one("#" + key, Checkbox)
+            with option.prevent(Checkbox.Changed):
+                option.value = value
+            option.disabled = disabled
+        job = s.import_job
+        result = s.config_error or (job and (job.error or job.result)) or ""
+        if s.armed:
+            result = "Waiting for verified copies."
+        self.set_text("import-result", Text(result, RED if s.config_error or (job and job.error) else
+                                            AMBER if s.armed else GREEN))
+        self.query_one("#stop-import", Button).display = s.importing and not s.erasing and not s.stopping
+        self.query_one("#reload", Button).display = bool(s.config_error)
 
     def paint_pipeline(self, job):
         # Step results fit on one line each. An error must stay readable in full.
@@ -872,18 +950,13 @@ class FpvUploaderApp(App[None]):
             return "WAITING FOR JOBS TO STOP", None
         if s.batch:
             return f"PUBLISHING  {s.batch_total - len(s.batch) + 1} / {s.batch_total}", None
+        if self.stage == 1 and s.importing:
+            return ("IMPORTING WHEN SYNC ENDS" if s.armed else "IMPORT IN PROGRESS"), None
         if s.auto:
             return (s.auto_wait or "AUTO READY") if not s.auto_job else "AUTO IN PROGRESS", None
         if self.stage == 1:
-            if j := s.import_job:
-                if not j.done:
-                    return "IMPORT IN PROGRESS", None
-                if not j.error:
-                    return "GO TO RENDER", partial(self.show_stage, 2)
             plan = s.plan
-            if not s.can_import:
-                return "IMPORT", None
-            return import_caption(s, plan), partial(self.begin_import, plan)
+            return import_caption(s, plan), partial(self.begin_import, plan) if s.can_import else None
         if self.stage == 2:
             r = self.render_record
             if self.linking and s.links:
@@ -928,7 +1001,7 @@ class FpvUploaderApp(App[None]):
     def context_actions(self):
         s, r = self.station, self.render_record
         actions = {}
-        if self.stage == 1 and not s.auto and not s.import_job and (len(s.clips) > 1 or any(c.imported for c in s.clips)):
+        if self.stage == 1 and not s.auto and not s.importing and self.shows_clips:
             actions.update(space=("Toggle", "toggle"), all=("Select all", "all"))
         if self.stage == 2 and self.linking and s.links and "link" not in s.working:
             actions.update(space=("Cycle assignment", "toggle"), b=("All clips", "every"),
@@ -971,6 +1044,8 @@ class FpvUploaderApp(App[None]):
         if action == "assign":
             return self.linking
         if action == "context":
+            if parameters[0] == "toggle" and isinstance(self.focused, SyncControl):
+                return False
             return any(parameters[0] == name for _, name in self.context_actions().values())
         return True
 
@@ -985,8 +1060,6 @@ class FpvUploaderApp(App[None]):
             return
         if index != self.stage:
             self.leave_flow()
-            if index == 1 and self.station.import_job and self.station.import_job.done and not self.station.auto:
-                self.station.reset_import()
         self.stage, self.linking = index, False
         await self.redraw()
 
@@ -1195,7 +1268,12 @@ class FpvUploaderApp(App[None]):
             self.leave_flow()
             await self.redraw()
         elif what := self.escape_job():
-            self.confirm_stop(what)
+            if what == "import" and self.station.armed:
+                self.station.stop_import()
+                self.leave_flow()
+                await self.redraw()
+            else:
+                self.confirm_stop(what)
 
     @on(DataTable.RowHighlighted)
     async def row_highlighted(self, event):
@@ -1219,7 +1297,7 @@ class FpvUploaderApp(App[None]):
     async def activate_row(self, table, key):
         s = self.station
         column, table.clicked_column = table.clicked_column, None
-        if table.id == "clips" and not s.auto:
+        if table.id == "clips" and not s.auto and not s.importing:
             clip = next((c for c in s.clips if str(c.path) == key), None)
             if clip:
                 clip.selected = not clip.selected
@@ -1256,8 +1334,10 @@ class FpvUploaderApp(App[None]):
             self.sign_in()
         elif name == "add-music":
             s.add_music()
-        elif name == "new-import":
-            s.reset_import()
+        elif name == "eject":
+            s.eject_card()
+        elif name == "stop-import" and s.armed:
+            s.stop_import()
             self.leave_flow()
         elif name == "close-link":
             self.linking = False

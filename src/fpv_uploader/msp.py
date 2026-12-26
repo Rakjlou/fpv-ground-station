@@ -42,6 +42,11 @@ class FlashSummary:
     total: int
     used: int
 
+    @property
+    def busy(self) -> bool:
+        """An erase may be in progress, so the drone must stay connected."""
+        return self.supported and not self.ready
+
 
 def _crc8_table() -> list[int]:
     table = []

@@ -1,14 +1,12 @@
 """Small terminal widgets for the OSD treatment and fast row selection."""
 
-from functools import lru_cache
-
 from PIL import Image
 from rich.text import Text
+from textual.binding import Binding
 from textual.widgets import Checkbox as TextualCheckbox
 from textual.widgets import DataTable, Static
 
 from ..console import format_clock, parse_clock
-from ..osd_font import FONT
 
 AMBER, GREEN, RED, MUTED = "#FFBB00", "#5FD38D", "#FF4B3E", "#8B8D8A"
 OSD_WHITE, SURFACE = "#ECEAE2", "#1A1C1F"
@@ -42,8 +40,16 @@ class Rows(DataTable):
     def on_mount(self):
         for heading, width in zip(self.headings, self.widths):
             self.add_column(heading, width=width)
-        for key, cells in self.cells:
+        self.replace(self.cells)
+
+    def replace(self, rows):
+        """Show other rows and keep the cursor near its place."""
+        cursor, self.cells = self.cursor_row, rows
+        self.clear()
+        for key, cells in rows:
             self.add_row(*cells, key=key)
+        if rows:
+            self.move_cursor(row=min(cursor, len(rows) - 1), scroll=False)
 
     def on_click(self, event):
         row, column = event.style.meta.get("row", -1), event.style.meta.get("column", -1)
@@ -55,37 +61,40 @@ class Rows(DataTable):
             event.stop()
 
 
-@lru_cache(maxsize=64)
-def pixels(value):
-    glyphs = [FONT[char].split() for char in value]
-    bitmap = ["0".join(glyph[row] for glyph in glyphs) for row in range(7)]
-    bitmap.append("0" * len(bitmap[0]))
-    return "\n".join(
-        "".join(" ▄▀█"[2 * int(top) + int(bottom)] for top, bottom in zip(a, b))
-        for a, b in zip(bitmap[::2], bitmap[1::2])
-    )
+class SyncControl(Static, can_focus=True):
+    """Let the same icon or gauge receive mouse and keyboard actions."""
 
+    BINDINGS = [Binding("enter,space", "activate", show=False)]
 
-class Readout(Static):
-    def __init__(self, value="", color="", **kwargs):
+    def __init__(self, activate, paint, **kwargs):
         super().__init__(**kwargs)
-        self.value, self.color = value, color
+        self.activate, self.paint = activate, paint
+        self.available = False
 
-    def show(self, value, color):
-        if (value, color) != (self.value, self.color):
-            self.value, self.color = value, color
-            self.refresh(layout=True)
+    def allow_focus(self):
+        return self.available
 
-    def on_resize(self):
-        self.refresh(layout=True)
+    def action_activate(self):
+        if self.available:
+            self.activate()
+            self.paint()
 
-    def render(self):
-        value = self.value
-        if not value:
-            return ""
-        if (self.size.width or self.app.size.width - 6) >= len(value) * 6 - 1:
-            return Text(pixels(value), self.color)
-        return Text(value, f"bold {self.color}")
+    def on_click(self, event):
+        if self.available:
+            self.action_activate()
+            event.stop()
+
+    def on_enter(self):
+        self.paint()
+
+    def on_leave(self):
+        self.paint()
+
+    def on_focus(self):
+        self.paint()
+
+    def on_blur(self):
+        self.paint()
 
 
 def thumbnail(source, width, height):

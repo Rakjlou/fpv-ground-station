@@ -18,6 +18,7 @@ from fpv_uploader.tui.app import import_caption
 from fpv_uploader.tui.station import Station
 
 TIMEOUT = 4
+REAL_IMPORTER = {name: getattr(importer, name) for name in ("sync_clip", "commit_import")}
 
 
 class Rig:
@@ -32,6 +33,8 @@ class Rig:
         self.card_scans = 0
         self.ports, self.probes = ["COM5"], []
         self.saved = set()
+        self.flash_used = 10_000_000
+        self.clip_syncs, self.flash_syncs = [], []
         self.imports, self.renders, self.uploads, self.resumes = [], [], [], []
         self.titles = []
         self.time = 10.0
@@ -43,13 +46,16 @@ class Rig:
             self.probes.append(port)
             if self.busy:
                 raise msp.PortBusy("Device busy")
-            return "BTFL", msp.FlashSummary(True, True, 16_000_000, 10_000_000)
+            return "BTFL", msp.FlashSummary(True, True, 16_000_000, self.flash_used)
 
         monkeypatch.setattr(msp, "stm32_ports", lambda: self.ports[:])
         monkeypatch.setattr(importer, "probe_drone", probe)
         monkeypatch.setattr(importer, "find_dvr_videos", self.list_card)
         monkeypatch.setattr(importer, "already_imported", lambda cfg, p, **kw: p in self.saved)
-        monkeypatch.setattr(importer, "run_import", self.copy)
+        monkeypatch.setattr(importer, "sync_clip", self.sync_clip)
+        monkeypatch.setattr(importer, "sync_flash", self.sync_flash)
+        monkeypatch.setattr(importer, "commit_import", self.commit)
+        monkeypatch.setattr(importer, "release_card", lambda *_: False)
         monkeypatch.setattr(pipeline, "render_tracks", lambda cfg, out: [])
         monkeypatch.setattr(pipeline, "render_source", self.render)
         monkeypatch.setattr(pipeline, "_write_thumbnail", self.thumbnail)
@@ -68,29 +74,59 @@ class Rig:
     def list_card(self, cfg, card=None):
         self.card_scans += 1
         if not self.card:
-            raise FpvError("No DVR SD card detected.")
+            raise importer.NoCardError("No DVR SD card detected.")
         return self.card, [p for p in self.paths if p.exists()]
 
-    def copy(self, cfg, *, videos, status, progress, **options):
-        self.imports.append(options | {"videos": videos})
-        folder = cfg.videos_dir / "flight"
-        folder.mkdir(exist_ok=True)
-        for device in importer.Device:
-            if device == importer.Device.DRONE and options["no_blackbox"]:
-                break
-            status(device, importer.Phase.COPYING)
-            progress(device)(8, 8)
+    def sync_clip(self, video, folder, *, status, progress, check_cancelled):
+        self.clip_syncs.append(video)
+        data = video.read_bytes()
+        stamp = importer.file_stamp(video)
+        path = folder / f"{len(self.clip_syncs)}-{video.name}"
+        return self._sync(importer.Device.CARD, video, stamp, path, data, len(data),
+                          status, progress, check_cancelled)
+
+    def sync_flash(self, port, folder, *, status, progress, check_cancelled, out):
+        self.flash_syncs.append(port)
+        return self._sync(importer.Device.DRONE, None, None, folder / f"flash-{len(self.flash_syncs)}.bbl",
+                          b"verified blackbox", self.flash_used, status, progress, check_cancelled)
+
+    @staticmethod
+    def _sync(device, source, stamp, path, data, size, status, progress, check_cancelled):
+        status(device, importer.Phase.COPYING)
+        path.write_bytes(data)
+        try:
+            progress(size, size)
+            status(device, importer.Phase.VERIFYING)
+            check_cancelled()
             status(device, importer.Phase.VERIFIED)
-        for p in videos:
-            (folder / p.name).write_bytes(p.read_bytes())
-            self.saved.add(p)
-        with_logs = not options["no_blackbox"]
-        if with_logs:
-            (folder / "blackbox.bbl").touch()
-        status(importer.Device.CARD, importer.Phase.SAFE)
-        if with_logs:
+            return importer.StagedFile(source, stamp, path, importer.file_stamp(path), size)
+        except Exception:
+            path.unlink()
+            raise
+
+    def commit(self, cfg, clips, dump, *, status, event, check_cancelled, **options):
+        videos = [c.source for c in clips]
+        self.imports.append(options | {"videos": videos, "dump": dump})
+        check_cancelled()
+        folder = cfg.videos_dir / ("flight" if len(self.imports) == 1 else f"flight_{len(self.imports)}")
+        folder.mkdir()
+        for clip in clips:
+            clip.path.rename(folder / clip.source.name)
+            self.saved.add(clip.source)
+        if dump:
+            dump.path.rename(folder / "blackbox.bbl")
+        if options["erase"]:
+            status(importer.Device.CARD, importer.Phase.ERASING)
+            for video in videos:
+                video.unlink()
+                event(importer.ClipDeleted(video))
+            status(importer.Device.CARD, importer.Phase.SAFE)
+        if options["erase_flash"]:
+            status(importer.Device.DRONE, importer.Phase.ERASING)
+            self.flash_used = 0
+            event(importer.FlashEmpty())
             status(importer.Device.DRONE, importer.Phase.SAFE)
-        return importer.ImportResult(folder, with_logs and len(videos) > 1)
+        return importer.ImportResult(folder, dump is not None and len(clips) > 1)
 
     def render(self, cfg, item, digest, *, observer, thumbnail_index=None, **options):
         self.renders.append((cfg, item))
@@ -210,7 +246,7 @@ def test_polling_port_busy_and_unplug(rig):
     rig.card = None
     rig.poll()
     assert s.drone.lamp == s.card.lamp == "absent"
-    assert not s.can_import and import_caption(s, s.plan) == "INSERT THE DVR CARD"
+    assert s.can_import and import_caption(s, s.plan) == "IMPORT 1 CLIP + BLACKBOX\nKEEP ORIGINALS"
 
 
 def test_selection_and_exact_erase_plan(rig):
@@ -231,11 +267,12 @@ def test_selection_and_exact_erase_plan(rig):
     assert import_caption(s, s.plan).endswith("KEEP ORIGINALS")
     rig.ports.clear()
     rig.poll()
-    assert import_caption(s, s.plan) == "IMPORT 1 CLIP WITHOUT BLACKBOX\nKEEP ORIGINALS"
+    assert import_caption(s, s.plan) == "IMPORT 1 CLIP + BLACKBOX\nKEEP ORIGINALS"
     s.start_import()
     rig.pump()
     options = rig.imports[0]
-    assert options["no_blackbox"] and options["keep"] and options["videos"] == rig.paths[:1]
+    assert options["dump"] and not options["erase"] and not options["erase_flash"]
+    assert options["videos"] == rig.paths[:1]
 
 
 def test_import_handoff_and_real_jpeg(rig):
@@ -253,19 +290,18 @@ def test_import_failure_retry_with_no_probe_during_import(rig, monkeypatch):
     s = rig.ready()
     entered, release = Event(), Event()
 
-    def fail(cfg, **options):
-        options["status"](importer.Device.CARD, importer.Phase.COPYING)
+    def fail(cfg, clips, dump, **options):
         entered.set()
         assert release.wait(TIMEOUT)
         raise importer.ImportFailure("Card copy disconnected.")
 
-    monkeypatch.setattr(importer, "run_import", fail)
+    monkeypatch.setattr(importer, "commit_import", fail)
     scans = rig.card_scans
     s.start_import()
     try:
         assert entered.wait(TIMEOUT)
         s.tick()
-        assert s.card.lamp == "busy"
+        assert s.committing
         rig.ports[:] = ["COM6"]
         rig.time += 1
         s.tick()
@@ -276,7 +312,7 @@ def test_import_failure_retry_with_no_probe_during_import(rig, monkeypatch):
         release.set()
     rig.pump()
     assert s.import_job.error == "Card copy disconnected. Nothing was erased."
-    monkeypatch.setattr(importer, "run_import", rig.copy)
+    monkeypatch.setattr(importer, "commit_import", rig.commit)
     assert s.start_import()
     rig.pump()
     assert s.import_job.done and not s.import_job.error
@@ -286,13 +322,13 @@ def test_import_erase_refuses_cancel_before_worker_message_is_drained(rig, monke
     s = rig.ready()
     entered, release = Event(), Event()
 
-    def erase(cfg, **options):
+    def erase(cfg, clips, dump, **options):
         options["status"](importer.Device.CARD, importer.Phase.ERASING)
         entered.set()
         assert release.wait(TIMEOUT)
-        return rig.copy(cfg, **options)
+        return rig.commit(cfg, clips, dump, **options)
 
-    monkeypatch.setattr(importer, "run_import", erase)
+    monkeypatch.setattr(importer, "commit_import", erase)
     s.start_import()
     try:
         assert entered.wait(TIMEOUT)
@@ -421,7 +457,6 @@ def test_workers_can_run_together_on_different_recordings(rig, monkeypatch):
     s.reload()
     rig.pump()
     rendering = s.get("PICT9.AVI")
-    s.reset_import()
     s.auto_render = False
     rig.paths.append(rig.clip("PICT2.AVI"))
     rig.poll()
@@ -435,7 +470,7 @@ def test_workers_can_run_together_on_different_recordings(rig, monkeypatch):
             return operation(*args, **kwargs)
         return work
 
-    monkeypatch.setattr(importer, "run_import", held("import", rig.copy))
+    monkeypatch.setattr(importer, "commit_import", held("import", rig.commit))
     monkeypatch.setattr(pipeline, "render_source", held("render", rig.render))
     monkeypatch.setattr(pipeline, "publish_source", held("publish", rig.publish))
     try:
@@ -549,6 +584,10 @@ async def until(pilot, condition):
             await pilot.pause()
 
 
+async def until_importable(pilot, app, s):
+    await until(pilot, lambda: s.can_import and s.plan.flash_size and not app.query_one("#go").disabled)
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
     from textual.widgets import RichLog
@@ -562,7 +601,7 @@ def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
         s = rig.station
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
-            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await until_importable(pilot, app, s)
             await pilot.press("g")
             await until(pilot, lambda: app.stage == 3 and app.query_one_optional("#title") is not None)
             assert app.publish_record.image.size == (16, 9)
@@ -577,7 +616,7 @@ def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
             assert not app.publish_records and not app.render_queue
             app.action_log()
             log = app.query_one(RichLog)
-            await pilot.pause()
+            await until(pilot, lambda: log.lines)  # the log writes its lines once it has a size
             before = len(log.lines)
             s.add_event("A new job event.")
             await app.redraw()
@@ -603,7 +642,7 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
         s = rig.station
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
-            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await until_importable(pilot, app, s)
             await pilot.click("#go", offset=(2, 1))
             await until(pilot, lambda: app.linking and app.query_one_optional("#logs") is not None)
             await pilot.click("#logs", offset=(3, 1))
@@ -630,20 +669,20 @@ def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
 
     entered, release, finished = Event(), Event(), Event()
 
-    def cancellable(cfg, *, cancelled, **options):
+    def cancellable(cfg, clips, dump, **options):
         entered.set()
-        assert cancelled.wait(TIMEOUT)
+        assert rig.station.import_job.cancelled.wait(TIMEOUT)
         assert release.wait(TIMEOUT)
         finished.set()
         raise FpvError("Import cancelled.")
 
-    monkeypatch.setattr(importer, "run_import", cancellable)
+    monkeypatch.setattr(importer, "commit_import", cancellable)
 
     async def drive():
         s = rig.station
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
-            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await until_importable(pilot, app, s)
             await pilot.press("g")
             assert await asyncio.to_thread(entered.wait, TIMEOUT)
             try:
@@ -755,7 +794,7 @@ def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
         s = rig.station
         app = FpvUploaderApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
-            await until(pilot, lambda: s.can_import and not app.query_one("#go").disabled)
+            await until_importable(pilot, app, s)
             await pilot.press("g")
             await until(pilot, lambda: app.linking and app.query_one_optional("#logs") is not None)
             assert s.links.logs[0].clips == set()  # one log and two clips: the user decides
@@ -821,12 +860,13 @@ def test_auto_single_flight_and_rearm_without_publishing_backlog(rig):
     s.set_auto(True)
     rig.pump()
     assert len(rig.imports) == len(rig.uploads) == 1
-    assert not any(rig.imports[0][key] for key in ("keep", "keep_flash", "no_blackbox"))
+    assert all(rig.imports[0][key] for key in ("erase", "erase_flash", "dump", "single_flight"))
     assert rig.renders[-1][1].logs and s.get(other.name).status == "Rendered"
-    assert s.auto and s.import_job is None and not s.batch
+    assert s.auto and s.import_job.done and not s.batch
     rig.poll()
     assert len(rig.imports) == 1
     rig.paths = [rig.clip("PICT3.AVI")]
+    rig.flash_used = 10_000_000
     rig.poll()
     assert len(rig.imports) == len(rig.uploads) == 2
 
@@ -839,10 +879,12 @@ def test_auto_waits_for_exactly_one_new_clip_flash_and_youtube(rig):
     rig.pump()
     assert not rig.imports
     rig.paths.pop()
-    s.flash = 0
+    rig.flash_used = 0
+    s._probe_after = 0
     rig.poll()
     assert not rig.imports
-    s.flash = 10
+    rig.flash_used = 10
+    s._probe_after = 0
     s.youtube.lamp = "attention"
     rig.poll()
     assert not rig.imports
@@ -904,7 +946,7 @@ def test_real_import_icons_and_auto_button(rig):
                 assert not app.query("#stage-4")
             await pilot.click("#auto")
             await until(pilot, lambda: s.last_upload is not None and app.stage == 1)
-            assert s.auto and s.import_job is None
+            assert s.auto and s.import_job.done
             await pilot.click("#auto")
             assert not s.auto
 
@@ -1073,10 +1115,10 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
 def test_failed_import_leaves_auto_available(rig, monkeypatch):
     from fpv_uploader.tui import FpvUploaderApp
 
-    def fail(cfg, **options):
+    def fail(cfg, clips, dump, **options):
         raise importer.ImportFailure("Card copy disconnected.")
 
-    monkeypatch.setattr(importer, "run_import", fail)
+    monkeypatch.setattr(importer, "commit_import", fail)
 
     async def drive():
         s = rig.ready()
@@ -1087,3 +1129,448 @@ def test_failed_import_leaves_auto_available(rig, monkeypatch):
             assert app.can_toggle_auto()
 
     asyncio.run(drive())
+
+
+def hold_clip(rig, monkeypatch, video):
+    """Leave a partial file in the cache until the test releases the worker."""
+    entered, release = Event(), Event()
+
+    def sync(path, folder, *, progress, check_cancelled, status):
+        if path == video:
+            partial = folder / ".partial.avi"
+            partial.write_bytes(b"partial")
+            try:
+                progress(1, path.stat().st_size)
+                entered.set()
+                assert release.wait(TIMEOUT)
+                check_cancelled()
+            finally:
+                partial.unlink(missing_ok=True)
+        return rig.sync_clip(path, folder, progress=progress, check_cancelled=check_cancelled, status=status)
+
+    monkeypatch.setattr(importer, "sync_clip", sync)
+    return entered, release
+
+
+def reach_card_worker(rig, entered):
+    """Drive discovery and any earlier copies without waiting for the held clip."""
+    s = rig.station
+    s.start()
+    for _ in range(20):
+        s.tick()
+        if entered.is_set():
+            return
+        if s.lanes[importer.Device.CARD].clip == rig.paths[-1]:
+            assert entered.wait(TIMEOUT)
+            return
+        for future in tuple(s.working.values()):
+            future.result(TIMEOUT)
+    pytest.fail("SD card copy did not start")
+
+
+def test_background_sync_only_writes_verified_cache(rig):
+    s = rig.ready()
+    assert s.staged_flash.path.is_file() and s.staged_clips[rig.paths[0]].path.is_file()
+    assert {path.name for path in rig.cfg.videos_dir.iterdir()} == {importer.STAGING_NAME}
+    assert rig.paths[0].is_file() and rig.flash_used and not rig.imports and not s.running
+
+
+def test_confirm_early_freezes_plan_and_commits_once(rig, monkeypatch):
+    first, = rig.paths
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
+    try:
+        reach_card_worker(rig, entered)
+        s = rig.station
+        if drone := s.working.get("sync-drone"):
+            drone.result(TIMEOUT)
+        s.tick()
+        shown = s.plan
+        assert s.start_import(shown) and s.armed
+        s.clips[-1].selected = False
+        s.erase = s.download = False
+        assert not rig.imports
+    finally:
+        release.set()
+    rig.pump()
+    assert len(rig.imports) == 1 and rig.imports[0]["videos"] == [first, rig.paths[-1]]
+    assert rig.imports[0]["erase"] and rig.imports[0]["erase_flash"]
+
+
+def test_pause_imports_verified_clips_and_keeps_flash(rig, monkeypatch):
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
+    card = importer.Device.CARD
+    try:
+        reach_card_worker(rig, entered)
+        s = rig.station
+        assert s.start_import()
+        s.stop_sync(card)
+        assert s.import_job.done and "paused" in s.import_job.error
+        assert s.syncing(card) and not s.sync_action(card)
+        assert (s.staging / ".partial.avi").exists()
+    finally:
+        release.set()
+    rig.pump()
+    assert not (s.staging / ".partial.avi").exists()
+    assert s.sync_action(card) == "resume"
+    assert s.start_import()
+    rig.pump()
+    assert rig.imports[0]["videos"] == rig.paths[:1]
+    assert rig.imports[0]["erase"] and not rig.imports[0]["erase_flash"]
+    rig.poll()
+    assert len(rig.flash_syncs) == 1 and rig.flash_used
+    assert rig.paths[1].exists() and not rig.paths[0].exists()
+
+
+def test_removed_card_keeps_verified_clips_without_card_erase(rig):
+    s = rig.ready()
+    original = rig.paths[0]
+    saved = s.staged_clips[original]
+    rig.card = None
+    rig.poll()
+    assert s.clip_status(s.clips[0]) == "SYNCED" and s.staged_clips[original] == saved
+    assert s.start_import(s.plan)
+    rig.pump()
+    assert original.exists() and not rig.imports[0]["erase"] and rig.imports[0]["card"] is None
+
+
+def test_card_swap_discards_staged_clips_even_at_same_path(rig):
+    s = rig.ready()
+    root = rig.card
+    old = s.staged_clips[rig.paths[0]]
+    root.rename(root.with_name("old-card"))
+    rig.card = None
+    rig.poll()
+    assert old.path.exists()
+    rig.card = root
+    root.mkdir()
+    rig.paths = [rig.clip("PICT1.AVI")]
+    rig.paths[0].write_bytes(b"content from another card")
+    rig.poll()
+    assert not old.path.exists()
+    assert s.staged_clips[rig.paths[0]].path.read_bytes() == b"content from another card"
+    assert len(rig.clip_syncs) == 2
+    assert sum("mounted again" in event for event in s.events) == 1
+
+
+def test_drone_replug_keeps_same_dump_and_resyncs_changed_used_size(rig):
+    s = rig.ready()
+    old = s.staged_flash
+    rig.ports.clear()
+    rig.poll()
+    assert not s.plan.erase_flash and s.plan.flash_size == old.size
+    rig.ports.append("COM6")
+    rig.poll()
+    assert s.staged_flash is old and rig.flash_syncs == ["COM5"]
+    rig.ports.clear()
+    rig.poll()
+    rig.flash_used += 10
+    rig.ports.append("COM6")
+    rig.poll()
+    assert not old.path.exists() and s.staged_flash.size == rig.flash_used
+    assert rig.flash_syncs == ["COM5", "COM6"]
+
+
+def test_sync_error_stays_on_its_device_and_can_retry(rig, monkeypatch):
+    def fail(*args, **kwargs):
+        raise FpvError("Corrupt blackbox log.")
+
+    monkeypatch.setattr(importer, "sync_flash", fail)
+    s = rig.ready()
+    drone = importer.Device.DRONE
+    assert s.lanes[drone].error == "Corrupt blackbox log."
+    assert s.sync_action(drone) == "retry"
+    assert s.can_import and s.plan.flash_size == 0
+    assert s.staged_clips[rig.paths[0]].path.is_file()
+    monkeypatch.setattr(importer, "sync_flash", rig.sync_flash)
+    s.resume_sync(drone)
+    rig.pump()
+    assert s.staged_flash.path.is_file() and not s.lanes[drone].error and not rig.imports
+
+
+@pytest.mark.parametrize("cancel", ["escape", "button"])
+def test_cancel_armed_import_keeps_syncing(rig, monkeypatch, cancel):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[0])
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(80, 24)) as pilot:
+            try:
+                await until(pilot, lambda: entered.is_set() and not app.query_one("#go").disabled)
+                await pilot.press("g")
+                assert s.armed and "IMPORTING WHEN SYNC ENDS" in app.query_one("#go").label.plain
+                if cancel == "escape":
+                    await pilot.press("escape")
+                else:
+                    await pilot.click("#stop-import")
+                assert s.import_job.done and s.syncing(importer.Device.CARD)
+            finally:
+                release.set()
+            await until(pilot, lambda: not s.syncing(importer.Device.CARD))
+            assert s.staged_clips[rig.paths[0]].path.exists() and not rig.imports
+
+    asyncio.run(drive())
+
+
+def test_quit_joins_background_sync_and_removes_cache(rig, monkeypatch):
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[0])
+    try:
+        reach_card_worker(rig, entered)
+        s = rig.station
+        folder = s.staging
+        assert not s.running and (folder / ".partial.avi").exists()
+        assert s.request_shutdown()
+        assert s.lanes[importer.Device.CARD].cancelled.is_set()
+    finally:
+        release.set()
+    s.close()
+    assert not folder.exists() and rig.paths[0].exists() and not rig.imports
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+@pytest.mark.parametrize("count", [1, 3])
+def test_import_controls_fit_without_scrolling(rig, monkeypatch, size, count):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    rig.paths.extend(rig.clip(f"PICT{n}.AVI") for n in range(2, count + 1))
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            try:
+                await until(pilot, lambda: entered.is_set() and app.query_one("#card-ring").available)
+                await pilot.pause()
+                view = app.query_one("#view")
+                for selector in ("#sources", "#card-hint", "#default-erase", "#download", "#import-result"):
+                    widget = app.query_one(selector)
+                    assert view.content_region.y <= widget.region.y < widget.region.bottom <= view.content_region.bottom
+                assert view.max_scroll_y == 0
+                assert app.query_one("#clips").display is (count == 3)
+                assert app.query_one("#card-hint").content == "Click to pause"
+                assert app.query_one("#card-ring").region.height == (17 if size == (120, 36) else 10 if count == 1 else 1)
+            finally:
+                release.set()
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_ring_click_enter_and_space_share_one_control(rig, monkeypatch, size):
+    from fpv_uploader.tui import FpvUploaderApp
+
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        card = importer.Device.CARD
+        async with app.run_test(size=size) as pilot:
+            try:
+                await until(pilot, lambda: entered.is_set() and app.query_one("#card-ring").available)
+                ring = app.query_one("#card-ring")
+                selection = [c.selected for c in s.clips]
+                assert app.focused.id == "clips"
+                await pilot.click("#card-ring")
+                assert s.lanes[card].stopped and s.syncing(card)
+                assert "Pausing" in app.query_one("#card-state").content.plain
+                await pilot.click("#card-ring")
+                assert s.lanes[card].stopped  # no action until the worker has ended
+                release.set()
+                await until(pilot, lambda: s.sync_action(card) == "resume" and ring.available)
+                ring.focus()
+                release.clear()
+                await pilot.press("enter")
+                await until(pilot, lambda: s.sync_action(card) == "pause" and ring.available)
+                await pilot.press("space")
+                assert s.lanes[card].stopped and [c.selected for c in s.clips] == selection
+                assert app.query_one("#card-ring") is ring
+                await until(pilot, lambda: s.staged_flash is not None)
+                drone = app.query_one("#drone-ring")
+                assert not drone.focusable
+                await pilot.click("#drone-ring")
+                assert s.staged_flash is not None and not s.lanes[importer.Device.DRONE].stopped
+            finally:
+                release.set()
+
+    asyncio.run(drive())
+
+
+def test_removed_card_during_armed_import_drops_only_partial_copy(rig, monkeypatch):
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
+    try:
+        reach_card_worker(rig, entered)
+        s = rig.station
+        assert s.start_import()
+        verified = s.staged_clips[rig.paths[0]]
+        rig.card.rename(rig.card.with_name("removed-card"))
+        rig.card = None
+        rig.time += 1
+        s.tick()
+        s.working["poll"].result(TIMEOUT)
+        s.tick()
+        assert s.import_job.done and "disconnected" in s.import_job.error
+        assert not s.lanes[importer.Device.CARD].error
+    finally:
+        release.set()
+    rig.pump()
+    assert verified.path.exists() and not (s.staging / ".partial.avi").exists()
+    assert not rig.imports and s.clip_status(s.clips[0]) == "SYNCED"
+
+
+def test_eject_keeps_staged_copy_and_updates_erase_caption(rig, monkeypatch):
+    s = rig.ready()
+    monkeypatch.setattr("fpv_uploader.tui.station.sys.platform", "darwin")
+    calls = []
+
+    def eject(root, out):
+        calls.append(root)
+        rig.card = None
+        return True
+
+    monkeypatch.setattr(importer, "release_card", eject)
+    root = s.card_root
+    assert s.can_eject
+    s.eject_card()
+    rig.pump()
+    assert calls == [root] and s.card_root is None and s.can_import
+    assert s.clip_status(s.clips[0]) == "SYNCED"
+    assert import_caption(s, s.plan).endswith("ERASE FLASH · KEEP CLIPS")
+    assert rig.paths[0].exists() and not rig.imports
+
+
+def test_videos_folder_change_restarts_sync_in_new_cache(rig):
+    s = rig.ready()
+    old = s.staging
+    rig.config.write_text("playlist_id: flights\nvideos_dir: new-library\n", encoding="utf-8")
+    s.reload()
+    rig.pump()
+    assert not old.exists()
+    assert s.staging == rig.cfg.videos_dir.parent / "new-library" / importer.STAGING_NAME
+    assert s.staged_clips[rig.paths[0]].path.parent == s.staged_flash.path.parent == s.staging
+    assert len(rig.clip_syncs) == len(rig.flash_syncs) == 2
+
+
+def test_new_clip_resyncs_flash_after_keeping_originals(rig):
+    s = rig.ready()
+    s.erase = False
+    assert s.start_import()
+    rig.pump()
+    rig.poll()
+    assert len(rig.flash_syncs) == 1 and s.staged_flash is None
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    rig.poll()
+    assert len(rig.flash_syncs) == 2 and s.staged_flash.path.exists()
+
+
+def test_real_importer_moves_and_erases_only_on_confirmation(rig, monkeypatch):
+    for name, function in REAL_IMPORTER.items():
+        monkeypatch.setattr(importer, name, function)
+    rig.ports.clear()
+    rig.paths.append(rig.clip("PICT2.AVI"))
+    s = rig.ready()
+    rig.poll()
+    assert len(s.staged_clips) == 2 and all(p.exists() for p in rig.paths)
+    assert [p.name for p in rig.cfg.videos_dir.iterdir()] == [importer.STAGING_NAME] and not s.recordings
+    s.auto_render = False
+    s.clips[1].selected = False
+    assert s.start_import(s.plan)
+    rig.pump()
+    folder, = s.import_job.folders
+    assert [p.name for p in folder.iterdir()] == ["PICT1.AVI"]
+    assert (folder / "PICT1.AVI").read_text(encoding="utf-8") == "PICT1.AVI"
+    assert not rig.paths[0].exists() and rig.paths[1].exists()
+    assert (rig.cfg.videos_dir / importer.STAGING_NAME).exists()
+    s.close()
+    assert [p.name for p in rig.cfg.videos_dir.iterdir()] == [folder.name]
+
+
+def test_paused_card_can_be_ejected_and_keeps_its_copies(rig, monkeypatch):
+    monkeypatch.setattr("fpv_uploader.tui.station.sys.platform", "darwin")
+    ejected = []
+    monkeypatch.setattr(importer, "release_card", lambda root, out: ejected.append(root) or True)
+    entered, release = hold_clip(rig, monkeypatch, rig.paths[0])
+    reach_card_worker(rig, entered)
+    s = rig.station
+    assert not s.can_eject
+    s.stop_sync(importer.Device.CARD)
+    release.set()
+    rig.pump()
+    assert s.can_eject and s.sync_action(importer.Device.CARD) == "resume"
+    s.eject_card()
+    root, rig.card = rig.card, None
+    rig.pump()
+    assert ejected == [root] and s.card.lamp == "safe" and rig.paths[0].exists()
+
+
+def test_failed_commit_reads_the_drone_again(rig, monkeypatch):
+    s = rig.ready()
+
+    def changed(*args, **kwargs):
+        rig.flash_used += 10
+        raise importer.ImportFailure("The blackbox flash size changed since the download.")
+
+    monkeypatch.setattr(importer, "commit_import", changed)
+    assert s.start_import()
+    rig.pump()
+    monkeypatch.setattr(importer, "commit_import", rig.commit)
+    rig.poll()
+    assert s.staged_flash.size == rig.flash_used and rig.paths[0].exists()
+    assert s.start_import()
+    rig.pump()
+    assert not s.import_job.error and rig.imports[0]["erase_flash"]
+
+
+def test_an_imported_clip_can_be_selected_again(rig):
+    rig.saved.add(rig.paths[0])
+    s = rig.ready()
+    assert not rig.clip_syncs and not s.can_import
+    s.clips[0].selected = True
+    rig.pump()
+    assert rig.clip_syncs == rig.paths and s.can_import
+
+
+def test_clip_still_being_written_syncs_once_it_settles(rig, monkeypatch):
+    attempts = []
+
+    def growing(video, folder, **options):
+        attempts.append(video)
+        if len(attempts) == 1:
+            video.write_text("the complete recording", encoding="utf-8")
+            raise importer.SourceChanged("The original changed during the copy.")
+        return rig.sync_clip(video, folder, **options)
+
+    monkeypatch.setattr(importer, "sync_clip", growing)
+    s = rig.ready()
+    card = importer.Device.CARD
+    assert len(attempts) == 1 and not s.lanes[card].error and not s.staged_clips
+    for _ in range(3):
+        rig.poll()
+    assert len(attempts) == 2 and not s.lanes[card].error
+    assert s.staged_clips[rig.paths[0]].path.read_text(encoding="utf-8") == "the complete recording"
+    assert "PICT1.AVI verified" in s.events[-1]
+
+
+def test_failed_flash_erase_never_says_safe_to_unplug(rig, monkeypatch):
+    s = rig.ready()
+
+    def fail(cfg, clips, dump, *, status, **options):
+        status(importer.Device.DRONE, importer.Phase.ERASING)
+        rig.busy = True  # the drone does not answer during an erase
+        raise importer.ImportFailure("The blackbox flash erase did not finish in time.", erased=True)
+
+    monkeypatch.setattr(importer, "commit_import", fail)
+    s.start_import()
+    rig.pump()
+    assert s.import_job.error and s.drone.lamp == "attention" and not s.plan.erase_flash
+    rig.busy = False
+    for _ in range(5):
+        rig.poll()
+    assert s.drone.lamp == "ready"

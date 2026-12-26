@@ -42,22 +42,31 @@ Press **?** for more keys and **Ctrl+Q** to quit.
 ### Import
 
 Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
-The three indicators use **○** for unavailable, **●** for idle and **◆** for busy or waiting for ejection.
-Do not unplug a busy device. Eject a mounted card through the operating system before removing it.
+The station copies and verifies each device in the background. The rings show progress.
+Click a ring, or focus it and press **Enter** or **Space**, to pause, resume or retry that device.
+Wait for **Paused** before disconnecting a paused device. On macOS, click **Eject** to release the card
+when it is idle. The drone can be unplugged when it is synced. Verified copies remain available
+for import after unplugging. Inserting a card starts a fresh sync.
 
-The station selects new clips. If there are several, click a row or press **Space** to toggle it.
-Use **Ctrl+A** to toggle all. Without blackbox data, the station imports video only.
-**Erase after verify** sets the saved default. The button lists what will be erased.
-All copies must pass verification. The drone keeps its flash if you leave new clips on the card.
-You can cancel before erasing starts. The station starts rendering automatically unless you clear **Render on import** in Render.
+The station selects new clips. If there are several, click a row or press **Space** on the table
+to toggle it. Use **Ctrl+A** to toggle all. The **Blackbox** option includes the verified
+drone log in the import.
+
+The main button shows the clips and what will be erased. **Erase after import** sets the saved default.
+Press the main button to confirm. If sync is still in progress, the station waits for the selected copies to
+verify before moving them into the library. Press **Escape** or click **Cancel import** to cancel that
+confirmation while sync continues. Originals can only be erased from connected devices.
+The drone keeps its flash if you leave new clips out. The station starts rendering automatically unless
+you clear **Render on import** in Render.
 
 ### Auto
 
 **Auto is off on launch. Turning it on authorizes verified erasure and public YouTube uploads
 for this session.** Choose the account and playlist in Publish and enable telemetry in Render first.
-Click **Auto** or press **A**. When the card holds exactly one new video and the drone has blackbox data,
-the station copies and verifies both, erases the originals even if manual erase is off, synchronizes,
-renders and publishes that flight. It then waits for the next flight. Other queued videos stay untouched.
+Click **Auto** or press **A**. When both devices are connected, the card holds exactly one new video,
+and the drone has blackbox data, Auto confirms the import. It waits for verification, erases the originals
+using its own erase setting, synchronizes, renders and publishes that flight. It then waits for the next flight.
+Other queued videos stay untouched.
 
 Turning Auto off prevents the next upload. An upload in progress continues until you stop it with **Escape**.
 An error turns Auto off so you can inspect the log and retry manually.

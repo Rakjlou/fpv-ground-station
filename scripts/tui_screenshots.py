@@ -10,14 +10,14 @@ from PIL import Image
 from fpv_uploader.config import Config
 from fpv_uploader.console import JobObserver
 from fpv_uploader.flightdata import Flight
-from fpv_uploader.importer import Device as ImportDevice, Phase
+from fpv_uploader.importer import Device as ImportDevice, Phase, StagedFile
 from fpv_uploader.pipeline import PublishPreview
 from fpv_uploader.render_sidecar import RenderSidecar, RenderTrack
 from fpv_uploader.sources import Source
 from fpv_uploader.sync import synchronize
 from fpv_uploader.trim import Timeline
 from fpv_uploader.tui import FpvUploaderApp
-from fpv_uploader.tui.model import Clip, Device, ImportJob, Job, Lane, Links, Log, Recording, Status
+from fpv_uploader.tui.model import Clip, Device, Job, Links, Log, Recording, Status
 from fpv_uploader.tui.preview import PreviewFrame, Telemetry
 from fpv_uploader.tui.station import Station
 
@@ -78,14 +78,22 @@ class ScreenshotStation(Station):
     def prepare_publish(self, *args, **kwargs):
         pass
 
+    def show_synced_import(self):
+        self.staged_clips = {
+            c.path: StagedFile(c.path, c.stamp, EXAMPLE / c.name, (0, 0, c.size, 0), c.size)
+            for c in self.clips if not c.imported
+        }
+        self.staged_flash = StagedFile(None, None, EXAMPLE / "blackbox.bbl", (0, 0, self.flash, 0), self.flash)
+
+    def syncing(self, device):
+        return self.lanes[device].phase == Phase.COPYING
+
     def show_import_progress(self):
-        card, drone = Lane(ImportDevice.CARD, Phase.VERIFYING), Lane(ImportDevice.DRONE, Phase.COPYING)
-        card.meter.update(300_000_000, 924_000_000, 1)
-        drone.meter.update(4_270_000, self.flash, 1)
-        drone.meter.started, drone.meter.rate = 1, 90_000
-        self.drone.lamp = self.card.lamp = "busy"
-        self.import_job = ImportJob(self.plan, True,
-                                    {ImportDevice.CARD: card, ImportDevice.DRONE: drone})
+        card, drone = self.lanes[ImportDevice.CARD], self.lanes[ImportDevice.DRONE]
+        card.phase = drone.phase = Phase.COPYING
+        card.clip = self.clips[0].path
+        card.meter.update(520_000_000, self.clips[0].size, 25, 0)
+        drone.meter.update(4_270_000, self.flash, 48, 0)
         self.add_event("Downloading blackbox logs over USB (about 90 KB/s)")
 
     def show_links(self):
@@ -148,7 +156,7 @@ async def main(folder):
         app.animation_level = "none"
         app.stage = stage
         if name == "import":
-            station.clips = station.clips[:1]
+            station.show_synced_import()
         elif name == "auto":
             station.clips = []
             station.flash = 0

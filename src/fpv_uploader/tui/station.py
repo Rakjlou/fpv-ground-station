@@ -2,10 +2,13 @@
 
 Workers have separate caches for the card and the library. They send progress
 and completion through one queue. Only tick and actions called by the UI change
-the station. The import's erase boundary shares a lock with Stop and Quit.
+the station. Verified files stay in a cache until a confirmed plan can commit.
+The commit's erase boundary shares a lock with Stop and Quit.
 """
 
 import random
+import shutil
+import sys
 import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +17,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from PIL import Image
@@ -26,13 +29,16 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
-from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Recording, Status, SyncTrace, Templates, metadata_error
+from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording, Status, SyncTrace, Templates, metadata_error
 
 POLL_SECONDS = 1
 PORT_RETRY_SECONDS = 4
+SETTLE_SECONDS = 3  # wait before copying a clip again after another program changed it
 PROGRESS_INTERVAL = 0.1
 EVENT_LIMIT = 2000
 TRACE_LIMIT = 5  # recordings that keep their sync trace in memory
+SYNC_WORKERS = {ImportDevice.CARD: "sync-card", ImportDevice.DRONE: "sync-drone"}
+SYNC_NAMES = {ImportDevice.CARD: "SD card", ImportDevice.DRONE: "Drone"}
 
 
 class Stopped(FpvError):
@@ -41,6 +47,14 @@ class Stopped(FpvError):
 
 def _error_text(error):
     return (str(error) or type(error).__name__) if error else ""
+
+
+def _mount_stamp(root):
+    """Compare the mounted volume even when another card takes the same path."""
+    try:
+        return importer.file_stamp(root)[:2]
+    except OSError:
+        return None
 
 
 def _ffprobe(cfg):
@@ -84,6 +98,14 @@ class Station:
         self.clips: list[Clip] = []
         self.recordings: list[Recording] = []
         self.import_job: ImportJob | None = None
+        self.lanes = {device: Lane(device) for device in ImportDevice}
+        self.staged_clips: dict[Path, importer.StagedFile] = {}
+        self.staged_flash: importer.StagedFile | None = None
+        self.staging: Path | None = None
+        self._card_mount = None
+        self._card_epoch = 0
+        self._known_stamps = {}
+        self._probe_used = self._consumed_flash = None
         self.links: Links | None = None
         self.link_error = ""
         self.playlists: dict[str, str] = {}
@@ -99,6 +121,7 @@ class Station:
         self._started = False
         self._next_poll = 0
         self._probe_after = 0
+        self._card_after = 0
         self._revision = 0
         self._loaded = -1
         self._card_revision = 0
@@ -165,6 +188,8 @@ class Station:
         self._save_settings()
         if allow_flow:
             self.advance_flow()
+        self._advance_import()
+        self._advance_sync()
 
     @property
     def auto_wait(self):
@@ -176,8 +201,18 @@ class Station:
             return "Waiting for exactly one new clip"
         if not self.clips[0].seconds:
             return "Cannot read the clip duration"
-        if not self.port or not self.flash or self.drone.lamp not in ("ready", "safe"):
+        if not self.port or not self.flash or not self.drone_ready:
             return "Waiting for blackbox data"
+        for device, verified, name in (
+            (ImportDevice.CARD, self._clip_staged(self.clips[0]), "SD card"),
+            (ImportDevice.DRONE, self.staged_flash is not None, "drone"),
+        ):
+            if not verified:
+                lane = self.lanes[device]
+                if lane.stopped:
+                    return f"Resume {name} sync"
+                if lane.error:
+                    return f"Retry {name} sync"
         return ""
 
     def stop_flow(self, error=""):
@@ -195,8 +230,6 @@ class Station:
             if self.active(Status.PUBLISHING):
                 self.add_event("Auto off. Current upload continues. Press Esc to stop it.")
         elif not self.running and not self.batch and self.cfg and not self.config_error:
-            if self.import_job:
-                self.reset_import()
             self.flow_error = ""
             self.auto = True
 
@@ -213,7 +246,7 @@ class Station:
             self._publish_next()
             return
         if self.auto_job is None:
-            if not self.running and not self.auto_wait and not self.working.keys() & {"card", "probe", "poll"}:
+            if not self.running and not self.auto_wait:
                 if self.start_import(automatic=True):
                     self.auto_job = self.import_job
             return
@@ -336,6 +369,9 @@ class Station:
                         record.drop_preview()
                 if (cfg.videos_dir, cfg.done_dir) != (old.videos_dir, old.done_dir):
                     self._card_revision += 1
+                    self._next_poll = 0
+                if cfg.videos_dir != old.videos_dir and self.armed:
+                    self._fail_armed("The videos folder changed.")
             if old is None or self.erase == old.import_erase:
                 self.erase = cfg.import_erase
             self.cfg, self.state, self.config_error = cfg, state, ""
@@ -382,7 +418,9 @@ class Station:
 
     @property
     def running(self):
-        return bool(self.working.keys() - {"poll", "card", "probe", "reload", "preview", "account"})
+        return self.importing or bool(self.working.keys() - {
+            "poll", "card", "probe", "reload", "preview", "account", *SYNC_WORKERS.values(),
+        })
 
     @property
     def settled(self):
@@ -394,13 +432,17 @@ class Station:
             return self._erase_started
 
     def stop_import(self):
-        job = self.import_job
+        job, armed = self.import_job, self.armed
         with self._erase_lock:
             if self._erase_started:
                 return False
             if job and not job.done:
                 job.cancelled.set()
-            return True
+        if armed:
+            job.done, job.result = True, "Import cancelled."
+            if job.automatic:
+                self.stop_flow()
+        return True
 
     def stop_render(self, *, clear_queue=False):
         if record := self.active(Status.RENDERING):
@@ -415,6 +457,8 @@ class Station:
         if not self.stop_import():
             return False
         self.stopping = True
+        for lane in self.lanes.values():
+            lane.cancelled.set()
         self.stop_render(clear_queue=True)
         self.stop_publish()
         return True
@@ -423,58 +467,106 @@ class Station:
         self.request_shutdown()
         self.stopping = True
         self._threads.shutdown(cancel_futures=True)
+        if self.staging is not None:
+            try:
+                shutil.rmtree(self.staging)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                self.add_event(f"Cannot remove the staging folder: {exc}")
+            self.staging = None
 
     @property
     def importing(self):
         return self.import_job is not None and not self.import_job.done
 
+    @property
+    def armed(self):
+        """The import is confirmed and waits for its copies."""
+        return self.importing and not self.committing
+
+    @property
+    def drone_ready(self):
+        """The flash summary is current and no erase is pending."""
+        return self.drone.lamp in ("ready", "safe")
+
+    def connected(self, device):
+        return bool(self.card_root if device == ImportDevice.CARD else self.port)
+
+    @property
+    def committing(self):
+        return "import" in self.working
+
     def _poll(self):
-        cfg, mounted, importing = self.cfg, self.card_root, self.importing
+        cfg, mounted, mount = self.cfg, self.card_root, self._card_mount
+        mount_only = self.committing or bool(self.working.keys() & {"sync-card", "eject"})
 
         def work():
             ports = msp.stm32_ports()
-            if importing:
-                return ports, mounted if mounted and mounted.is_dir() else None, None, ""
+            if mount_only:
+                present = mounted is not None and _mount_stamp(mounted) == mount
+                return ports, mounted if present else None, mount if present else None, None, ""
             try:
                 root, paths = importer.find_dvr_videos(cfg)
-                return ports, root, [(path, importer.file_stamp(path)) for path in paths], ""
+                return ports, root, _mount_stamp(root), [(path, importer.file_stamp(path)) for path in paths], ""
             except importer.NoCardError:
-                return ports, None, [], ""
+                return ports, None, None, [], ""
             except FpvError as exc:
-                return ports, None, [], str(exc)
+                return ports, None, None, [], str(exc)
             except OSError:
-                return ports, None, [], "The DVR card was disconnected."
+                return ports, None, None, [], "The DVR card was disconnected."
 
         def finished(result, error):
             if error or self.stopping:
                 return
-            ports, root, stamps, detail = result
+            ports, root, stamp, stamps, detail = result
             port = self.port if self.port in ports else next(iter(ports), None)
             if port != self.port:
+                lane = self.lanes[ImportDevice.DRONE]
+                self._lost_device(ImportDevice.DRONE)
+                lane.stopped = False
                 self.port, self.flash, self.flash_total = port, 0, 0
                 self._probe_after = 0
                 self.drone = Device(detail="Checking blackbox" if port else "Plug in USB",
                                     lamp="attention" if port else "absent")
-            if port and self.clock() >= self._probe_after and not self.importing:
+            if port and self.clock() >= self._probe_after and not self.committing and "sync-drone" not in self.working:
                 self._probe(port)
-            if root != self.card_root:
-                # An ejected card leaves the system before the user removes it from the reader.
-                ejected = root is None and self.card.lamp == "safe"
-                self.card_root = root
-                self.card = (Device(detail="Ejected", lamp="safe") if ejected else
-                             Device("DVR" if root else "", "Reading clips" if root else
-                                    detail or "Insert the DVR card", "ready" if root else "absent"))
-                self.clips = []
-                self._card_scan = None
-            elif not root and self.card.lamp != "safe":
+            if self._card_mount != mount:  # an eject or worker detected removal while polling
+                return
+            if (root, stamp) != (self.card_root, self._card_mount):
+                if self.card_root is not None:
+                    self._remove_card(ejected=root is None and self.card.lamp == "safe")
+                if root is not None and stamp is not None and not self.committing and "eject" not in self.working:
+                    if self._card_epoch:
+                        self.add_event("SD card mounted again. Syncing its clips again.")
+                    self._card_epoch += 1
+                    self._drop_clips()
+                    self.clips = []
+                    self.lanes[ImportDevice.CARD].stopped = False
+                    self.lanes[ImportDevice.CARD].phase = Phase.WAITING
+                    self.card_root, self._card_mount = root, stamp
+                    self.card = Device("DVR", "Reading clips", "ready")
+            if self.card_root is None and self.card.lamp != "safe":
                 self.card.detail = detail or "Insert the DVR card"
-            if root and stamps is not None and not self.importing:
+            if self.card_root is not None and stamps is not None and not self.committing:
                 self._read_card(root, stamps)
 
         self._submit("poll", work, finished)
 
+    def _remove_card(self, *, ejected=False):
+        self._lost_device(ImportDevice.CARD)
+        self.card_root = self._card_mount = self._card_scan = None
+        self.card = Device(detail="Ejected" if ejected else "Insert the DVR card", lamp="safe" if ejected else "absent")
+
+    def _lost_device(self, device):
+        lane = self.lanes[device]
+        lane.cancelled.set()
+        lane.error = ""
+        self._fail_waiting(device, "disconnected before its data was verified.")
+
     def _read_card(self, root, stamps):
         cfg, revision = self.cfg, self._card_revision
+        epoch = self._card_epoch
         scan = root, revision, stamps
         if scan == self._card_scan:
             return
@@ -489,16 +581,26 @@ class Station:
                 seconds = self._card_cache[stamp] if stamp in self._card_cache else _duration(ffprobe, path)
                 cache[stamp] = seconds
                 saved = importer.already_imported(cfg, path, index=index)
-                clips.append(Clip(path, size, seconds, saved, not saved))
+                clips.append(Clip(path, size, seconds, saved, not saved, stamp))
             self._card_cache = cache
             return clips
 
         def finished(clips, error):
-            if error or self.importing or root != self.card_root or revision != self._card_revision:
+            if (error or self.committing or root != self.card_root or epoch != self._card_epoch
+                    or revision != self._card_revision):
                 return
             selected = {(c.path, c.size, c.imported): c.selected for c in self.clips}
             for c in clips:
                 c.selected = selected.get((c.path, c.size, c.imported), c.selected)
+            current = dict(stamps)
+            if any(not c.imported and self._known_stamps.get(c.path) != current[c.path] for c in clips):
+                if self.drone_ready and (self._consumed_flash is not None or not self.flash):
+                    self._probe_after = self._next_poll = 0
+                self._consumed_flash = None
+            self._known_stamps = current
+            for path, staged in tuple(self.staged_clips.items()):
+                if current.get(path) != staged.source_stamp:
+                    self._drop_clips((path,))
             self.clips = clips
             self._card_scan = scan
 
@@ -523,88 +625,342 @@ class Station:
                 self.drone.short_detail = ""
                 self.drone.identity, flash = result
                 self.flash, self.flash_total = flash.used if flash.supported else 0, flash.total
-                ready = flash.ready or not flash.supported
+                ready = not flash.busy
                 self.drone.lamp, self.drone.detail = ("ready", "") if ready else ("attention", "Blackbox flash is busy.")
+                # Leave the port alone once it is read, so that Betaflight Configurator can use it.
                 self._probe_after = float("inf") if ready else self.clock() + PORT_RETRY_SECONDS
+                if ready and self.flash != self._probe_used:
+                    if self.staged_flash is not None and self.staged_flash.size != self.flash:
+                        self._drop_flash()
+                    self._probe_used = self.flash
+                    self._consumed_flash = None
+                    self.lanes[ImportDevice.DRONE].error = ""
 
         self._submit("probe", work, finished)
 
-    @property
-    def retrying_import(self):
-        return bool(self.import_job and self.import_job.error)
+    def _drop_clips(self, paths=None):
+        for path in tuple(self.staged_clips) if paths is None else paths:
+            self.staged_clips.pop(path).path.unlink(missing_ok=True)
 
-    @property
-    def plan(self):
-        if self.retrying_import:
-            old = self.import_job.plan
-            previous = {(c.path, c.size) for c in old.clips}
-            clips = tuple(c for c in self.clips if (c.path, c.size) in previous and not c.imported)
-            use_blackbox, erase = bool(old.port), old.erase
-        else:
-            clips = tuple(c for c in self.clips if c.selected)
-            use_blackbox, erase = self.download, self.erase
-        port = self.port if use_blackbox and self.flash and self.drone.lamp in ("ready", "safe") else None
-        selected = {c.path for c in clips}
-        skipped = [c.path for c in self.clips if c.path not in selected]
-        imported = {c.path for c in self.clips if c.imported}
-        erase_flash = bool(erase and port and importer.may_erase_flash(selected, skipped, imported.__contains__))
-        return ImportPlan(self.card_root, clips, port, erase, erase_flash)
+    def _drop_flash(self):
+        if self.staged_flash is not None:
+            self.staged_flash.path.unlink(missing_ok=True)
+            self.staged_flash = None
+
+    def _staging_ready(self, devices):
+        """Use the cache in the current videos folder. Report a failure on the devices that need it."""
+        target = self.cfg.videos_dir / importer.STAGING_NAME
+        if self.staging == target:
+            return True
+        try:
+            if self.staging is not None:
+                for lane in self.lanes.values():
+                    lane.cancelled.set()
+                if any(map(self.syncing, ImportDevice)):
+                    return False  # a worker may still write to the old cache, so try again on the next tick
+                shutil.rmtree(self.staging)
+                self.staging = None
+                self.staged_clips.clear()
+                self.staged_flash = None
+                self.lanes = {device: Lane(device) for device in ImportDevice}
+            self.staging = importer.reset_staging(self.cfg)
+        except (OSError, FpvError) as exc:
+            for device in devices:
+                if not self.lanes[device].error:
+                    self._sync_error(device, f"Cannot prepare the staging folder: {exc}")
+            return False
+        return True
 
     @property
     def card_loaded(self):
         return bool(self._card_scan and self._card_scan[:2] == (self.card_root, self._card_revision))
 
     @property
-    def can_import(self):
-        return (self.cfg is not None and not self.config_error and self.card_root is not None
-                and (not self.retrying_import or self.import_job.plan.card == self.card_root)
-                and self.card_loaded and bool(self.plan.clips)
-                and (self.import_job is None or self.retrying_import) and not self.stopping)
+    def card_wanted(self):
+        if self.armed:
+            return self.import_job.plan.clips
+        return tuple(c for c in self.clips if c.selected or (self.auto and not c.imported))
 
-    def reset_import(self):
-        self.import_job = None
-        if self.card_root is None:
-            self.card = Device(detail="Insert the DVR card")
-        self.erase, self.download = self.cfg.import_erase, True
+    def syncing(self, device):
+        return SYNC_WORKERS[device] in self.working
+
+    def _sync_available(self, device):
+        lane = self.lanes[device]
+        return self.connected(device) and not lane.stopped and not lane.error and not self.stopping
+
+    def sync_action(self, device):
+        lane = self.lanes[device]
+        if not self.connected(device) or self.stopping or (device == ImportDevice.CARD and "eject" in self.working):
+            return ""
+        if self.syncing(device):
+            return "" if lane.cancelled.is_set() else "pause"
+        if lane.stopped:
+            return "resume"
+        if lane.error:
+            return "retry"
+        return ""
+
+    def stop_sync(self, device):
+        if self.sync_action(device) != "pause":
+            return
+        lane = self.lanes[device]
+        lane.stopped = True
+        lane.cancelled.set()
+        self._fail_waiting(device, "sync was paused.")
+
+    def resume_sync(self, device):
+        if self.sync_action(device) in ("resume", "retry"):
+            lane = self.lanes[device]
+            lane.stopped, lane.error = False, ""
+            lane.phase, lane.clip = Phase.WAITING, None
+
+    def _advance_sync(self):
+        if not self.cfg or self.config_error:
+            return
+        if self.staging is not None and self.staging.parent != self.cfg.videos_dir:
+            if self.committing or not self._staging_ready(ImportDevice):
+                return
+        pending = []
+        if (self._sync_available(ImportDevice.CARD) and self.card_loaded and not self.committing
+                and self.clock() >= self._card_after
+                and not self.working.keys() & {"poll", "card", "eject", "sync-card"}):
+            if clip := next((c for c in self.card_wanted if not self._clip_staged(c)), None):
+                pending.append((ImportDevice.CARD, clip))
+        if (self._sync_available(ImportDevice.DRONE) and self.drone_ready
+                and self.flash and self.flash != self._consumed_flash and self.staged_flash is None
+                and not self.working.keys() & {"sync-drone", "probe"}
+                and not (self.committing and self.import_job.plan.erase_flash)):
+            pending.append((ImportDevice.DRONE, None))
+        if pending and self._staging_ready([device for device, _ in pending]):
+            for device, clip in pending:
+                self._sync(device, clip)
+
+    def _sync(self, device, clip):
+        lane = self.lanes[device]
+        lane.phase, lane.meter, lane.cancelled = Phase.COPYING, Meter(total=clip.size if clip else self.flash), Event()
+        cancelled = lane.cancelled
+        lane.clip = clip.path if clip else None
+        folder, root, mount, port = self.staging, self.card_root, self._card_mount, self.port
+        epoch = self._card_epoch
+        progress = self._progress(lane.meter.update)
+
+        def check():
+            if cancelled.is_set():
+                raise Stopped("Sync paused.")
+
+        def status(_, phase):
+            if phase in (Phase.COPYING, Phase.VERIFYING):
+                self._events.put((setattr, (lane, "phase", phase)))
+
+        def work():
+            try:
+                if clip:
+                    staged = importer.sync_clip(clip.path, folder, progress=progress, check_cancelled=check, status=status)
+                else:
+                    with self._port_lock:
+                        staged = importer.sync_flash(port, folder, out=self._out, progress=progress,
+                                                     check_cancelled=check, status=status)
+                return staged, "", False
+            except importer.SourceChanged:
+                return None, "", _mount_stamp(root) != mount
+            except Exception as exc:
+                if cancelled.is_set():
+                    return None, "", False
+                try:
+                    removed = _mount_stamp(root) != mount if clip else port not in msp.stm32_ports()
+                except OSError:
+                    removed = False
+                return None, "" if removed else _error_text(exc), removed
+
+        def finished(result, error):
+            staged, failure, removed = result if result is not None else (None, _error_text(error), False)
+            if self.lanes[device] is not lane or self.stopping or (clip and epoch != self._card_epoch):
+                if staged and folder == self.staging:
+                    staged.path.unlink(missing_ok=True)
+                return
+            if removed:
+                if clip and root == self.card_root:
+                    self._remove_card()
+                elif not clip and port == self.port:
+                    self._lost_device(device)
+                    self.port, self.flash, self.flash_total = None, 0, 0
+                    self.drone = Device(detail="Plug in USB")
+                self._next_poll = 0
+            if staged and clip and clip.stamp != staged.source_stamp:
+                staged.path.unlink(missing_ok=True)
+                staged = None
+            if clip and not (staged or failure or removed or cancelled.is_set()):
+                # Read the card again before the next attempt. The new stamp also fails an armed import.
+                self.add_event(f"{clip.name} is still being written. Waiting to sync it again.")
+                self._card_after = self.clock() + SETTLE_SECONDS
+                self._card_scan = None
+            if staged is not None:
+                lane.clip = None
+                self.add_event(f"{SYNC_NAMES[device]} sync: {clip.name if clip else 'blackbox logs'} verified.")
+                if clip:
+                    self.staged_clips[clip.path] = staged
+                else:
+                    self.staged_flash = staged
+                    if staged.size != self._probe_used:
+                        self.flash = self._probe_used = staged.size
+                lane.phase = Phase.VERIFIED
+            elif failure and not cancelled.is_set():
+                self._sync_error(device, failure)
+            elif not lane.stopped:
+                lane.phase, lane.clip = Phase.WAITING, None
+
+        self._submit(SYNC_WORKERS[device], work, finished)
+
+    def _sync_error(self, device, message):
+        self.lanes[device].error = message
+        name = SYNC_NAMES[device]
+        self.add_event(f"{name} sync: {message}")
+        if not self._fail_waiting(device, f"sync failed: {message}") and self.auto and self.auto_job is None:
+            self.stop_flow(f"{name} sync failed: {message}")
+
+    def _out(self, message):
+        self._events.put((self.add_event, (message,)))
+
+    def _clip_staged(self, clip):
+        staged = self.staged_clips.get(clip.path)
+        return staged is not None and staged.source_stamp == clip.stamp
+
+    def clip_status(self, clip):
+        if self._clip_staged(clip):
+            return "SYNCED"
+        if self.syncing(ImportDevice.CARD) and self.lanes[ImportDevice.CARD].clip == clip.path:
+            return "SYNCING"
+        return "IMPORTED" if clip.imported else "NEW"
+
+    @property
+    def card_meter(self):
+        lane = self.lanes[ImportDevice.CARD]
+        wanted = self.card_wanted
+        copies = [c for c in wanted if self._clip_staged(c)]
+        partial = lane.meter.amount if any(c.path == lane.clip for c in wanted) else 0
+        return Meter(sum(c.size for c in copies) + partial, sum(c.size for c in wanted), lane.meter.rate), len(copies), len(wanted)
+
+    def _plan(self, *, automatic=False):
+        """Snapshot clip metadata so later edits cannot change a shown or armed plan."""
+        wanted = tuple(c for c in self.clips if c.selected or (automatic and not c.imported))
+        card_sync = self.card_loaded and self._sync_available(ImportDevice.CARD) and "eject" not in self.working
+        clips = tuple(replace(c) for c in wanted if self._clip_staged(c) or card_sync)
+        use_flash = automatic or self.download
+        waiting = self.flash and self._sync_available(ImportDevice.DRONE) and self.drone_ready
+        size = (self.staged_flash.size if self.staged_flash else self.flash if waiting else 0) if use_flash else 0
+        port = self.port if size and size == self.flash and self.drone_ready else None
+        erase = automatic or self.erase
+        selected = {c.path for c in clips}
+        skipped = [c.path for c in self.clips if c.path not in selected]
+        imported = {c.path for c in self.clips if c.imported}
+        erase_flash = bool(erase and port and importer.may_erase_flash(selected, skipped, imported.__contains__))
+        return ImportPlan(self.card_root, clips, port, bool(erase and self.card_root), erase_flash, size,
+                          self._card_epoch)
+
+    @property
+    def plan(self):
+        return self._plan()
+
+    @property
+    def can_import(self):
+        return bool(self.cfg and not self.config_error and self.plan.clips and not self.importing
+                    and not self.stopping and "eject" not in self.working
+                    and (self.staging is None or self.staging.parent == self.cfg.videos_dir))
 
     def start_import(self, shown: ImportPlan | None = None, *, automatic=False):
-        plan = self.plan
+        plan = self._plan(automatic=automatic)
         if automatic:
-            if self.auto_wait or self.import_job or not self.auto:
+            if (self.auto_wait or self.importing or not self.auto or len(plan.clips) != 1
+                    or not plan.erase or not plan.erase_flash or not plan.flash_size):
                 return False
-            plan = ImportPlan(self.card_root, tuple(self.clips), self.port, True, True)
         elif not self.can_import or (shown is not None and shown != plan):
             return False
-        cfg, retrying = self.cfg, self.retrying_import
-        lanes = {ImportDevice.CARD: Lane(ImportDevice.CARD)}
-        lanes[ImportDevice.CARD].meter.total = sum(c.size for c in plan.clips)
-        if plan.port:
-            lanes[ImportDevice.DRONE] = Lane(ImportDevice.DRONE)
-            lanes[ImportDevice.DRONE].meter.total = self.flash
-        job = self.import_job = ImportJob(plan, automatic or self.auto_render, lanes)
+        self.import_job = ImportJob(plan, automatic or self.auto_render, automatic)
+        if plan.flash_size:
+            self._consumed_flash = None
+        self.flow_error = ""
+        self.add_event("Import confirmed.")
+        self._advance_import()
+        return True
+
+    def _awaiting(self, plan, device):
+        if device == ImportDevice.CARD:
+            return any(not self._clip_staged(c) for c in plan.clips)
+        return bool(plan.flash_size and (self.staged_flash is None or self.staged_flash.size != plan.flash_size))
+
+    def _fail_waiting(self, device, reason):
+        """Fail an armed import that still needs data from this device."""
+        waiting = self.armed and self._awaiting(self.import_job.plan, device)
+        if waiting:
+            self._fail_armed(f"{SYNC_NAMES[device]} {reason}")
+        return waiting
+
+    def _fail_armed(self, message):
+        job = self.import_job
+        job.done, job.error = True, f"Import cancelled. {message} Nothing was imported or erased."
+        self.add_event(job.error)
+
+    def _advance_import(self):
+        """Wait for the frozen selection, reducing erase authority if a device leaves."""
+        if not self.armed:
+            return
+        job, plan = self.import_job, self.import_job.plan
+        if plan.card_epoch != self._card_epoch:
+            self._fail_armed("The SD card changed.")
+            return
+        if plan.flash_size and plan.flash_size != self._probe_used:
+            self._fail_armed("The blackbox flash changed.")
+            return
+        if job.automatic and (self.card_root != plan.card or self.port != plan.port):
+            self._fail_armed("Auto requires both devices to stay connected.")
+            return
+        for device in ImportDevice:
+            if self._awaiting(plan, device):
+                if not self._sync_available(device):
+                    self._fail_armed(f"{SYNC_NAMES[device]} sync is unavailable.")
+                elif device == ImportDevice.CARD and self.card_loaded and any(
+                        self._known_stamps.get(c.path) != c.stamp for c in plan.clips):
+                    self._fail_armed("A selected SD card clip changed.")
+                return
+        erase_card = plan.erase and plan.card == self.card_root
+        erase_flash = plan.erase_flash and plan.port == self.port
+        if ((erase_card or erase_flash) and "poll" in self.working
+                or erase_card and self.working.keys() & {"sync-card", "card"}
+                or erase_flash and self.working.keys() & {"sync-drone", "probe"}):
+            return
+        self._commit(job, plan.card if erase_card else None, plan.port if erase_flash else None)
+
+    def _commit(self, job, card, port):
+        cfg, plan = self.cfg, job.plan
+        clips = [self.staged_clips[c.path] for c in plan.clips]
+        dump = self.staged_flash if plan.flash_size else None
+        deleted = set()
+        flash_empty = False
+
+        def check():
+            if job.cancelled.is_set():
+                raise Stopped("Import cancelled.")
 
         def status(device, phase):
-            if device == ImportDevice.CARD and phase == Phase.ERASING:
+            if phase == Phase.ERASING:
                 with self._erase_lock:
-                    if job.cancelled.is_set():
-                        raise Stopped("Import cancelled.")
+                    check()
                     self._erase_started = True
             self._events.put((self._import_status, (job, device, phase)))
 
-        def out(message):
-            self._events.put((self.add_event, (message,)))
-
         def event(update):
+            nonlocal flash_empty
+            if isinstance(update, importer.ClipDeleted):
+                deleted.add(update.path)
+            else:
+                flash_empty = True
             self._events.put((self._import_event, (job, update)))
 
         def work():
-            # A card-only import can run while the port is being probed.
-            with self._port_lock if plan.port else nullcontext():
-                return importer.run_import(
-                    cfg, keep=not plan.erase, no_blackbox=not plan.port, port=plan.port, card=plan.card,
-                    videos=[c.path for c in plan.clips], cancelled=job.cancelled,
-                    out=out, progress=lambda device: self._progress(lanes[device].meter.update),
-                    status=status, keep_flash=not plan.erase_flash, event=event, single_flight=automatic,
+            with self._port_lock if port else nullcontext():
+                return importer.commit_import(
+                    cfg, clips, dump, card=card, port=port, erase=bool(card), erase_flash=bool(port),
+                    single_flight=job.automatic, out=self._out, status=status, event=event, check_cancelled=check,
                 )
 
         def finished(result, error):
@@ -612,33 +968,69 @@ class Station:
                 self._erase_started = False
             job.done, job.error = True, _error_text(error)
             if error:
-                for lamp in (self.card, self.drone):
-                    if lamp.lamp == "busy":
-                        lamp.lamp, lamp.detail, lamp.phase = "attention", "Check the import result", None
-            else:
+                self._probe_after = 0  # the commit may have failed because the flash changed
+            for device, lamp in ((ImportDevice.CARD, self.card), (ImportDevice.DRONE, self.drone)):
+                erasing = self.lanes[device].phase == Phase.ERASING
+                if lamp.lamp == "busy":
+                    # After a failed flash erase, only a new probe can tell that the drone is safe to unplug.
+                    lamp.lamp = "attention" if erasing and device == ImportDevice.DRONE else "ready"
+                if erasing:
+                    self.lanes[device].phase = Phase.WAITING
+            committed = {copy.source for copy in clips if result or not copy.path.exists()}
+            for source in committed:
+                self.staged_clips.pop(source, None)
+            for clip in self.clips:
+                if clip.path in committed:
+                    clip.imported, clip.selected = True, False
+            if dump and (result or not dump.path.exists()):
+                self.staged_flash = None
+                self._consumed_flash = None if flash_empty else dump.size
+            if result:
                 job.folders = (result.folder,)
                 if job.auto_render:
                     self._auto_folders.add(result.folder)
+                count = len(clips)
+                originals = ("Originals erased" if deleted and (not dump or flash_empty) else
+                             "Copied clips erased · Flash kept" if deleted else
+                             "Flash erased · Clips kept" if flash_empty else "Originals kept")
+                job.result = f"{count} {'clip' if count == 1 else 'clips'} imported · {originals}"
             self.reload(card_changed=True)
 
-        self.flow_error = ""
-        self.add_event("Retrying import." if retrying else "Import started.")
-        return self._submit("import", work, finished)
+        self._submit("import", work, finished)
 
     def _import_status(self, job, device, phase):
-        job.lanes[device].phase = phase
         if device == ImportDevice.CARD:
             lamp, current, expected = self.card, self.card_root, job.plan.card
         else:
             lamp, current, expected = self.drone, self.port, job.plan.port
         if current == expected:
-            lamp.phase = phase
+            self.lanes[device].phase = phase
             lamp.lamp = {Phase.SAFE: "safe", Phase.EJECT_REQUIRED: "attention"}.get(phase, "busy")
 
     def _import_event(self, job, event):
         self.add_event(importer.import_event_message(event))
         if isinstance(event, importer.FlashEmpty) and self.port == job.plan.port:
-            self.flash = 0
+            self.flash = self._probe_used = 0
+
+    @property
+    def can_eject(self):
+        return (sys.platform == "darwin" and self.card_root is not None and not self.stopping
+                and not self.syncing(ImportDevice.CARD) and not self.working.keys() & {"card", "eject"}
+                and not (self.importing and self.import_job.plan.card == self.card_root))
+
+    def eject_card(self):
+        if not self.can_eject:
+            return
+        root = self.card_root
+
+        def finished(released, error):
+            if released and root == self.card_root:
+                self._remove_card(ejected=True)
+            elif self.card_root == root:
+                self.card.lamp = "attention"
+            self._next_poll = 0
+
+        self._submit("eject", partial(importer.release_card, root, self._out), finished)
 
     def _progress(self, apply):
         last = float("-inf")
@@ -939,7 +1331,6 @@ class Station:
                         self.batch[0].drop_preview()
                     elif self.auto_job:
                         self.auto_job = None
-                        self.reset_import()
                         self._probe_after = 0
             self.reload(card_changed=True)
 

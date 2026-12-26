@@ -39,9 +39,13 @@ The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.
 `Station.tick`. The views only display station state. Config and saved state arrive before the library
 scan so device detection and sign-in can start while sources are hashed. Source digests and durations
 are cached by device, inode, size and modification time, including across link renames. The card has
-a separate revision for changes to the imported-video index. Polling checks the mount during an
-import. Import, render and publish can run together, with exclusive render, link and publish access to
-each recording. Import handoff follows the imported folders through linking. Use the stub station in
+a separate revision for changes to the imported-video index. The card and drone have independent sync
+workers that keep verified files in a hidden cache. Polling checks only the mount while the card worker
+is reading it. Confirmation freezes the import membership and erase permissions. The station waits for
+any copies still needed by that plan before committing. Quitting cancels and joins the sync workers
+before removing the cache. Import, render and publish can run together, with exclusive render, link and
+publish access to each recording. Import handoff follows the imported folders through linking.
+Use the stub station in
 `scripts/tui_screenshots.py` to capture the seven review views.
 
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
@@ -87,7 +91,13 @@ and the listed sources' sidecars.
 4. After every copy is verified, renames the temporary folder to `flight_<timestamp>/` and deletes only the videos copied in this import. The station and importer use the same flash rule. Every card video must be selected or already have a name and size match in `videos/` or `done/`. The button limits what the importer may erase. With `--keep`, it leaves the originals in place. On macOS, it ejects a mounted card after verification with `--keep` or after deletion otherwise. The drone port closes after all work on it ends.
 5. Before the first deletion, a transfer error or Ctrl+C cancels the workers. The importer joins them before removing any incomplete folder. If deletion fails, the verified copies stay in place and the flash keeps its logs.
 
-`run_import` reports device phases, deleted clips and an empty flash. An import failure carries the erase result. A card becomes safe after ejection, and a drone becomes safe once its port closes and no erase is pending. `probe_drone` reads the identity and flash summary in a temporary connection. Opening an occupied port raises `PortBusy`.
+`run_import` coordinates the full CLI import. The station calls `reset_staging` for its cache and
+`sync_clip` and `sync_flash` to verify files as devices arrive. Those functions never erase originals.
+`commit_import` publishes a selected group of staged files before any allowed erasure. It checks the
+staged file stamps, the card originals before deletion, and both ends of the live flash before flash
+erasure. An import failure carries the erase result. A card becomes safe after ejection, and a drone
+becomes safe once its port closes and no erase is pending. `probe_drone` reads the identity and flash
+summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 
 **`link` (`link.py`)**:
 - `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
