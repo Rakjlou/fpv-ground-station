@@ -222,6 +222,43 @@ def test_find_clock_rejects_jumps_beyond_local_search(jump_at: float) -> None:
         find_clock(flow, [flight], out=lambda _: None)
 
 
+def test_clock_with_a_curve_inverts() -> None:
+    clock = ClockModel(0.002, 12.3, -8e-7)
+    v = np.linspace(-20, 500, 50)
+    assert clock.to_video(clock.to_fc(v)) == pytest.approx(v, abs=1e-9)
+
+
+def bent_scenario(bend):
+    """A long flight whose log leaves a constant drift by `bend(video time)` seconds."""
+    rng = np.random.default_rng(42)
+    flight = make_flight(12.3, 244, rng)
+    # The strong motion in the second half pulls a straight clock there, away from the start of the flight.
+    flight.gyro[flight.t > 12.3 + 120] *= 8
+    flow = make_flow([flight], 0.00129, 12.3, 240, rng)
+    flight.t = flight.t + bend((flight.t - 12.3) / 1.00129)
+    return flight, flow
+
+
+def parabola(bow: float):
+    return lambda v: 4 * bow * v * (240 - v) / 240 ** 2
+
+
+def test_find_clock_follows_a_slow_change_of_drift() -> None:
+    bend = parabola(0.045)
+    flight, flow = bent_scenario(bend)
+    model = find_clock(flow, [flight], out=lambda _: None)
+    assert model.curve != 0
+    v = np.linspace(5, 235, 50)
+    assert model.to_fc(v) == pytest.approx(12.3 + v * 1.00129 + bend(v), abs=0.012)
+
+
+@pytest.mark.parametrize("bend", [parabola(0.090), lambda v: 0.1 * (v > 80)], ids=["large bow", "jump"])
+def test_find_clock_rejects_a_curve_that_hides_a_fault(bend) -> None:
+    flight, flow = bent_scenario(bend)
+    with pytest.raises(SyncError):
+        find_clock(flow, [flight], out=lambda _: None)
+
+
 def test_find_clock_rejects_unrelated_video(scenario) -> None:
     flights, rng = scenario
     other = [make_flight(f.start, f.duration, np.random.default_rng(99)) for f in flights]

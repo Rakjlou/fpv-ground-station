@@ -7,6 +7,7 @@ Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correl
 1. Search all possible offsets globally with no initial guess, using FFT-based Pearson correlation.
 2. Refine both ends of the clock model together using exact frame intervals.
 3. Check the fitted clock against local peaks in sliding 10-second windows within each log.
+4. If that check fails, allow the drift rate to change slowly over a long flight, and check again under stricter limits.
 If any step fails, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
@@ -48,6 +49,13 @@ MAX_RESIDUAL_STD = 0.020       # s
 MAX_RESIDUAL = 0.050           # s
 MAX_BIAS = 0.015               # s
 MIN_AGREEING = 0.8             # minimum fraction of windows within MAX_RESIDUAL of the model
+# A drift rate that changes during the flight bends the clock. A long real flight bent by 46 ms and left the windows
+# 20.4 ms apart around a straight clock, but 8 ms around a curved one. A curve can also hide a time jump, so it must
+# fit better than a straight clock. With the general limits, it accepted many simulated jumps of 50 to 100 ms.
+MAX_BOW = 0.050                # s, largest distance between a curved clock and its chord
+MIN_CURVE_OVERLAP_S = 120.0    # s, a slow change is not credible in less, and the curve would extrapolate badly
+MAX_CURVE_RESIDUAL_STD = 0.010  # s
+MIN_CURVE_VERIFIED_SPAN = 0.9  # fraction of the overlap that agreeing windows must span
 SAMPLE_FRAMES = 30             # one traced frame pair in this many
 SAMPLE_SIZE = (120, 96)        # px, width and height of a traced frame
 TRACE_COLUMNS = 400            # offset columns of the traced search, more than a terminal can show
@@ -61,12 +69,20 @@ class SyncError(FpvError):
 class ClockModel:
     drift: float      # s/s
     offset: float     # s
+    curve: float = 0.0  # 1/s, half the change of the drift per second of video
 
     def to_fc(self, v: np.ndarray | float) -> np.ndarray | float:
-        return v * (1 + self.drift) + self.offset
+        return v * (1 + self.drift) + self.offset + self.curve * v * v
 
     def to_video(self, t: np.ndarray | float) -> np.ndarray | float:
-        return (t - self.offset) / (1 + self.drift)
+        elapsed, rate = t - self.offset, 1 + self.drift
+        if not self.curve:
+            return elapsed / rate
+        # This form of the quadratic root stays accurate when the curve is close to zero.
+        return 2 * elapsed / (rate + np.sqrt(rate * rate + 4 * self.curve * elapsed))
+
+    def drift_at(self, v: float) -> float:
+        return self.drift + 2 * self.curve * v
 
 
 def _usable(t0: np.ndarray, t1: np.ndarray, flow: np.ndarray) -> np.ndarray:
@@ -352,6 +368,12 @@ def _global_search(t0, t1, img, flights: list[Flight], trace=None, cycle=(1, 1))
     return ClockModel(drift, offset), ratio
 
 
+def _clock_score(logs: _Logs, t0, t1, img, clock: ClockModel) -> float:
+    """Score over all logs, or -1 without enough correlated frame pairs."""
+    score = float(logs.scores(clock.to_fc(t0), clock.to_fc(t1), img))
+    return score if np.isfinite(score) else -1.0
+
+
 def _refine(logs: _Logs, t0, t1, img, seed: ClockModel, history: list | None = None) -> ClockModel:
     """Search jointly for corrections in ms at the two ends of the overlap.
 
@@ -371,8 +393,7 @@ def _refine(logs: _Logs, t0, t1, img, seed: ClockModel, history: list | None = N
         # A short overlap can give a good offset but a poor coarse drift estimate.
         if abs(candidate.drift) > MAX_DRIFT:
             return -1.0
-        s = float(logs.scores(candidate.to_fc(t0), candidate.to_fc(t1), img))
-        return s if np.isfinite(s) else -1.0
+        return _clock_score(logs, t0, t1, img, candidate)
 
     def keep():
         if history is not None and best >= 0:
@@ -397,6 +418,38 @@ def _refine(logs: _Logs, t0, t1, img, seed: ClockModel, history: list | None = N
     if best < 0:
         raise SyncError("Too few correlated frame pairs to refine synchronization.")
     return clock(left, right)
+
+
+def _refine_curve(logs: _Logs, t0, t1, img, seed: ClockModel) -> ClockModel | None:
+    """Search for corrections in ms at the start, middle and end of the overlap, or None without a credible curve."""
+    start, end = logs.overlap(seed, t0[0], t1[-1])
+    length = end - start
+    if length < MIN_CURVE_OVERLAP_S:
+        return None
+
+    def clock(left, middle, right):
+        curve = (left - 2 * middle + right) * 2 / 1000 / length ** 2
+        change = (right - left) / 1000 / length - curve * (start + end)
+        return ClockModel(seed.drift + change, seed.offset + left / 1000 - change * start - curve * start ** 2, curve)
+
+    @cache
+    def score(point):
+        return _clock_score(logs, t0, t1, img, clock(*point))
+
+    best = (0, 0, 0)
+    for step in (20, 8, 4, 2, 1):
+        for _ in range(6):
+            around = (tuple(x + i * step for x, i in zip(best, move)) for move in product((-1, 0, 1), repeat=3))
+            top = max(around, key=score)
+            if score(top) <= score(best):
+                break
+            best = top
+    curved = clock(*best)
+    if abs(curved.curve) * length ** 2 / 4 > MAX_BOW:
+        return None
+    if max(abs(curved.drift_at(v)) for v in (start, end)) > MAX_DRIFT:
+        return None
+    return curved
 
 
 def _windows(logs: _Logs, t0, t1, clock: ClockModel):
@@ -541,6 +594,39 @@ def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel, min_span: flo
     return np.array(windows).T
 
 
+def _verify(
+    logs: _Logs, flow, t0, t1, img, clock: ClockModel, cycle,
+    max_std: float = MAX_RESIDUAL_STD, min_coverage: float = MIN_VERIFIED_SPAN,
+) -> tuple[SyncError | None, str, VerifyTrace | None]:
+    """Return the reason to reject the clock or None, a summary of the matching windows, and the trace."""
+    # Frame pairs rejected for poor flow are still part of the video we will render.
+    # A cluster of sharp windows at one end cannot verify drift across the whole overlap.
+    start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+    report = []
+    error = sd = agreeing = None
+    summary = ""
+    try:
+        starts, ends, residuals = _window_residuals(
+            logs, t0, t1, img, clock, MIN_VERIFIED_SPAN * (end - start), report)
+        bias, std, worst, outliers = _check_residuals(residuals)
+        kept = np.abs(residuals) <= MAX_RESIDUAL
+        if ends[kept].max() - starts[kept].min() < min_coverage * (end - start):
+            raise SyncError("Could not verify clock drift. Matching windows cover too little of the flight.")
+        if std > max_std:
+            raise SyncError(f"Inconsistent synchronization (standard deviation {std * 1e3:.0f} ms).")
+        sd, agreeing = std, len(residuals) - outliers
+        summary = (
+            f"    {agreeing} matching 10-second window(s)" + (f" ({outliers} outlier(s) dropped)" if outliers else "")
+            + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
+    except SyncError as exc:
+        error = exc
+    trace = VerifyTrace(
+        *cycle, np.array([window[:3] for window in report]), WINDOW_SHIFTS.copy(),
+        np.array([window[3] for window in report], np.float32), MAX_RESIDUAL, float(t1[-1]), sd, agreeing,
+    ) if report else None
+    return error, summary, trace
+
+
 def find_clock(
     flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print,
     trace: Callable[[object], None] | None = None, cycle: tuple[int, int] = (1, 1),
@@ -562,28 +648,20 @@ def find_clock(
         trace(window)
     out(f"    Refined offset: {clock.offset:+.3f} s, drift: {clock.drift * 1e3:+.2f} ms/s")
 
-    # Frame pairs rejected for poor flow are still part of the video we will render.
-    # A cluster of sharp windows at one end cannot verify drift across the whole overlap.
-    start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
-    min_span = MIN_VERIFIED_SPAN * (end - start)
-    report = [] if trace else None
-    sd = agreeing = None
-    try:
-        starts, ends, residuals = _window_residuals(logs, t0, t1, img, clock, min_span, report)
-        bias, std, worst, outliers = _check_residuals(residuals)
-        kept = np.abs(residuals) <= MAX_RESIDUAL
-        if ends[kept].max() - starts[kept].min() < min_span:
-            raise SyncError("Could not verify clock drift. Matching windows cover too little of the flight.")
-        sd, agreeing = std, len(residuals) - outliers
-    finally:
-        # A rejected clock is shown with the windows that rejected it.
-        if report:
-            trace(VerifyTrace(*cycle, np.array([window[:3] for window in report]), WINDOW_SHIFTS.copy(),
-                              np.array([window[3] for window in report], np.float32), MAX_RESIDUAL, float(t1[-1]),
-                              sd, agreeing))
-    out(f"    {len(residuals) - outliers} matching 10-second window(s)"
-        + (f" ({outliers} outlier(s) dropped)" if outliers else "")
-        + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
+    error, summary, verified = _verify(logs, flow, t0, t1, img, clock, cycle)
+    if error and (curved := _refine_curve(logs, t0, t1, img, clock)):
+        curve_error, *result = _verify(
+            logs, flow, t0, t1, img, curved, cycle, MAX_CURVE_RESIDUAL_STD, MIN_CURVE_VERIFIED_SPAN)
+        if not curve_error:
+            out(f"    A constant drift does not fit. Curved clock: {curved.offset:+.3f} s, drift from "
+                f"{curved.drift_at(t0[0]) * 1e3:+.2f} to {curved.drift_at(t1[-1]) * 1e3:+.2f} ms/s")
+            clock, error, (summary, verified) = curved, None, result
+    # A rejected clock is shown with the windows that rejected it.
+    if trace and verified:
+        trace(verified)
+    if error:
+        raise error
+    out(summary)
     return clock
 
 
@@ -604,7 +682,7 @@ def synchronize(
         clock = find_clock(flow, flights, observer.message, trace)
         start_note = "after" if clock.offset > 0 else "before"
         observer.message(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
-            f"clock drift {clock.drift * 1e3:+.2f} ms/s")
+            f"mean clock drift {clock.drift_at((flow[0, 0] + flow[-1, 1]) / 2) * 1e3:+.2f} ms/s")
         return flights, clock
 
     aligned = []
