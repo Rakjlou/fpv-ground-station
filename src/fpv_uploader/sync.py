@@ -12,12 +12,12 @@ Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correl
 If no clock passes, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
 from itertools import product
 from pathlib import Path
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -25,12 +25,14 @@ import numpy as np
 from .console import JobObserver
 from .errors import FpvError
 from .flightdata import Flight
-from .media import run_ffprobe
+from .media import ffprobe_command, ffprobe_error, process_stdout
 from .osd_events import OsdLookup
-from .sync_trace import FlowSample, OsdSearch, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from .sync_trace import FlowSample, FrameTimes, OsdSearch, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
 from .trim import may_keep
 
 FLOW_W, FLOW_H = 360, 288
+FRAME_TIMES_INTERVAL_S = .25   # seconds between updates while ffprobe lists decoded frames
+MS_PER_SECOND = 1000
 TRACKED_BAND = (0.08, 0.72)    # fraction of the frame height between the top strip and the bottom OSD block
 MAX_PAIR_GAP = 0.12            # maximum gap between consecutive frames (s)
 BIN = 0.02                     # global search step (s)
@@ -125,26 +127,63 @@ def _flow_sample(frame, p0, p1, status, inliers, rows: list) -> FlowSample:
         *map(float, motion), (t0 + t1) / 2, _axis_rates(dx, dy, ang, t1 - t0).astype(np.float32))
 
 
-def video_frame_times(ffprobe: Path, video: Path) -> tuple[np.ndarray, float]:
+def video_frame_times(ffprobe: Path, video: Path, observer: JobObserver | None = None, *,
+                      duration: float = 0.0) -> tuple[np.ndarray, float]:
     """Return decoded frame timestamps relative to the first frame, and the absolute origin, both in seconds.
 
     Empty AVI packets account for about 15% missing frames.
     The timestamps of frames that are present are reliable and can be used directly for synchronization.
     Read decoded frames rather than packets: the DVR sometimes writes a packet with corrupt JPEG data,
     which the decoder drops, and compute_flow must pair every frame it decodes with its own timestamp.
+    The caller supplies the container duration for the observer's progress and live ribbon.
     """
-    # Decoding takes about 17 s for 9 minutes of video on an Apple Silicon Mac, small next to the optical flow.
-    stdout = run_ffprobe(ffprobe, video, ["-select_streams", "v:0", "-show_entries", "frame=pts_time"], "csv=p=0")
+    observer = observer if observer is not None else JobObserver()
+    observer.check()
+    if observer.wants_sync:
+        observer.sync(FrameTimes(np.empty(0), duration))
+
+    command = ffprobe_command(ffprobe, video, ["-select_streams", "v:0", "-show_entries", "frame=pts_time"], "csv=p=0")
+    total = round(duration * MS_PER_SECOND)
     times = []
-    for line in stdout.splitlines():
-        value = line.strip().rstrip(",")
-        if value not in ("", "N/A"):
-            times.append(float(value))
+    sent = 0
+    last_update = monotonic()
+
+    def report():
+        nonlocal sent
+        if len(times) == sent:
+            return
+        origin = times[0]
+        batch = np.array([value - origin for value in times[sent:]])
+        sent = len(times)
+        if not np.isfinite(batch).all():
+            return
+        observer.progress(round(batch[-1] * MS_PER_SECOND), total)
+        if observer.wants_sync:
+            observer.sync(FrameTimes(batch, duration))
+
+    try:
+        with process_stdout(command, encoding="utf-8") as stdout:
+            for line in stdout:
+                value = line.strip().rstrip(",")
+                if value not in ("", "N/A"):
+                    times.append(float(value))
+                now = monotonic()
+                if now - last_update >= FRAME_TIMES_INTERVAL_S:
+                    observer.check()
+                    report()
+                    last_update = now
+            observer.check()
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise ffprobe_error(command, exc) from exc
     pts = np.array(times)
     if len(pts) < 2 or not np.isfinite(pts).all() or np.any(np.diff(pts) <= 0):
         raise SyncError(f"Cannot read frame timestamps for {video}.")
     # The panels, chapter times and reported start offset all use the first frame as time zero.
     origin_s = float(pts[0])
+    observer.check()
+    report()
+    # Empty packets can leave the last decoded timestamp short of the container duration.
+    observer.progress(total, total)
     return pts - origin_s, origin_s
 
 
@@ -165,51 +204,38 @@ def compute_flow(
     prev = None
     index = 0
     traced = 0  # rows already sent in a flow sample
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    # A damaged stream can fill the error pipe and block the decoder while we wait for the next frame.
-    errors = []
-    reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
-    reader.start()
     try:
-        while True:
-            buf = proc.stdout.read(size)
-            if len(buf) < size:
-                break
-            img = np.frombuffer(buf, np.uint8).reshape(FLOW_H, FLOW_W)
-            if prev is not None and index < len(pts):
-                dx = dy = ang = np.nan
-                p1 = st = inliers = None
-                p0 = cv2.goodFeaturesToTrack(prev, 200, 0.01, 8, mask=mask)
-                if p0 is not None and len(p0) >= 12:
-                    p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, img, p0, None, winSize=(21, 21), maxLevel=3)
-                    good = st.ravel() == 1
-                    if good.sum() >= 12:
-                        cv2.setRNGSeed(0x5EED)  # reproducible RANSAC
-                        m, inliers = cv2.estimateAffinePartial2D(
-                            p0[good], p1[good], method=cv2.RANSAC, ransacReprojThreshold=2.0)
-                        if m is not None and inliers.sum() >= 10:
-                            dx, dy = m[:, :2] @ centre + m[:, 2] - centre
-                            ang = float(np.degrees(np.arctan2(m[1, 0], m[0, 0])))
-                rows.append((pts[index - 1], pts[index], dx, dy, ang))
-                if observer.wants_sync and (index - 1) % SAMPLE_FRAMES == 0:
-                    observer.sync(_flow_sample(prev, p0, p1, st, inliers, rows[traced:]))
-                    traced = len(rows)
-            prev = img
-            index += 1
-            if index % 30 == 0:
-                observer.check()
-                observer.progress(index, len(pts))
-    except BaseException:
-        proc.kill()
-        raise
-    finally:
-        proc.stdout.close()
-        code = proc.wait()
-        reader.join()
-        proc.stderr.close()
-    if code != 0:
-        stderr = b"".join(errors).decode("utf-8", "replace")
-        raise SyncError(f"ffmpeg failed while reading {video}: {stderr.strip()[-500:]}")
+        with process_stdout(command) as stdout:
+            while True:
+                buf = stdout.read(size)
+                if len(buf) < size:
+                    break
+                img = np.frombuffer(buf, np.uint8).reshape(FLOW_H, FLOW_W)
+                if prev is not None and index < len(pts):
+                    dx = dy = ang = np.nan
+                    p1 = st = inliers = None
+                    p0 = cv2.goodFeaturesToTrack(prev, 200, 0.01, 8, mask=mask)
+                    if p0 is not None and len(p0) >= 12:
+                        p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, img, p0, None, winSize=(21, 21), maxLevel=3)
+                        good = st.ravel() == 1
+                        if good.sum() >= 12:
+                            cv2.setRNGSeed(0x5EED)  # reproducible RANSAC
+                            m, inliers = cv2.estimateAffinePartial2D(
+                                p0[good], p1[good], method=cv2.RANSAC, ransacReprojThreshold=2.0)
+                            if m is not None and inliers.sum() >= 10:
+                                dx, dy = m[:, :2] @ centre + m[:, 2] - centre
+                                ang = float(np.degrees(np.arctan2(m[1, 0], m[0, 0])))
+                    rows.append((pts[index - 1], pts[index], dx, dy, ang))
+                    if observer.wants_sync and (index - 1) % SAMPLE_FRAMES == 0:
+                        observer.sync(_flow_sample(prev, p0, p1, st, inliers, rows[traced:]))
+                        traced = len(rows)
+                prev = img
+                index += 1
+                if index % 30 == 0:
+                    observer.check()
+                    observer.progress(index, len(pts))
+    except subprocess.CalledProcessError as exc:
+        raise SyncError(f"ffmpeg failed while reading {video}: {exc.stderr.strip()[-500:]}") from None
     if index != len(pts):
         raise SyncError(f"Decoded {index} frame(s) for {len(pts)} timestamp(s). The video cannot be used.")
     observer.check()

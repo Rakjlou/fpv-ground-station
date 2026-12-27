@@ -1,6 +1,6 @@
-"""What the synchronization computed, for a display that replays it.
+"""What the synchronization computed, for live display and replay.
 
-sync.py hands these to JobObserver.sync as it goes, so the ground station draws the real evidence
+The render hands these to JobObserver.sync as it goes, so the ground station draws the real evidence
 instead of computing the sync a second time. Every array belongs to its item: nothing is shared with a
 buffer that the algorithm reuses. This module stays free of OpenCV and only describes the data.
 """
@@ -9,6 +9,25 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import numpy as np
+
+
+@dataclass(frozen=True)
+class LogProgress:
+    """The start of blackbox decoding, or one more log decoded in flash order."""
+
+    index: int                # logs finished so far, zero at the start
+    count: int                # total logs in all files, including those with no main frames
+    name: str                 # file being read
+    gyro: "np.ndarray | None"  # float32 (3, n), roll/pitch/yaw (°/s) of the finished log, if available
+    seconds: float            # duration of that log (s), zero without timestamps
+
+
+@dataclass(frozen=True)
+class FrameTimes:
+    """Newly decoded timestamps, starting with an empty batch before reading the video."""
+
+    times: "np.ndarray"       # seconds relative to the first decoded frame
+    duration: float           # full video duration (s)
 
 
 @dataclass(frozen=True)

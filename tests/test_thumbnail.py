@@ -52,7 +52,7 @@ def test_thumbnail_seeks_only_within_kept_footage(monkeypatch: pytest.MonkeyPatc
         width, height = thumbnail.FRAME_ANALYSIS_SIZE_PX
         return bytes(2 * width * height)
 
-    monkeypatch.setattr(thumbnail, "_extract_frames", extract)
+    monkeypatch.setattr(thumbnail, "extract_frames", extract)
     thumbnail.video_frame(Path("ffmpeg"), Path("ffprobe"), Path("flight.avi"), timeline.duration, to_source=timeline.to_source)
 
     candidates = times[:-1]

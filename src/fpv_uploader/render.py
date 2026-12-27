@@ -200,6 +200,7 @@ def _validate_output(
 
 
 def _run_with_frames(command: list[str], source: Path, frames: FrameSource, observer: JobObserver) -> None:
+    ffmpeg = Path(command[0])
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     stderr_chunks: list[bytes] = []
     reader = threading.Thread(target=lambda: stderr_chunks.append(proc.stderr.read()), daemon=True)
@@ -213,7 +214,7 @@ def _run_with_frames(command: list[str], source: Path, frames: FrameSource, obse
             observer.check()
             observer.progress(k + 1, frames.n_frames)
             if observer.wants_preview:
-                observer.preview(source, k / frames.fps, frames)
+                observer.preview(ffmpeg, source, k / frames.fps, frames)
     except BaseException:
         proc.kill()
         raise
@@ -234,11 +235,12 @@ def render_path(cfg: Config, name: str) -> Path:
 
 def _run_copy(command: list[str], source: Path, duration: float, observer: JobObserver) -> None:
     # A stream copy has no frame callback. Sample ffmpeg's progress pipe only for the TUI.
+    ffmpeg = Path(command[0])
     output = subprocess.DEVNULL
     if observer.wants_preview:
         command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
         output = subprocess.PIPE
-        observer.preview(source, 0)
+        observer.preview(ffmpeg, source, 0)
     last = 0
     with subprocess.Popen(command, stdout=output, stderr=subprocess.PIPE,
                           encoding="utf-8", errors="replace") as proc:
@@ -254,7 +256,7 @@ def _run_copy(command: list[str], source: Path, duration: float, observer: JobOb
                     if newline and value.strip().isdigit() and (position := int(value)) > last:
                         last = position
                         observer.progress(position, round(duration * 1_000_000))
-                        observer.preview(source, position / 1_000_000)
+                        observer.preview(ffmpeg, source, position / 1_000_000)
         except BaseException:
             proc.kill()
             raise

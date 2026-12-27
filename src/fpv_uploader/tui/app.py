@@ -57,7 +57,7 @@ def secondary(text, id):
 
 
 def watch_buttons(record):
-    return [button("v  Watch sync", "watch-sync")] if record.trace else []
+    return [button("v  Watch sync", "watch-sync")] if record.trace.has_replay else []
 
 
 def split(left, right, id=None):
@@ -375,12 +375,13 @@ class FpvUploaderApp(App[None]):
             r = self.render_record
             return (2, tuple((record.name, record.status) for record in self.render_queue), r.name if r else None,
                     bool(r and r.source and r.source.logs), r.sync_failed if r else False,
-                    bool(r and r.trace), self.show_preview(r), s.cfg and (s.cfg.overlay_style, s.cfg.trim_idle))
+                    bool(r and r.trace), bool(r and r.trace.has_replay), self.show_preview(r),
+                    s.cfg and (s.cfg.overlay_style, s.cfg.trim_idle))
         r = self.publish_record
         return (3, tuple((record.name, record.status) for record in self.publish_records),
                 r.name if r else None, id(r.preview) if r else None, id(r.image) if r else None,
                 s.authorized, s.playlist_label, s.youtube.detail, r.pending if r else None,
-                bool(r and r.trace), tuple(s.playlists.items()), bool(s.batch), id(s.last_upload), bool(s.cfg))
+                bool(r and r.trace.has_replay), tuple(s.playlists.items()), bool(s.batch), id(s.last_upload), bool(s.cfg))
 
     def set_text(self, id, value, *, layout=False):
         before = self.painted.get(id)
@@ -1029,7 +1030,7 @@ class FpvUploaderApp(App[None]):
         """The recording on screen, if its sync trace is still in memory."""
         record = (self.render_record if self.stage == 2 and not self.linking else
                   self.publish_record if self.stage == 3 else None)
-        return record if record and record.trace else None
+        return record if record and record.trace.has_replay else None
 
     def watch_sync(self):
         # The replay leaves the flow as it is: Publish opens once it closes, if the render has finished.

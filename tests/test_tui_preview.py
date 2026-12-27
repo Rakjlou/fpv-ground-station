@@ -18,6 +18,8 @@ from fpv_uploader.tui.preview import PreviewFrame, RenderPreview, Telemetry, com
 from fpv_uploader.tui.station import StationObserver
 from fpv_uploader.trim import Timeline
 
+FFMPEG = Path("ffmpeg")
+
 
 def overlay_frames(timeline=None):
     n_source = 90
@@ -44,17 +46,18 @@ def test_snapshot_without_telemetry():
 
 
 def test_unreadable_source_has_no_picture(tmp_path):
-    assert preview.read_picture(tmp_path / "missing.avi", 1) is None
+    assert preview.read_picture(FFMPEG, tmp_path / "missing.avi", 1) is None
 
 
 def observed(monkeypatch, clock):
     reads = []
-    monkeypatch.setattr(preview, "read_picture", lambda source, seconds: reads.append(seconds))
+    monkeypatch.setattr(preview, "read_picture", lambda ffmpeg, source, seconds: reads.append((ffmpeg, seconds)))
     station = SimpleNamespace(clock=lambda: clock[0], _events=SimpleQueue())
     job = Job()
     record = Recording("flight", Status.RENDERING, render=job)
     record.render_frame = None
-    return StationObserver(station, job, record), reads
+    observer = StationObserver(station, job, record)
+    return observer, reads
 
 
 def deliver(observer):
@@ -69,16 +72,16 @@ def test_observer_throttles_before_any_work(monkeypatch):
     snapshots = []
     monkeypatch.setattr(preview, "snapshot", lambda frames, t: snapshots.append(t) or (t, t, None))
 
-    observer.preview(Path("a.avi"), 0.0)
+    observer.preview(FFMPEG, Path("a.avi"), 0.0)
     deliver(observer)
     clock[0] += observer.PREVIEW_INTERVAL / 2
-    observer.preview(Path("a.avi"), 0.5)
+    observer.preview(FFMPEG, Path("a.avi"), 0.5)
     clock[0] += observer.PREVIEW_INTERVAL
-    observer.preview(Path("a.avi"), 1.0)
+    observer.preview(FFMPEG, Path("a.avi"), 1.0)
     deliver(observer)
 
     assert snapshots == [0, 1]
-    assert reads == [0, 1]
+    assert reads == [(FFMPEG, 0), (FFMPEG, 1)]
     assert observer.record.render_frame.seconds == 1
     assert observer.station._events.empty()
 
@@ -86,7 +89,7 @@ def test_observer_throttles_before_any_work(monkeypatch):
 @pytest.mark.parametrize("end", ["done", "cancelled", "replaced"])
 def test_late_sample_is_dropped(monkeypatch, end):
     observer, _ = observed(monkeypatch, [0.0])
-    observer.preview(Path("a.avi"), 0, overlay_frames())
+    observer.preview(FFMPEG, Path("a.avi"), 0, overlay_frames())
     if end == "done":
         observer.job.done = True
     elif end == "cancelled":
@@ -99,7 +102,7 @@ def test_late_sample_is_dropped(monkeypatch, end):
 
 def test_preview_failure_does_not_reach_the_render(monkeypatch):
     observer, _ = observed(monkeypatch, [0.0])
-    observer.preview(Path("a.avi"), 0, object())  # not a frame source
+    observer.preview(FFMPEG, Path("a.avi"), 0, object())  # not a frame source
     assert observer.station._events.empty()
 
 
@@ -109,13 +112,13 @@ def test_render_loop_offers_every_written_frame():
     class Observer(JobObserver):
         wants_preview = True
 
-        def preview(self, source, seconds, frames=None):
-            offered.append((source, seconds))
+        def preview(self, ffmpeg, source, seconds, frames=None):
+            offered.append((ffmpeg, source, seconds))
 
     frames = SimpleNamespace(fps=30, n_frames=3, render=lambda k: b"x")
     command = [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
     _run_with_frames(command, Path("a.avi"), frames, Observer())
-    assert offered == [(Path("a.avi"), k / 30) for k in range(3)]
+    assert offered == [(Path(sys.executable), Path("a.avi"), k / 30) for k in range(3)]
 
 
 @pytest.mark.parametrize(("width", "height"), [(76, 9), (110, 16), (180, 26)])
@@ -158,8 +161,8 @@ def test_widget_paints_only_new_frames():
     asyncio.run(run())
 
 
-def test_decodes_local_video_sample(sample_video):
-    picture = preview.read_picture(sample_video, 2.5)
+def test_decodes_local_video_sample(ffmpeg_binaries, sample_video):
+    picture = preview.read_picture(ffmpeg_binaries[0], sample_video, 2.5)
     assert picture.size == preview.PICTURE_SIZE
     assert picture.mode == "RGB"
 
@@ -173,7 +176,8 @@ def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
         def __init__(self):
             self.times = []
 
-        def preview(self, source, seconds, frames=None):
+        def preview(self, binary, source, seconds, frames=None):
+            assert binary == ffmpeg
             assert source == sample_video and frames is None
             self.times.append(seconds)
 

@@ -1,13 +1,14 @@
 """Draw with terminal pixels what the synchronization computed for this flight.
 
-The items of sync_trace.py are the only input. Optical flow takes long enough to follow live. The search,
-refinement and verification finish within seconds, so they play in slow motion from the time each item
+The items of sync_trace.py are the only input. Log decoding, frame timestamps and optical flow play live.
+The search, refinement and verification finish within seconds, so they play in slow motion from the time each item
 arrived, while the render goes on. A scene's position is a function of those times and the clock: a widget
 that the view mounts again continues where the previous one stopped.
 """
 
 from functools import lru_cache
-from itertools import groupby
+from itertools import groupby, islice
+from math import cos, tau
 from textwrap import wrap
 
 import numpy as np
@@ -21,7 +22,9 @@ from textual.strip import Strip
 from textual.widgets import Static
 
 from ..console import format_clock
-from ..sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from ..overlay import FPS
+from ..sync_trace import FrameTimes, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from .model import LogPrelude
 from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE
 
 AXES = ("ROLL", "PITCH", "YAW")
@@ -37,7 +40,17 @@ REFINE_HOLD = .20              # fraction of its scene during which the refined 
 SEARCH_SCAN_STEPS = 12         # steps of the scan line across one drift rate
 LIVE_FLOW_SECONDS = .25          # s between live repaints: more often slows the optical flow it shows
 CURVE_POINTS = 2000            # motion samples drawn at most, more than the plot has dots
+LOG_SWEEP_SECONDS = 1          # seconds to draw the newly decoded log
+LOG_PULSE_SECONDS = 2          # seconds per pulse of the active log cell
+LOG_PULSE_STEPS = 5            # shades between muted and amber, including both endpoints
+HEAT_SHADES = 32               # shades across the correlation heatmap
+FRAME_RIBBON_ROWS = 3          # terminal rows of frame timestamp pixels
+FRAME_GAP_S = 1.5 / FPS       # a longer interval indicates at least one missing frame
+FRAME_RATE_LOW = .9            # fraction of FPS below which a stretch of the rate curve turns red
+FRAME_RATE_TOP = 1.15          # top of the rate plot, as a fraction of FPS, so a full rate sits below it
 TITLES = {
+    LogPrelude: ("DECODE LOGS", "Reading blackbox log {} of {}"),
+    FrameTimes: ("FRAME TIMES", "Listing every decoded frame"),
     type(None): ("OPTICAL FLOW", "Measuring camera motion between frames"),
     SearchTrace: ("GLOBAL SEARCH", "Trying every offset at {} drift rates"),
     RefineTrace: ("REFINE", "Sliding the video onto the gyro"),
@@ -47,21 +60,23 @@ TITLES = {
 DEEP_AMBER = "#5A3A00"
 OUTLIER = "#AC706B"
 TOLERANCE_BG = "#22252A"
+PRELUDE_DIM = "#393C40"
 BRAILLE_BITS = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), np.uint8)
 BRAILLE = np.array([chr(0x2800 + dots) if dots else " " for dots in range(256)])
 GRAY_PALETTE = tuple(f"#{i:02x}{i:02x}{i:02x}" for i in range(0, 256, 8))
 FLOW_PALETTE = (*GRAY_PALETTE, DEEP_AMBER, MUTED, AMBER)
 
 
-def heat_palette():
-    stops = (SURFACE, DEEP_AMBER, AMBER, OSD_WHITE)
+def palette(stops, positions, count):
+    """Interpolate hex colors at evenly spaced points along the given stops."""
     colors = [[int(color[i:i + 2], 16) for i in (1, 3, 5)] for color in stops]
-    return tuple("#%02x%02x%02x" % tuple(rgb) for rgb in
-                 np.rint([np.interp(np.linspace(0, 1, 32), (0, .35, .76, 1), channel)
-                          for channel in zip(*colors)]).astype(int).T)
+    points = np.linspace(0, 1, count)
+    channels = np.rint([np.interp(points, positions, channel) for channel in zip(*colors)])
+    return tuple("#%02x%02x%02x" % tuple(rgb) for rgb in channels.astype(int).T)
 
 
-HEAT_PALETTE = heat_palette()
+HEAT_PALETTE = palette((SURFACE, DEEP_AMBER, AMBER, OSD_WHITE), (0, .35, .76, 1), HEAT_SHADES)
+LOG_PULSE = palette((MUTED, AMBER), (0, 1), LOG_PULSE_STEPS)
 
 
 def raster(x, y, width, height):
@@ -191,22 +206,30 @@ def axis_rows(height):
     return np.diff(np.linspace(0, height, 4, dtype=int))
 
 
-def axis_plot(height, width, x, primary, *, label_w=6, other_x=None, secondary=None, correlation=None):
+def axis_plot(height, width, x, primary, *, label_w=6, other_x=None, secondary=None, correlation=None,
+              span=None, color=AMBER, other=BLUE, overlap=OSD_WHITE, baseline=False):
+    """Draw the three gyro axes, with an optional secondary curve and zero line."""
     rows = []
     plot_w = width - label_w
     for i, (name, h) in enumerate(zip(AXES, axis_rows(height))):
         if not h:
             continue
         axis_title = name if correlation is None else f"{name}  r {correlation[i]:.2f}"
-        span = 3
-        if secondary is not None:
+        axis_span = 3 if span is None else span
+        if secondary is not None and span is None:
             values = np.abs((primary[i], secondary[i]))
-            span = max(span, values[np.isfinite(values)].max(initial=0))
+            axis_span = max(axis_span, values[np.isfinite(values)].max(initial=0))
 
         def dots(t, values):
-            return raster(t * (plot_w * 2 - 1), (.5 - values[i] / (2 * span)) * (h * 4 - 1), plot_w * 2, h * 4)
+            return raster(t * (plot_w * 2 - 1), (.5 - values[i] / (2 * axis_span)) * (h * 4 - 1), plot_w * 2, h * 4)
 
-        graph = braille(dots(x, primary), None if secondary is None else dots(other_x, secondary))
+        main = dots(x, primary)
+        secondary_dots = None if secondary is None else dots(other_x, secondary)
+        if baseline:
+            if secondary_dots is None:
+                secondary_dots = np.zeros_like(main)
+            secondary_dots[h * 2, :] = True  # zero, rounded to the middle dot row as in raster
+        graph = braille(main, secondary_dots, color=color, other=other, overlap=overlap)
         for j, row in enumerate(graph):
             label = Text(f"{axis_title if j == 0 else '':<{label_w}}", "bold", end="")
             if j == 0 and correlation is not None:
@@ -245,15 +268,21 @@ class SyncScope(Static):
         self.strips = []
 
     def play(self, now, *, error="", synced=False):
-        """Follow a render: the latest flow sample, then the other scenes in slow motion.
+        """Follow the prelude and flow live, then play the remaining scenes in slow motion.
 
         `synced` says that the render has left the sync stages. After an `error` the last real scene stays.
         """
         later = self.trace.later
         if not later:
-            if self.trace.samples and (error or now - self.live_drawn >= LIVE_FLOW_SECONDS):
+            item = None if self.trace.samples else self.trace.prelude
+            if item is None and not self.trace.samples:
+                return
+            # Show the next step as it starts, even between scheduled live repaints.
+            new_scene = self.shown is None or type(item) is not type(self.shown[0])
+            if new_scene or error or now - self.live_drawn >= LIVE_FLOW_SECONDS:
                 self.live_drawn = now
-                self.state(None, 1.0, error=error)
+                progress = now - item.arrived if isinstance(item, LogPrelude) else 1.0
+                self.state(item, progress, error=error)
             return
         last = len(later) - 1
         if error and not isinstance(later[last][1], VERDICT_SCENES):
@@ -265,10 +294,12 @@ class SyncScope(Static):
         self.state(later[index][1], progress, note="Replay in slow motion" if behind else "", error=final_error)
 
     def state(self, item, progress, *, note="", error=""):
-        """Show the scene of `item`, or optical flow when it is None, at `progress` from 0 to 1."""
+        """Show the scene at a fraction from 0 to 1, or at an age in seconds for a log prelude."""
         if self.shown is None or item is not self.shown[0]:
             self.landed = 0
-        self.shown = item, min(1.0, max(0.0, progress)), note, error
+        if not isinstance(item, LogPrelude):
+            progress = min(1.0, max(0.0, progress))
+        self.shown = item, progress, note, error
         self.refresh_frame()
 
     def on_resize(self):
@@ -278,18 +309,29 @@ class SyncScope(Static):
     def refresh_frame(self):
         if self.shown is None:
             return
-        item, p, note, error = self.shown
+        item, progress, note, error = self.shown
         width, height = self.content_size
         if width < MIN_WIDTH or height < MIN_HEIGHT:
             self.last, self.strips = None, []
             self.refresh()
             return
         animation = self.app.animation_level != "none"
-        p = p if animation else 1.0
+        p = progress if animation else 1.0
         failure_reason = error
         if item is None:
             samples = self.trace.samples
             position = len(samples), min(len(samples) - 1, int(p * len(samples)))
+        elif isinstance(item, LogPrelude):
+            reveal = 1.0
+            if animation and item.latest.gyro is not None:
+                reveal = min(1.0, max(0.0, progress / LOG_SWEEP_SECONDS))
+            pulse = MUTED
+            if animation and item.latest.index < item.latest.count:
+                phase = .5 - .5 * cos(tau * progress / LOG_PULSE_SECONDS)
+                pulse = LOG_PULSE[round(phase * (len(LOG_PULSE) - 1))]
+            position = reveal, pulse
+        elif isinstance(item, FrameTimes):
+            position = None
         elif isinstance(item, SearchTrace):
             sweep_steps = len(item.drifts) * SEARCH_SCAN_STEPS
             position = (*divmod(min(sweep_steps, int(p / .85 * sweep_steps)), SEARCH_SCAN_STEPS), p >= .90)
@@ -313,14 +355,16 @@ class SyncScope(Static):
         self.last = key
 
         name, caption = TITLES[type(item)]
-        if isinstance(item, SearchTrace):
+        if isinstance(item, LogPrelude):
+            caption = caption.format(min(item.latest.index + 1, item.latest.count), item.latest.count)
+        elif isinstance(item, SearchTrace):
             caption = caption.format(len(item.drifts))
         elif isinstance(item, VerifyTrace):
             name += f" · plan {item.plan}"
             if item.plan == "B":
                 name += " · curved clock"
         title = Text(name, "bold", end="")
-        if item is not None and item.cycles > 1:
+        if getattr(item, "cycles", 1) > 1:
             title.append(f"  ·  Power cycle {item.cycle}/{item.cycles}", AMBER)
         if note:
             title.append(f"  ·  {note}", MUTED)
@@ -337,6 +381,10 @@ class SyncScope(Static):
         height -= len(failure)
         if item is None:
             body = self.optical(width, height - 2, position[1])
+        elif isinstance(item, LogPrelude):
+            body = self.logs(item, width, height - 1, *position)
+        elif isinstance(item, FrameTimes):
+            body = self.frame_times(item, width, height - 1)
         elif isinstance(item, SearchTrace):
             body = self.search(item, width, height - 1, *position)
         elif isinstance(item, RefineTrace):
@@ -361,6 +409,81 @@ class SyncScope(Static):
         if y < len(self.strips):
             return self.strips[y].adjust_cell_length(self.content_size.width, self.rich_style)
         return Strip.blank(self.content_size.width, self.rich_style)
+
+    def logs(self, prelude, width, height, reveal, pulse):
+        """Lay the decoded logs end to end on a shared time axis."""
+        item = prelude.latest
+        # Keep the active cell in view even when a flash dump has more logs than the terminal has columns.
+        first = max(0, min(item.index - width // 2, item.count - width))
+        cells = range(first, min(first + width, item.count))
+        status = styled("■" * len(cells), [AMBER if i < item.index else pulse if i == item.index else PRELUDE_DIM
+                                            for i in cells])
+        # A resize can redraw this scene after the trace has appended another log.
+        duration = sum(seconds for _, seconds in islice(prelude.logs, item.index))
+        x, gyro, newest = [], [], []
+        elapsed = 0.0
+        for i, (values, seconds) in enumerate(islice(prelude.logs, item.index), 1):
+            if values is not None:
+                # Share the plot's sample budget in proportion to each log's length.
+                count = min(values.shape[1], max(2, round(CURVE_POINTS * seconds / (duration or 1))))
+                samples = np.linspace(0, values.shape[1] - 1, count).round().astype(int)
+                t = np.linspace(0, 1, count)
+                x.extend((elapsed + t * seconds, [np.nan]))
+                gyro.extend((values[:, samples], np.full((len(AXES), 1), np.nan)))
+                newest.extend((np.full(count, i == item.index), [False]))
+            elapsed += seconds
+        x = np.concatenate(x) / (duration or 1) if x else np.empty(0)
+        values = np.concatenate(gyro, axis=1) if gyro else np.empty((len(AXES), 0))
+        # Scale each axis around physical zero, using all of the new log even during its sweep.
+        peak = np.where(np.isfinite(values), np.abs(values), 0).max(axis=1, keepdims=True, initial=1)
+        values = values / peak
+        newest = np.concatenate(newest) if newest else np.empty(0, bool)
+        visible = newest & (x <= 1 - (1 - reveal) * item.seconds / (duration or 1))
+        return [status, *axis_plot(height - 1, width, x, np.where(visible, values, np.nan),
+                                   other_x=x, secondary=np.where(newest, np.nan, values),
+                                   span=1, other=MUTED, overlap=AMBER, baseline=True)]
+
+    def frame_rate(self, item, last, width, height):
+        """Plot the decoded frames per second over the part of the video read so far."""
+        plot_w = width - 6
+        edges = np.linspace(0, item.duration or 1, plot_w * 2 + 1)
+        rate = np.histogram(item.times, edges)[0] / np.diff(edges)
+        rate[edges[1:] > last] = np.nan  # the bin under the cursor is still filling
+        x = np.arange(plot_w * 2, dtype=float)
+        y = (1 - rate / (FPS * FRAME_RATE_TOP)) * (height * 4 - 1)
+        low = np.where(rate < FPS * FRAME_RATE_LOW, y, np.nan)
+        graph = braille(raster(x, y, plot_w * 2, height * 4), raster(x, low, plot_w * 2, height * 4),
+                        other=RED, overlap=RED)
+        labels = [f"{FPS} fps", *[""] * (height - 2), "0"]
+        return [Text(f"{label:<6}", MUTED, end="").append_text(row) for label, row in zip(labels, graph)]
+
+    def frame_times(self, item, width, height):
+        """Plot the frame rate above a ribbon of read time and timestamp gaps across the video duration."""
+        times = item.times
+        last = times[-1] if len(times) else 0
+        colors = np.zeros(width, dtype=np.uint8)
+        missing = 0
+        if len(times):
+            def column(seconds):
+                return np.clip(np.asarray(seconds / (item.duration or 1) * width, dtype=int), 0, width - 1)
+
+            cursor = int(column(last))
+            colors[:cursor + 1] = 1
+            intervals = np.diff(times)
+            gaps = intervals > FRAME_GAP_S
+            missing = int(np.rint(intervals[gaps] * FPS).sum()) - int(gaps.sum())
+            # Accumulate gap spans in column space even when many gaps land in the same column.
+            edges = np.zeros(width + 1, dtype=int)
+            np.add.at(edges, column(times[:-1][gaps] + .5 / FPS), 1)
+            np.add.at(edges, column(times[1:][gaps] - .5 / FPS) + 1, -1)
+            colors[edges[:-1].cumsum() > 0] = 2
+            colors[cursor] = 3
+        ribbon = half_rows(np.tile(colors, (2 * FRAME_RIBBON_ROWS, 1)), (PRELUDE_DIM, AMBER, RED, OSD_WHITE))
+        elapsed, duration = format_clock(round(last)), format_clock(round(item.duration))
+        stats = Text(f"{len(times)} frames · {missing} missing · {elapsed} of {duration}", end="")
+        plot_h = height - FRAME_RIBBON_ROWS - 2
+        plot = self.frame_rate(item, last, width, plot_h) if plot_h >= 3 else []
+        return [*plot, Text(), *ribbon, stats]
 
     def optical(self, width, height, index):
         sample = self.trace.samples[index]

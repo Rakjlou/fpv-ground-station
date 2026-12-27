@@ -123,7 +123,7 @@ def _choose(candidates: list[tuple[float, float, float]]) -> float:
     return timestamp
 
 
-def _extract_frames(ffmpeg: Path, source: Path, seconds: float, output_options: list[str]) -> bytes:
+def extract_frames(ffmpeg: Path, source: Path, seconds: float, output_options: list[str]) -> bytes:
     # Input -ss seeks by timestamps. Accurate seek decodes and drops any lead-in.
     command = [
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{seconds:f}", "-i", source,
@@ -133,7 +133,7 @@ def _extract_frames(ffmpeg: Path, source: Path, seconds: float, output_options: 
         return subprocess.run(command, capture_output=True, check=True).stdout
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode("utf-8", errors="replace").strip()
-        raise FpvError(f"ffmpeg could not extract a thumbnail frame from {source}: {stderr}") from exc
+        raise FpvError(f"ffmpeg could not extract a frame from {source}: {stderr}") from exc
     except OSError as exc:
         raise FpvError(f"Cannot run ffmpeg ({ffmpeg}): {exc}") from exc
 
@@ -161,7 +161,7 @@ def video_frame(
     for seconds in timestamps:
         if to_source is not None:
             seconds = to_source(seconds)
-        raw = _extract_frames(ffmpeg, source, seconds, analysis_options)
+        raw = extract_frames(ffmpeg, source, seconds, analysis_options)
         if len(raw) < pair_bytes:
             continue  # A seek near the end can return fewer than two frames.
         frames = np.frombuffer(raw, dtype=np.uint8, count=pair_bytes).reshape(2, height, width)
@@ -173,7 +173,7 @@ def video_frame(
 
     if not candidates:
         raise FpvError(f"No thumbnail frames found in {source}.")
-    png = _extract_frames(ffmpeg, source, _choose(candidates), [
+    png = extract_frames(ffmpeg, source, _choose(candidates), [
         "-frames:v", "1", "-c:v", "png", "-f", "image2pipe",
     ])
     try:

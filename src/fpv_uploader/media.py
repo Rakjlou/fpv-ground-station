@@ -6,7 +6,9 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 from .config import Config
@@ -55,14 +57,45 @@ def count_video_packets(ffprobe: Path, path: Path) -> int:
         raise FpvError(f"ffprobe did not report a video packet count for {path}.") from exc
 
 
+def ffprobe_command(ffprobe: Path, path: Path, options: list[str], output_format: str) -> list[Path | str]:
+    return [ffprobe, "-v", "error", *options, "-of", output_format, path]
+
+
+def ffprobe_error(command: list[Path | str], exc: OSError | subprocess.CalledProcessError) -> FpvError:
+    if isinstance(exc, subprocess.CalledProcessError):
+        return FpvError(f"ffprobe failed for {command[-1]} (exit code {exc.returncode}): {exc.stderr.strip()}")
+    return FpvError(f"Cannot run ffprobe ({command[0]}): {exc}")
+
+
+@contextmanager
+def process_stdout(command: list[Path | str], *, encoding: str | None = None):
+    """Stream stdout while draining stderr so a decoder cannot block on a full error pipe."""
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding=encoding, errors="replace" if encoding else None)
+    errors = []
+    reader = Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
+    reader.start()
+    try:
+        yield proc.stdout
+    except BaseException:
+        proc.kill()
+        raise
+    finally:
+        proc.stdout.close()
+        code = proc.wait()
+        reader.join()
+        proc.stderr.close()
+    if code != 0:
+        stderr = "".join(errors) if encoding else b"".join(errors).decode("utf-8", "replace")
+        raise subprocess.CalledProcessError(code, command, stderr=stderr)
+
+
 def run_ffprobe(ffprobe: Path, path: Path, options: list[str], output_format: str) -> str:
-    command = [ffprobe, "-v", "error", *options, "-of", output_format, path]
+    command = ffprobe_command(ffprobe, path, options, output_format)
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", check=True)
-    except subprocess.CalledProcessError as exc:
-        raise FpvError(f"ffprobe failed for {path} (exit code {exc.returncode}): {exc.stderr.strip()}") from exc
-    except OSError as exc:
-        raise FpvError(f"Cannot run ffprobe ({ffprobe}): {exc}") from exc
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise ffprobe_error(command, exc) from exc
     return result.stdout
 
 

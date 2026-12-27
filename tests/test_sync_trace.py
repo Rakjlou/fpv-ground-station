@@ -1,11 +1,18 @@
 """The traced sync computes the same numbers as the untraced one, and the trace describes them."""
+from io import StringIO
+from itertools import count
+from pathlib import Path
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from test_flight_sync import make_flight, make_flow, unexpected_osd
 
+from fpv_uploader import sync
 from fpv_uploader.console import JobObserver
+from fpv_uploader.media import video_duration
 from fpv_uploader.sync import MAX_RESIDUAL, SAMPLE_FRAMES, SyncError, compute_flow, synchronize, video_frame_times
-from fpv_uploader.sync_trace import FlowSample, RefineTrace, SearchTrace, VerifyTrace
+from fpv_uploader.sync_trace import FlowSample, FrameTimes, RefineTrace, SearchTrace, VerifyTrace
 
 
 class Collect(JobObserver):
@@ -105,3 +112,39 @@ def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries,
     assert samples[1].frame.shape == (96, 120) and samples[1].frame.base is None
     assert len(samples[1].p0) == len(samples[1].p1) == len(samples[1].inlier)
     assert samples[1].rates.shape == (3, len(samples[1].times))
+
+
+def test_frame_time_batches_preserve_decoded_timestamps(ffmpeg_binaries, sample_video, monkeypatch) -> None:
+    _, ffprobe = ffmpeg_binaries
+    plain, origin = video_frame_times(ffprobe, sample_video)
+    duration = video_duration(ffprobe, sample_video)
+    observer = Collect()
+    progress = Mock()
+    observer.progress = progress
+    monkeypatch.setattr(sync, "monotonic", count(step=sync.FRAME_TIMES_INTERVAL_S / 100).__next__)
+    traced, traced_origin = video_frame_times(ffprobe, sample_video, observer, duration=duration)
+    assert traced_origin == origin
+    np.testing.assert_array_equal(traced, plain)
+    start, *batches = observer.items
+    assert not len(start.times) and len(batches) > 1
+    assert all(isinstance(item, FrameTimes) and item.duration == duration for item in observer.items)
+    np.testing.assert_array_equal(np.concatenate([batch.times for batch in batches]), plain)
+    total = round(duration * 1000)
+    assert [call.args for call in progress.call_args_list] == [
+        *((round(batch.times[-1] * 1000), total) for batch in batches),
+        (total, total),
+    ]
+
+
+def test_cancelling_frame_timestamps_kills_and_closes_ffprobe(monkeypatch) -> None:
+    child = Mock(stdout=StringIO("0\n0.033333\n"), stderr=StringIO())
+    child.wait.side_effect = lambda: child.kill.assert_called_once()
+    monkeypatch.setattr("fpv_uploader.media.subprocess.Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr(sync, "monotonic", count(step=sync.FRAME_TIMES_INTERVAL_S).__next__)
+    observer = Collect()
+    observer.check = Mock(side_effect=[None, RuntimeError("Cancelled")])
+    with pytest.raises(RuntimeError, match="Cancelled"):
+        video_frame_times(Path("ffprobe"), Path("test.avi"), observer, duration=1)
+    child.wait.assert_called_once()
+    assert child.stdout.closed and child.stderr.closed
+    assert len(observer.items) == 1 and not len(observer.items[0].times)

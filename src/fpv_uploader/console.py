@@ -44,7 +44,7 @@ class JobObserver:
     def message(self, text: str) -> None:
         pass
 
-    def preview(self, source: Path, seconds: float, frames: object | None = None) -> None:
+    def preview(self, ffmpeg: Path, source: Path, seconds: float, frames: object | None = None) -> None:
         """Offer the current output time and optional overlay for a live preview."""
 
     def check(self) -> None:
@@ -52,15 +52,26 @@ class JobObserver:
 
 
 class ConsoleObserver(JobObserver):
-    BARS = {"OPTICAL FLOW": ("Optical flow", "frames"), "FRAMES": ("Rendering", "frames"),
+    BARS = {"DECODE LOGS": ("Decoding logs", "logs"), "FRAME TIMES": ("Frame times", ""),
+            "OPTICAL FLOW": ("Optical flow", "frames"), "FRAMES": ("Rendering", "frames"),
             "UPLOAD": ("YouTube upload", "B")}
 
     def __init__(self, message: Callable[[str], None] = print) -> None:
-        self.message = message
+        self._message = message
+        self._bar: _ProgressBar | None = None
 
     def stage(self, name: str) -> None:
         bar = self.BARS.get(name)
-        self.progress = progress(*bar) if bar else super().progress
+        if self._bar is not None:
+            self._bar.clear()
+        self._bar = progress(*bar) if bar else None
+        self.progress = self._bar if self._bar is not None else super().progress
+
+    def message(self, text: str) -> None:
+        """Clear any unfinished bar before printing a per-file summary or other message."""
+        if self._bar is not None:
+            self._bar.clear()
+        self._message(text)
 
 
 def _bar(frac: float, width: int) -> str:
@@ -68,43 +79,61 @@ def _bar(frac: float, width: int) -> str:
     return "█" * filled + "░" * (width - filled) + f" {frac * 100:3.0f}%"
 
 
-def progress(label: str, unit: str = "", stream=None) -> ProgressFn:
-    """Update the progress bar in place in a terminal, or print a line every 10% elsewhere."""
-    stream = stream or sys.stdout
-    interactive = stream.isatty()
-    start = time.monotonic()
-    state = {"last": 0.0, "decile": -1, "done": False}
+def _clear_line(stream, width: int) -> None:
+    stream.write("\r" + " " * width + "\r")
 
-    def update(done: int, total: int) -> None:
-        if state["done"]:
+
+class _ProgressBar:
+    """Track the open terminal line so job messages can print between updates."""
+
+    def __init__(self, label, unit, stream):
+        self.label, self.unit, self.stream = label, unit, stream
+        self.interactive = stream.isatty()
+        self.start = time.monotonic()
+        self.last = 0.0
+        self.decile = -1
+        self.done = False
+        self.width = 0
+
+    def clear(self) -> None:
+        if self.width:
+            _clear_line(self.stream, self.width)
+            self.stream.flush()
+            self.width = 0
+
+    def __call__(self, done: int, total: int) -> None:
+        if self.done:
             return
         now = time.monotonic()
         finished = total > 0 and done >= total
         frac = min(1.0, done / total) if total > 0 else 0.0
-        elapsed = now - start
+        elapsed = now - self.start
         rate = done / elapsed if elapsed > 0 else 0.0
-        if interactive:
-            if not finished and now - state["last"] < REFRESH_SECONDS:
+        if self.interactive:
+            if not finished and now - self.last < REFRESH_SECONDS:
                 return
-            state["last"] = now
+            self.last = now
+            unit = self.unit
             detail = f"{done}/{total} {unit}".rstrip() if unit else ""
             speed = f"{rate:.0f} {unit}/s" if unit and rate else ""
             eta = f"{format_clock(round((total - done) / rate))} remaining" if rate and not finished else format_clock(round(elapsed))
-            line = f"    {label:<14} {_bar(frac, BAR)}  {detail}  {speed}  {eta}"
-            stream.write("\r" + line.rstrip() + " " * 4)
-            if finished:
-                stream.write("\n")
-            stream.flush()
+            line = f"    {self.label:<14} {_bar(frac, BAR)}  {detail}  {speed}  {eta}".rstrip() + " " * 4
+            line = line.ljust(self.width)
+            self.stream.write("\r" + line + ("\n" if finished else ""))
+            self.stream.flush()
+            self.width = 0 if finished else len(line)
         else:
             decile = int(frac * 10)
-            if decile != state["decile"] or finished:
-                state["decile"] = decile
-                stream.write(f"    {label}: {frac * 100:3.0f}%\n")
-                stream.flush()
-        if finished:
-            state["done"] = True
+            if decile != self.decile or finished:
+                self.decile = decile
+                self.stream.write(f"    {self.label}: {frac * 100:3.0f}%\n")
+                self.stream.flush()
+        self.done = finished
 
-    return update
+
+def progress(label: str, unit: str = "", stream=None) -> _ProgressBar:
+    """Draw a progress bar in a terminal, or print a line every 10% elsewhere."""
+    return _ProgressBar(label, unit, stream or sys.stdout)
 
 
 class ImportConsole:
@@ -120,7 +149,7 @@ class ImportConsole:
     def message(self, message: str) -> None:
         with self.lock:
             if self.width:
-                self.stream.write("\r" + " " * self.width + "\r")
+                _clear_line(self.stream, self.width)
                 self.width = 0
             print(message, file=self.stream, flush=True)
 

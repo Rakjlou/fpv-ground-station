@@ -1,6 +1,7 @@
 import hashlib
 import math
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,8 +68,9 @@ def scenario():
 def test_frame_times_preserve_gaps_relative_to_first_frame(monkeypatch) -> None:
     from fpv_uploader import sync
 
-    frames = "N/A\n3600.000000\n3600.066667\n"
-    monkeypatch.setattr(sync, "run_ffprobe", lambda *args: frames)
+    frames = StringIO("N/A\n3600.000000,\n3600.066667\n")
+    process = SimpleNamespace(stdout=frames, stderr=StringIO(), wait=lambda: 0)
+    monkeypatch.setattr("fpv_uploader.media.subprocess.Popen", lambda *args, **kwargs: process)
     pts, origin = sync.video_frame_times(Path("ffprobe"), Path("test.avi"))
     assert pts == pytest.approx([0.0, 0.066667])
     assert origin == 3600.0

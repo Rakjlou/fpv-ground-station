@@ -508,9 +508,8 @@ def decode_log(chunk: bytes, *, check_cancelled: Callable[[], None] = lambda: No
         raise BlackboxError(f"Invalid blackbox data: {exc}") from exc
 
 
-def read_logs(path: Path, *, check_cancelled: Callable[[], None] = lambda: None) -> Iterator[tuple[bytes, FlightLog]]:
-    """Read the exact bytes and decoded frames of each log in flash order."""
-    check_cancelled()
+def read_log_chunks(path: Path) -> list[bytes]:
+    """Read the raw logs in flash order, requiring at least one blackbox header."""
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -518,7 +517,13 @@ def read_logs(path: Path, *, check_cancelled: Callable[[], None] = lambda: None)
     chunks = split_logs(data)
     if not chunks:
         raise BlackboxError(f"{path.name} contains no blackbox logs.")
-    for chunk in chunks:
+    return chunks
+
+
+def read_logs(path: Path, *, check_cancelled: Callable[[], None] = lambda: None) -> Iterator[tuple[bytes, FlightLog]]:
+    """Read the exact bytes and decoded frames of each log in flash order."""
+    check_cancelled()
+    for chunk in read_log_chunks(path):
         yield chunk, decode_log(chunk, check_cancelled=check_cancelled)
 
 

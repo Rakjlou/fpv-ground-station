@@ -1,4 +1,4 @@
-"""Capture eight review screens from an in-memory station."""
+"""Capture ten review screens from an in-memory station."""
 
 import argparse
 import asyncio
@@ -17,8 +17,8 @@ from fpv_uploader.overlay import FONT_PATH
 from fpv_uploader.pipeline import PublishPreview
 from fpv_uploader.render_sidecar import RenderSidecar, RenderTrack
 from fpv_uploader.sources import Source
-from fpv_uploader.sync import ClockModel, synchronize
-from fpv_uploader.sync_trace import OsdTrace
+from fpv_uploader.sync import MS_PER_SECOND, ClockModel, synchronize
+from fpv_uploader.sync_trace import FrameTimes, LogProgress, OsdTrace
 from fpv_uploader.trim import Timeline
 from fpv_uploader.tui import FpvUploaderApp
 from fpv_uploader.tui.model import Clip, Device, Job, Links, Log, Recording, Status
@@ -170,11 +170,40 @@ class ScreenshotStation(Station):
             end = self.clock() + sum(SCENE_SECONDS[type(item)] for item in items)
             self.clock = lambda: end
 
-    def show_render(self, finished=False):
+    def show_prelude(self, name):
+        record = self.render_record(Status.RENDERING)
+        record.render = Job()
+        log_name = record.source.logs[0].name
+        record.render.begin("DECODE LOGS")
+        count = 10
+        self._sync_item(record, LogProgress(0, count, log_name, None, 0))
+        rng = np.random.default_rng(7)
+        durations = (32, 44, 28, 55) if name == "scope-logs" else ()
+        for i, seconds in enumerate(durations, 1):
+            flight = demo_flight(0, seconds, ClockModel(0, 0), rng)
+            self._sync_item(record, LogProgress(i, count, log_name, flight.gyro[::40].T.astype(np.float32), seconds))
+        record.render.step.meter.update(len(durations), count, 1)
+        self.add_event(f"  {len(record.source.logs)} blackbox log file(s)")
+        if name == "scope-frames":
+            record.render.step.result = "10 flight(s), 360 s armed"
+            record.render.begin("FRAME TIMES")
+            duration = record.clip.seconds
+            times = np.arange(0, 278, 1 / DEMO_FPS)
+            times = times[~(((74 <= times) & (times < 77)) | ((182 <= times) & (times < 187)))]
+            self._sync_item(record, FrameTimes(np.empty(0), duration))
+            for batch in np.array_split(times, 4):
+                self._sync_item(record, FrameTimes(batch, duration))
+            record.render.step.meter.update(round(times[-1] * MS_PER_SECOND), round(duration * MS_PER_SECOND), 1)
+
+    def render_record(self, status):
         folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
         item = Source(folder / self.clips[0].name, folder, [folder / "blackbox.bbl"])
-        record = Recording(item.relative, Status.RENDERED if finished else Status.RENDERING, self.clips[0], item)
+        record = Recording(item.relative, status, self.clips[0], item)
         self.recordings = [record]
+        return record
+
+    def show_render(self, finished=False):
+        record = self.render_record(Status.RENDERED if finished else Status.RENDERING)
         if finished:
             timeline = Timeline(((200, 3200), (3850, 9800)), 10_300, 25)
             chapters = "0:00 Takeoff\n1:12 Ridge line\n2:36 Final pack"
@@ -197,7 +226,8 @@ class ScreenshotStation(Station):
                 (29000, 33000, 31000, 35000)))
             record.render = Job()
             for phase, result in (("DECODE LOGS", "10 flight(s), 360 s armed"),
-                                  ("OPTICAL FLOW", "10,306 frames"), ("SYNC LOCK", "21 matching windows"),
+                                  ("FRAME TIMES", "10,306 frames"), ("OPTICAL FLOW", ""),
+                                  ("SYNC LOCK", "21 matching windows"),
                                   ("TRIM", "Trimmed 0:54 of 6:52"), ("FRAMES", "")):
                 record.render.begin(phase)
                 record.render.step.result = result
@@ -209,7 +239,8 @@ class ScreenshotStation(Station):
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
-                        ("render", 2), ("scope", 2), ("scope-osd", 2), ("publish", 3), ("auto", 1)):
+                        ("render", 2), ("scope-logs", 2), ("scope-frames", 2),
+                        ("scope", 2), ("scope-osd", 2), ("publish", 3), ("auto", 1)):
         station = ScreenshotStation()
         app = FpvUploaderApp(station.config_path, station=station)
         app.animation_level = "none"
@@ -227,6 +258,8 @@ async def main(folder):
             app.linking = True
         elif name in ("scope", "scope-osd"):
             station.show_scope(plan_c=name == "scope-osd")
+        elif name in ("scope-logs", "scope-frames"):
+            station.show_prelude(name)
         elif name in ("render", "publish"):
             station.show_render(finished=name == "publish")
         async with app.run_test(size=(120, 36)) as pilot:

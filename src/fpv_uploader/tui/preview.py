@@ -84,21 +84,20 @@ def snapshot(frames, output):
     return seconds, output, telemetry
 
 
-def read_picture(source: Path, seconds: float) -> Image.Image | None:
-    """Decode one small frame, or return None. Call this away from the UI and render threads."""
-    try:
-        import cv2
+def read_picture(ffmpeg: Path, source: Path, seconds: float) -> Image.Image | None:
+    """Decode one small frame, or return None. Call this away from the UI and render threads.
 
-        capture = cv2.VideoCapture(str(source))
-        try:
-            capture.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
-            ok, frame = capture.read()
-        finally:
-            capture.release()
-        if not ok:
-            return None
-        small = cv2.resize(frame, PICTURE_SIZE, interpolation=cv2.INTER_AREA)
-        return Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+    Use an ffmpeg process, not cv2.VideoCapture: OpenCV's bundled FFmpeg prints decoder errors to the
+    terminal, and the analog DVR's damaged JPEG frames then draw over the ground station.
+    """
+    from ..thumbnail import extract_frames
+
+    width, height = PICTURE_SIZE
+    try:
+        raw = extract_frames(ffmpeg, source, seconds, [
+            "-vf", f"scale={width}:{height}:flags=area", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24",
+        ])
+        return Image.frombytes("RGB", PICTURE_SIZE, raw[:width * height * 3])
     except Exception:  # The preview is optional. It must not disturb the render.
         return None
 

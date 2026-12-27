@@ -17,11 +17,11 @@ from ..pipeline import PublishPreview
 from ..render_sidecar import RenderSidecar
 from ..sources import Source
 from ..state import VideoRecord
-from ..sync_trace import FlowSample
+from ..sync_trace import FlowSample, FrameTimes, LogProgress
 
 PANELS = {"OSD": "osd", "Classic": "current", "Off": "off"}
 VISIBILITIES = ("Public", "Unlisted", "Private")
-SYNC_STAGES = ("OPTICAL FLOW", "SYNC LOCK")
+SYNC_STAGES = ("DECODE LOGS", "FRAME TIMES", "OPTICAL FLOW", "SYNC LOCK")
 KEPT_PICTURES = 60  # flow samples that keep their frame once optical flow is over
 ALL_CLIPS = -1      # assignment of a log to every clip
 
@@ -156,6 +156,15 @@ class Status(StrEnum):
 
 
 @dataclass
+class LogPrelude:
+    """Keep the decoded gyro curves and the arrival time of the latest log."""
+
+    latest: LogProgress
+    arrived: float
+    logs: list[tuple[np.ndarray | None, float]] = field(default_factory=list)
+
+
+@dataclass
 class SyncTrace:
     """The sync_trace items of one render, in memory only."""
 
@@ -163,11 +172,31 @@ class SyncTrace:
     later: list = field(default_factory=list)    # (arrival time, item) of the scenes after optical flow
     times: np.ndarray = field(default_factory=lambda: np.empty(0))       # motion of all flow samples
     rates: np.ndarray = field(default_factory=lambda: np.empty((3, 0)))
+    prelude: LogPrelude | FrameTimes | None = None  # only the current scene before flow
 
     def __bool__(self):
+        return self.prelude is not None or self.has_replay
+
+    @property
+    def has_replay(self):
         return bool(self.samples or self.later)
 
     def add(self, item, now):
+        if isinstance(item, LogProgress):
+            logs = []
+            if item.index:
+                if isinstance(self.prelude, LogPrelude):
+                    logs = self.prelude.logs
+                logs.append((item.gyro, item.seconds))
+            self.prelude = LogPrelude(item, now, logs)
+            return
+        if isinstance(item, FrameTimes):
+            if len(item.times) and isinstance(self.prelude, FrameTimes):
+                # About 70 batches of a few hundred values: copying the whole list each time costs nothing.
+                item = FrameTimes(np.concatenate((self.prelude.times, item.times)), item.duration)
+            self.prelude = item
+            return
+        self.prelude = None
         if isinstance(item, FlowSample):
             self.samples.append(item)
             self.times = np.concatenate((self.times, item.times))

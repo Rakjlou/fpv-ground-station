@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from threading import Barrier
 
-from fpv_uploader.console import ImportConsole, progress
+from fpv_uploader.console import ConsoleObserver, ImportConsole, progress
 
 
 class Terminal(StringIO):
@@ -67,3 +67,24 @@ def test_render_keeps_single_bar() -> None:
     assert stream.getvalue().startswith("\r    Rendering      " + "█" * 24)
     assert "100%  12/12 frames" in stream.getvalue()
     assert stream.getvalue().endswith("\n")
+
+
+def test_decode_bar_clears_for_messages_and_resumes_in_place(monkeypatch) -> None:
+    stream = Terminal()
+    now = 1.0
+    monkeypatch.setattr("fpv_uploader.console.sys.stdout", stream)
+    monkeypatch.setattr("fpv_uploader.console.time.monotonic", lambda: now)
+    observer = ConsoleObserver()
+    observer.stage("DECODE LOGS")
+    observer.progress(1, 3)
+    line = stream.getvalue()[1:]
+    assert "Decoding logs" in line and "\n" not in line
+
+    observer.message("    dump.bbl: 1 log(s)")
+    now += 1
+    observer.progress(2, 3)
+    observer.progress(3, 3)
+
+    first, second, _ = stream.getvalue().split("\n")
+    assert first == "\r" + line + "\r" + " " * len(line) + "\r    dump.bbl: 1 log(s)"
+    assert second.count("\r") == 2 and second.count("Decoding logs") == 2 and "100%" in second

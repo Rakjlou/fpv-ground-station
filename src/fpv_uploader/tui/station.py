@@ -1419,7 +1419,7 @@ class StationObserver(JobObserver):
         self._preview_at = float("-inf")
         self._sampler = None
 
-    def preview(self, source, seconds, frames=None):
+    def preview(self, ffmpeg, source, seconds, frames=None):
         """Sample on a side thread, at most one at a time, so that the render never waits for the picture."""
         if self.record is None:
             return
@@ -1433,7 +1433,7 @@ class StationObserver(JobObserver):
             seconds, output, telemetry = live.snapshot(frames, seconds)
 
             def sample():
-                frame = live.PreviewFrame(live.read_picture(source, seconds), seconds, output, telemetry)
+                frame = live.PreviewFrame(live.read_picture(ffmpeg, source, seconds), seconds, output, telemetry)
                 self.station._events.put((self._show_preview, (frame,)))
 
             self._sampler = Thread(target=sample, name="render-preview", daemon=True)

@@ -4,8 +4,10 @@ import numpy as np
 import pytest
 
 from fpv_uploader.blackbox import BlackboxError, decode_file, decode_log, split_logs
+from fpv_uploader.console import JobObserver
 from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import load_cycles, to_flight
+from fpv_uploader.flightdata import LOG_GYRO_POINTS, load_cycles, to_flight
+from fpv_uploader.sync_trace import LogProgress
 
 
 def uvb(value: int) -> bytes:
@@ -163,6 +165,39 @@ def test_split_and_deduplicate_files(tmp_path: Path) -> None:
     assert len(split_logs(one + one)) == 2
     assert len(logs) == 2
     assert np.array_equal(logs[0].main, logs[1].main)
+
+
+def test_load_cycles_reports_each_log_and_keeps_the_same_flights(tmp_path: Path) -> None:
+    data, _ = build_log(LOG_GYRO_POINTS + 1)
+    empty = HEADER.encode() + b"E\xffEnd of log\x00"
+    first, second = tmp_path / "dump.bbl", tmp_path / "export.bbl"
+    first.write_bytes(data + empty)
+    second.write_bytes(data)
+    items, progress, messages, plain_messages = [], [], [], []
+
+    class Collect(JobObserver):
+        wants_sync = True
+        sync = items.append
+
+        def progress(self, done, count):
+            progress.append((done, count))
+
+    traced = load_cycles([first, second], messages.append, observer=Collect())
+    plain = load_cycles([first, second], plain_messages.append)
+    assert [len(cycle) for cycle in traced] == [len(cycle) for cycle in plain] == [1]
+    np.testing.assert_equal(vars(traced[0][0]), vars(plain[0][0]))
+    assert messages == plain_messages == ["    dump.bbl: 1 log(s)", "    export.bbl: 1 log(s), 1 duplicate log(s) skipped"]
+    assert progress == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    assert all(isinstance(item, LogProgress) for item in items)
+    assert [(item.index, item.count, item.name) for item in items] == [
+        (0, 3, first.name), (1, 3, first.name), (2, 3, first.name), (3, 3, second.name),
+    ]
+    assert items[0].gyro is items[2].gyro is None
+    assert items[0].seconds == items[2].seconds == 0
+    assert items[1].gyro.dtype == np.float32
+    assert items[1].gyro.shape == (3, (LOG_GYRO_POINTS + 2) // 2)
+    np.testing.assert_array_equal(items[1].gyro, traced[0][0].gyro[::2].T)
+    assert items[1].seconds == pytest.approx(traced[0][0].duration)
 
 
 def test_power_cycles_use_dump_order_even_after_deduplication(tmp_path: Path) -> None:

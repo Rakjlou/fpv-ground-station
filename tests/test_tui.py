@@ -840,6 +840,61 @@ def test_only_the_latest_traces_stay_in_memory(rig):
     assert [bool(record.trace) for record in records] == [False, False, True, True, True, True, True]
 
 
+@pytest.mark.parametrize(("size", "animation"), [((54, 22), "full"), ((120, 36), "none")])
+def test_pilot_shows_both_live_preludes_before_optical_flow(rig, size, animation):
+    from fpv_uploader.overlay import FPS
+    from fpv_uploader.sync_trace import FrameTimes, LogProgress
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.model import Job, Recording, Status
+    from fpv_uploader.tui.scope import LOG_SWEEP_SECONDS, SyncReplay, SyncScope
+    from fpv_uploader.tui.widgets import AMBER, OSD_WHITE, RED
+
+    async def drive():
+        s = rig.ready()
+        record = Recording("PICT1.AVI", Status.RENDERING, render=Job())
+        record.render.begin("DECODE LOGS")
+        s.recordings = [record]
+        app = FpvUploaderApp(rig.config, station=s)
+        app.stage = 2
+        app.animation_level = animation
+        async with app.run_test(size=size) as pilot:
+            assert not app.query(SyncScope) and not record.trace
+            start = LogProgress(0, 3, "blackbox.bbl", None, 0)
+            s._sync_item(record, start)
+            assert record.trace and not record.trace.has_replay
+            assert SyncReplay(record).scenes() == [] and app.watched_record is None
+            await until(pilot, lambda: (scope := app.query_one_optional(SyncScope)) and scope.strips)
+            scope = app.query_one(SyncScope)
+            assert "Reading blackbox log 1 of 3" in scope.render().plain
+            assert all(axis in scope.render().plain for axis in ("ROLL", "PITCH", "YAW"))
+            assert scope.strips[1].text == "■■■"
+
+            gyro = np.tile(np.sin(np.arange(60) / 5), (3, 1)).astype(np.float32)
+            s._sync_item(record, LogProgress(1, 3, start.name, gyro, 60))
+            rig.time += LOG_SWEEP_SECONDS
+            await until(pilot, lambda: "Reading blackbox log 2 of 3" in scope.render().plain)
+            assert any(segment.style.color.name.lower() == AMBER.lower() and segment.text.strip()
+                       for row in scope.strips[2:] for segment in row
+                       if segment.style and segment.style.color)
+
+            record.render.begin("FRAME TIMES")
+            s._sync_item(record, FrameTimes(np.empty(0), 2))
+            await until(pilot, lambda: "0 frames · 0 missing · 0:00 of 0:02" in scope.render().plain)
+            for frame_numbers in ([0, 1, 2], [15, 16, 17]):
+                s._sync_item(record, FrameTimes(np.array(frame_numbers) / FPS, 2))
+                rig.time += .25
+                await pilot.pause()
+            await until(pilot, lambda: "6 frames · 12 missing · 0:01 of 0:02" in scope.render().plain)
+            assert "Listing every decoded frame" in scope.render().plain
+            ribbon = [row for row in scope.strips if "▀" in row.text]  # under the frame rate plot
+            assert len(ribbon) == 3
+            colors = {segment.style.color.name.lower() for row in ribbon for segment in row}
+            assert {AMBER.lower(), RED.lower(), OSD_WHITE.lower()} <= colors
+            assert record.trace.samples == record.trace.later == SyncReplay(record).scenes() == []
+
+    asyncio.run(drive())
+
+
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
     from fpv_uploader.tui import FpvUploaderApp

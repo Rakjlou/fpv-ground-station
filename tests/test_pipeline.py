@@ -662,8 +662,12 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     monkeypatch.setattr(pipeline, "video_duration", lambda *_: 1.0)
     monkeypatch.setattr(render_module.subprocess, "Popen", popen)
     if step == "OPTICAL FLOW":
+        def frame_times(_ffprobe, _video, observer, *, duration):
+            observer.progress(round(duration * 1000), round(duration * 1000))
+            return list(range(30)), 0.0
+
         monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)]])
-        monkeypatch.setattr(sync, "video_frame_times", lambda *_: (list(range(30)), 0.0))
+        monkeypatch.setattr(sync, "video_frame_times", frame_times)
         monkeypatch.setattr(sync.cv2, "goodFeaturesToTrack", lambda *args, **kwargs: None)
     else:
         frames = SimpleNamespace(n_frames=30, fps=30, size=(8, 8), video_box=(0, 8, 8),
@@ -674,12 +678,16 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
         })
 
     cancelled = RuntimeError("Cancelled by worker")
+    frame_progress = []
 
     class StopOnProgress(JobObserver):
         def stage(self, name):
             self.name = name
 
         def progress(self, done, total):
+            if self.name == "FRAME TIMES":
+                frame_progress.append((done, total))
+                return
             assert self.name == step
             assert 0 < done <= total
             raise cancelled
@@ -691,6 +699,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
             rng=random.Random(0), audio_cursor=0, observer=StopOnProgress(),
         )
     assert exc.value is cancelled
+    assert frame_progress == ([(1000, 1000)] if step == "OPTICAL FLOW" else [])
     child.wait.assert_called_once()
     assert child.stderr.closed
     assert (child.stdout if step == "OPTICAL FLOW" else child.stdin).closed

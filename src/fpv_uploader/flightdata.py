@@ -2,15 +2,20 @@
 import hashlib
 import math
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from .blackbox import BlackboxError, FlightLog, decode_file
+from .blackbox import BlackboxError, FlightLog, decode_log, read_log_chunks
+from .console import JobObserver
 from .errors import FpvError
+from .sync_trace import LogProgress
 
-REQUIRED_FIELDS = ("time", "gyroADC[0]", "gyroADC[1]", "gyroADC[2]")
+GYRO_FIELDS = ("gyroADC[0]", "gyroADC[1]", "gyroADC[2]")
+REQUIRED_FIELDS = ("time", *GYRO_FIELDS)
+LOG_GYRO_POINTS = 2000  # gyro samples per log retained for the live scope
 
 
 @dataclass
@@ -128,7 +133,7 @@ def to_flight(log: FlightLog) -> Flight:
     has = lambda *names: all(log.has(n) for n in names)  # noqa: E731
 
     t = col("time") / 1e6
-    gyro = np.stack([col(f"gyroADC[{k}]") for k in range(3)], 1)
+    gyro = np.stack([col(name) for name in GYRO_FIELDS], axis=1)
 
     sticks = None
     if has(*(f"rcCommand[{k}]" for k in range(4))):
@@ -195,31 +200,73 @@ def group_cycles(flights: Iterable[Flight], *, allow_reset: bool) -> list[list[F
     return cycles
 
 
-def load_cycles(paths: list[Path], out: Callable[[str], None] = print) -> list[list[Flight]]:
+def _log_progress(done: int, count: int, path: Path, flight: Flight | None) -> LogProgress:
+    """Keep only the gyro samples the live scope can display."""
+    if flight is None:
+        return LogProgress(done, count, path.name, None, 0.0)
+    stride = (len(flight.t) + LOG_GYRO_POINTS - 1) // LOG_GYRO_POINTS
+    return LogProgress(done, count, path.name, flight.gyro[::stride].astype(np.float32).T, flight.duration)
+
+
+@contextmanager
+def _blackbox_errors(path: Path):
+    """Identify the file when reading or decoding its raw logs fails."""
+    try:
+        yield
+    except BlackboxError as exc:
+        raise FpvError(f"{path.name}: {exc}") from exc
+
+
+def load_cycles(paths: list[Path], out: Callable[[str], None] = print, *,
+                observer: JobObserver | None = None) -> list[list[Flight]]:
     """Keep flash order across clock resets. Separate exports may repeat part or all of a dump."""
-    unique: dict[str, FlightLog] = {}
+    observer = observer if observer is not None else JobObserver()
+    # Count empty and duplicate logs, then reread one file at a time to decode it.
+    count = 0
+    for path in paths:
+        observer.check()
+        with _blackbox_errors(path):
+            count += len(read_log_chunks(path))
+    done = 0
+    observer.progress(0, count)
+    if paths and observer.wants_sync:
+        observer.sync(_log_progress(0, count, paths[0], None))
+
+    unique: dict[str, tuple[int, Flight]] = {}  # first loop iteration, for order without a complete dump
     orders = []
     devices = set()
     for path in paths:
-        try:
-            logs = decode_file(path)
-        except BlackboxError as exc:
-            raise FpvError(f"{path.name}: {exc}") from exc
         order = []
         dupes = 0
-        for log in logs:
-            devices.add(log.headers.get("DeviceUID"))
-            key = _log_key(log)
-            order.append(key)
-            if key in unique:
-                dupes += 1
-                continue
-            unique[key] = log
+        usable = corrupt = 0
+        observer.check()
+        with _blackbox_errors(path):
+            chunks = read_log_chunks(path)
+        for chunk in chunks:
+            observer.check()
+            with _blackbox_errors(path):
+                log = decode_log(chunk, check_cancelled=observer.check)
+            done += 1
+            observer.progress(done, count)
+            flight = None
+            if len(log.main):
+                usable += 1
+                corrupt += log.corrupt_frames
+                devices.add(log.headers.get("DeviceUID"))
+                key = _log_key(log)
+                order.append(key)
+                if key in unique:
+                    dupes += 1
+                else:
+                    with _blackbox_errors(path):
+                        unique[key] = int(log.main[0, 1]), to_flight(log)
+                _, flight = unique[key]
+            if observer.wants_sync:
+                observer.sync(_log_progress(done, count, path, flight))
         orders.append(list(dict.fromkeys(order)))
-        corrupt = sum(log.corrupt_frames for log in logs)
         note = f", {dupes} duplicate log(s) skipped" if dupes else ""
         note += f", {corrupt} corrupt frame(s) skipped" if corrupt else ""
-        out(f"    {path.name}: {len(logs)} log(s){note}")
+        out(f"    {path.name}: {usable} log(s){note}")
 
     if not unique:
         raise FpvError("No usable blackbox logs. The files contain no flight data.")
@@ -229,9 +276,9 @@ def load_cycles(paths: list[Path], out: Callable[[str], None] = print) -> list[l
     # File names cannot establish which clock came first. A complete dump can,
     # even if individual exports were read before it and removed as duplicates.
     complete = next((order for order in orders if len(order) == len(unique)), None)
-    keys = complete or sorted(unique, key=lambda key: int(unique[key].main[0, 1]))
+    keys = complete or sorted(unique, key=lambda key: unique[key][0])
     positions = {key: i for i, key in enumerate(keys)}
     if any(positions[a] > positions[b] for order in orders for a, b in zip(order, order[1:])):
         raise FpvError("Cannot establish blackbox log order. Use the original complete flash dump.")
 
-    return group_cycles((to_flight(unique[key]) for key in keys), allow_reset=complete is not None and all(devices))
+    return group_cycles((unique[key][1] for key in keys), allow_reset=complete is not None and all(devices))

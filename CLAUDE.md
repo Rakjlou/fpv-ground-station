@@ -46,11 +46,11 @@ any copies still needed by that plan before committing. Quitting cancels and joi
 before removing the cache. Import, render and publish can run together, with exclusive render, link and
 publish access to each recording. Import handoff follows the imported folders through linking.
 Use the stub station in
-`scripts/tui_screenshots.py` to capture the eight review views.
+`scripts/tui_screenshots.py` to capture the ten review views.
 
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
 `sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
-`tui/scope.py` draws these items: optical flow live, then the other scenes in slow motion, paced by
+`tui/scope.py` draws log decoding, frame timestamps and optical flow live, then the other scenes in slow motion, paced by
 their arrival times. The last five traces stay on their recordings, in memory only.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
