@@ -86,6 +86,15 @@ The station follows sync automatically, then shows video samples between two col
 telemetry. The picture comes from the source at the corresponding time after cuts. Video-only
 stream copies show the picture without telemetry. Press **V** to replay a recent sync. Press **Escape** to stop a render.
 
+### Archive a recording
+
+If you cannot render or do not want to publish a recording, select it in Render (or a rendered
+recording in Publish) and press **D**, or use **Archive** under a failed recording. Confirm to move
+its source (or the full folder) to `archive/`. The rendered files of the recording are deleted from
+`output/`. The recording no longer appears in the queues. The tool cannot archive a recording that
+has an upload. On the command line, use `archive` with a video or folder name.
+To process an archived recording again, move it back to `videos/`.
+
 ### Publish
 
 Sign in and select a playlist in Publish. Select a row to check its thumbnail, title, description
@@ -241,6 +250,7 @@ You can also run the commands below in a terminal with `uv run fpv-uploader <com
 | `import` | Import using the erase setting in the configuration. |
 | `import --no-blackbox` | Import the videos without the drone. |
 | `link FOLDER [VIDEO=LOGS ...]` | List or link the logs for a folder. |
+| `archive NAME ...` | Move videos or folders that you will not publish to `archive/`. |
 | `render` | Render missing videos without uploading. |
 | `publish` | Publish finished renders and resume pending steps. |
 | `run --unlisted` | Publish unlisted. Render as needed. |

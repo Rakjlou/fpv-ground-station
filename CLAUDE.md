@@ -19,6 +19,7 @@ uv run fpv-uploader import --keep         # import a flight without erasing SD c
 uv run fpv-uploader import --no-blackbox  # import DVR videos without opening the drone
 uv run fpv-uploader link FOLDER           # list videos and number the usable blackbox logs
 uv run fpv-uploader link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
+uv run fpv-uploader archive flight_x      # move a recording that will never be published to archive/
 uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-uploader auth                  # authorize YouTube access
 uv run fpv-uploader playlists             # list YouTube playlists
@@ -68,7 +69,7 @@ unfinished upload steps or a published source still pending archive. Reuse also 
 settings. Before each render, `render` and `run` take the highest soundtrack cursor from local state
 and the listed sources' sidecars.
 
-**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload (with the audio cursor), after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV, JPEG, and sidecar are removed.
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload (with the audio cursor), after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV, JPEG, and sidecar are removed. `archive_recording` moves an unpublished source or an unusable folder to `archive/` (the station's Archive action, **D**; `archive` on the CLI checks every name and refuses uploads before moving any); the importer counts `archive/` as imported, so the card can still be erased.
 
 **Flight numbering is shared across computers.** Before each upload, `pipeline.next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from the target playlist and local records, plus 1, with `start_index` as the floor. `preview_publish` builds an editable title and description from the current templates, playlist titles and local state. `publish_source` accepts a privacy string and an optional preview. It checks the number again, validates the text, and generates a new thumbnail with the final number and saved trim timeline. `render` uses provisional numbers from local state and `start_index`.
 
@@ -148,7 +149,7 @@ The weaknesses and the 6.1 strength above come from user anecdotes, not controll
 
 - **Everything in the program is in English, with no exception:** code, identifiers, comments, docstrings, console output, error messages, CLI help, tests, README, config comments, launchers and YouTube texts. The conversation with the owner can happen in another language; whatever is written into the repo is English.
 - Tests generate their media with ffmpeg `lavfi` in `tmp_path` (see `tests/conftest.py`). The video has the same shape as the DVR output (720×576 MJPEG + ADPCM AVI), and the tracks are sine-wave MP3s.
-- Never commit `config.yaml`, `state.json`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, or any flight data (videos, `.bbl` logs).
+- Never commit `config.yaml`, `state.json`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, `archive/`, or any flight data (videos, `.bbl` logs).
 
 ## Safety rules (from the owner)
 

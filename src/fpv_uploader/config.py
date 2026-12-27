@@ -34,6 +34,7 @@ class Config:
     tracks_file: Path = Path("tracks.yaml")
     output_dir: Path = Path("output")
     done_dir: Path = Path("done")
+    archive_dir: Path = Path("archive")  # recordings set aside without publishing
     state_file: Path = Path("state.json")
 
     start_index: int = 25  # First flight number when the playlist and local state have no numbered videos.

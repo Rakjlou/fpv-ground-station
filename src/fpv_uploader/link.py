@@ -14,7 +14,7 @@ from .config import Config
 from .errors import FpvError
 from .flightdata import group_cycles, to_flight
 from .media import is_hidden, resolve_ffprobe, video_duration
-from .sources import BLACKBOX_NAME, flight_files, require_new, video_extensions
+from .sources import BLACKBOX_NAME, flight_files, require_new, resolve_entry, video_extensions
 
 
 @dataclass(frozen=True)
@@ -40,10 +40,7 @@ class LinkResult:
 
 
 def _folder_files(cfg: Config, folder: str | Path) -> tuple[list[Path], Path]:
-    path = Path(folder)
-    if path == Path(path.name) and (cfg.videos_dir / path).is_dir():
-        path = cfg.videos_dir / path
-    path = path.resolve()
+    path = resolve_entry(cfg, folder)
     videos, logs, _ = flight_files(path, video_extensions(cfg))
     if not videos:
         raise FpvError(f"{path} contains no videos.")

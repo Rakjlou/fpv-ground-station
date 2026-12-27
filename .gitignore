@@ -10,6 +10,7 @@ videos/
 tracks/
 output/
 done/
+archive/
 
 # Python
 .venv/

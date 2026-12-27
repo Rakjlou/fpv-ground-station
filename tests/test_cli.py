@@ -12,7 +12,7 @@ from fpv_uploader.importer import ImportResult
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,render,publish,tracks,import,link,auth,playlists,tui}" in capsys.readouterr().out
+    assert "{run,render,publish,tracks,import,link,archive,auth,playlists,tui}" in capsys.readouterr().out
 
 
 def test_import_accepts_no_blackbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,3 +158,28 @@ def test_redirected_config_error_uses_utf8(tmp_path: Path) -> None:
     assert result.stderr.decode("utf-8").splitlines() == [
         f"Configuration file missing ({config}). Copy config.example.yaml to config.yaml."
     ]
+
+
+def test_archive_checks_every_name_before_moving(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from fpv_uploader.state import State, VideoRecord, file_sha256, save_state
+
+    config = tmp_path / "config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    videos = tmp_path / "videos"
+    flight, ambiguous, published = videos / "flight_a", videos / "flight_b", videos / "PICT9.AVI"
+    for folder in (flight, ambiguous):
+        folder.mkdir(parents=True)
+        (folder / "log.bbl").write_bytes(b"log")
+    (flight / "PICT1.AVI").write_bytes(b"video")
+    published.write_bytes(b"published")
+    save_state(tmp_path / "state.json", State(audio_cursor=0, videos={file_sha256(published): VideoRecord(
+        "PICT9.AVI", 25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")}))
+
+    assert main(["archive", "flight_a", "PICT9.AVI", "--config", str(config)]) == 1
+    assert "PICT9.AVI has an upload" in capsys.readouterr().err and flight.exists()
+    assert main(["archive", "nothing", "--config", str(config)]) == 1
+
+    assert main(["archive", "flight_a", str(ambiguous), "--config", str(config)]) == 0
+    assert "Archived flight_b in" in capsys.readouterr().out
+    assert sorted(p.name for p in (tmp_path / "archive").iterdir()) == ["flight_a", "flight_b"]
+    assert sorted(p.name for p in videos.iterdir()) == ["PICT9.AVI"]

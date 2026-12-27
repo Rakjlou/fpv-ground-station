@@ -4,6 +4,7 @@ tracks_dir: tracks
 tracks_file: tracks.yaml
 output_dir: output               # rendered files
 done_dir: done                   # processed sources
+archive_dir: archive             # recordings set aside without publishing
 state_file: state.json           # overridden by --state
 
 start_index: 25                  # first flight number when the playlist and local state have no numbered videos

@@ -223,6 +223,7 @@ class FpvUploaderApp(App[None]):
             ("space", "Toggle", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
             ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
             ("o", "Open", "open"), ("t", "Templates", "templates"), ("v", "Watch sync", "watch"),
+            ("d", "Archive", "archive"),
         )),
     ]
 
@@ -376,7 +377,7 @@ class FpvUploaderApp(App[None]):
             return (2, tuple((record.name, record.status) for record in self.render_queue), r.name if r else None,
                     bool(r and r.source and r.source.logs), r.sync_failed if r else False,
                     bool(r and r.trace), bool(r and r.trace.has_replay), self.show_preview(r),
-                    s.cfg and (s.cfg.overlay_style, s.cfg.trim_idle))
+                    s.cfg and (s.cfg.overlay_style, s.cfg.trim_idle), self.archive_target is not None)
         r = self.publish_record
         return (3, tuple((record.name, record.status) for record in self.publish_records),
                 r.name if r else None, id(r.preview) if r else None, id(r.image) if r else None,
@@ -589,6 +590,8 @@ class FpvUploaderApp(App[None]):
                         yield button("Link logs", "link")
                     yield button("Render without telemetry", "plain")
                 yield from watch_buttons(r)
+            if r and r.status in (Status.FAILED, Status.PROBLEM) and self.archive_target is r:
+                yield secondary("Archive", "archive")
             if s.cfg:
                 with Horizontal(id="render-options"):
                     yield select("default-panels", PANELS.keys(), s.panels_for())
@@ -1019,6 +1022,8 @@ class FpvUploaderApp(App[None]):
                 actions["k"] = ("Link logs", "link")
         if self.watched_record is not None:
             actions["v"] = ("Watch sync", "watch")
+        if self.archive_target is not None:
+            actions["d"] = ("Archive", "archive")
         if self.stage == 3 and not s.batch and s.cfg and not s.config_error:
             actions["t"] = ("Templates", "templates")
         if self.stage == 3 and not self.publish_record and s.last_upload:
@@ -1031,6 +1036,29 @@ class FpvUploaderApp(App[None]):
         record = (self.render_record if self.stage == 2 and not self.linking else
                   self.publish_record if self.stage == 3 else None)
         return record if record and record.trace.has_replay else None
+
+    @property
+    def archive_target(self):
+        """The recording on screen, if it can leave the queues for archive/."""
+        s = self.station
+        if s.auto or s.batch or self.linking:
+            return None
+        record = self.render_record if self.stage == 2 else self.publish_record if self.stage == 3 else None
+        return record if s.can_archive(record) else None
+
+    def archive(self):
+        record = self.archive_target
+        if record is None:
+            return
+        self.leave_flow()
+
+        def accept(yes):
+            if yes:
+                self.station.archive(record)
+
+        self.push_screen(Confirm("ARCHIVE", f"Move {self.flight_name(record)} to {self.station.cfg.archive_dir.name}/?\n\n"
+                                 "It leaves the queues and is never published. Move it back to the videos folder "
+                                 "to process it again.", "Archive"), accept)
 
     def watch_sync(self):
         # The replay leaves the flow as it is: Publish opens once it closes, if the render has finished.
@@ -1146,6 +1174,8 @@ class FpvUploaderApp(App[None]):
             await self.open_links()
         elif action == "watch":
             self.watch_sync()
+        elif action == "archive":
+            self.archive()
         elif action == "reroll" and not s.auto:
             record = self.publish_record
             if record and record.status == Status.RENDERED and not s.conflict(record) and not s.batch:
@@ -1332,7 +1362,7 @@ class FpvUploaderApp(App[None]):
             await self.action_go()
         elif name == "auto":
             await self.action_auto()
-        elif name in ("templates", "link", "open", "reroll"):
+        elif name in ("templates", "link", "open", "reroll", "archive"):
             await self.action_context(name)
         elif name == "watch-sync":
             self.watch_sync()

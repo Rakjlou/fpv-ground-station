@@ -111,10 +111,14 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("folder", type=Path, metavar="FOLDER", help="A path or a folder name in the videos folder.")
     link.add_argument("assignments", nargs="*", metavar="VIDEO=LOGS", help="Log numbers, ranges, or none for each video.")
 
+    archive = commands.add_parser("archive", help="Move recordings that will never be published to the archive folder.")
+    archive.add_argument("names", nargs="+", metavar="NAME", help="A video or folder: a path or a name in the videos folder.")
+    archive.add_argument("--state", type=Path, metavar="FILE")
+
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     tui = commands.add_parser("tui", help="Open the interactive ground station.")
-    for command in (run, render, publish, importer, link, sync, auth, playlists, tui):
+    for command in (run, render, publish, importer, link, archive, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -151,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "link":
             _link(cfg, args.folder, args.assignments)
+            return 0
+        if args.command == "archive":
+            for path in pipeline.archive(cfg, args.names, state_path=args.state):
+                print(f"Archived {path.relative_to(cfg.videos_dir)} in {cfg.archive_dir}")
             return 0
         if args.command == "auth":
             print(f"Connected to channel: {connect(cfg).channel_title()}")

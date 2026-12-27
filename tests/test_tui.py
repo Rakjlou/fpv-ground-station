@@ -412,6 +412,42 @@ def test_link_and_undo(rig, monkeypatch):
     assert all(r.status == "Rendered" for r in s.recordings)
 
 
+def test_archive_sets_aside_unlinked_folder(rig, monkeypatch):
+    rig.paths += [rig.clip("PICT2.AVI")]
+    s = rig.ready()
+    s.start_import()
+    rig.pump()
+    pair = s.recordings[0]
+    assert pair.status == "Link logs" and s.can_archive(pair)
+    assert s.archive(pair) and not s.can_archive(pair)  # one move at a time, and no render or link meanwhile
+    rig.pump()
+    assert not s.recordings and (rig.cfg.archive_dir / pair.folder.name / "blackbox.bbl").exists()
+
+
+def test_archive_failed_render_keeps_card_video_known(rig, monkeypatch):
+    s = rig.ready()
+    s.auto_render = False
+    s.start_import()
+    rig.pump()
+    r = s.recordings[0]
+    monkeypatch.setattr(pipeline, "render_source", lambda *a, **k: (_ for _ in ()).throw(SyncError("Sync failed.")))
+    s.start_render([r])
+    rig.pump()
+    r = s.get(r.name)
+    assert r.status == "Failed" and s.archive(r)
+    rig.pump()
+    assert not s.recordings and not rig.cfg.done_dir.exists()
+    assert (rig.cfg.archive_dir / r.source.folder.name / "PICT1.AVI").exists()
+    assert "pict1.avi" in set().union(*importer.imported_video_index(rig.cfg).values())  # the card can be erased
+
+
+def test_archive_refuses_saved_uploads(rig):
+    r = rig.rendered()
+    s = rig.station
+    r.record = VideoRecord(r.source.relative, 25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")
+    assert not s.can_archive(r)
+
+
 def test_resume_after_restart_without_second_upload(rig, monkeypatch):
     r = rig.rendered()
     s = rig.station
@@ -1728,5 +1764,35 @@ def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch
                     assert "Imported" in str(app.painted["card-state"])
             finally:
                 release.set()
+
+    asyncio.run(drive())
+
+
+def test_pilot_archive_key_asks_before_moving(rig, monkeypatch):
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.app import Confirm
+
+    rig.paths += [rig.clip("PICT2.AVI")]
+    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
+        [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
+
+    async def drive():
+        s = rig.station
+        app = FpvUploaderApp(rig.config, station=s)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await until_importable(pilot, app, s)
+            await pilot.click("#go", offset=(2, 1))
+            await until(pilot, lambda: app.linking)
+            await pilot.press("escape")
+            await until(pilot, lambda: not app.linking and app.archive_target is not None)
+            folder = app.archive_target.folder
+            await pilot.press("d")
+            assert isinstance(app.screen, Confirm) and "archive/" in app.screen.copy
+            await pilot.press("escape")
+            assert folder.exists()
+            await pilot.press("d", "tab", "enter")
+            await until(pilot, lambda: not s.recordings)
+            assert not folder.exists() and (rig.cfg.archive_dir / folder.name).is_dir()
 
     asyncio.run(drive())

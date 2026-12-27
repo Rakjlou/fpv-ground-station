@@ -16,7 +16,7 @@ from .media import is_hidden, resolve_binaries, video_duration
 from .render import render_path, render_video
 from .render_sidecar import RenderSidecar, read_sidecar, reusable_render, save_sidecar, sidecar_path
 from .soundtrack import pick
-from .sources import Source, discover, output_name
+from .sources import Source, discover, output_name, resolve_entry, scan
 from .state import State, VideoRecord, file_sha256, load_state, save_state
 from .tracks import Track, load_tracks, validate_tracks
 
@@ -83,13 +83,18 @@ def thumbnail_path(rendered: Path) -> Path:
     return rendered.with_suffix(".jpg")
 
 
+def _move_into(path: Path, directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    shutil.move(path, _free_destination(directory, path.name))
+
+
 def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) -> None:
     """Move the processed source into done/, whether it is a single video or an entire flight folder."""
     source, folder = item.video, item.folder
     try:
         done_dir.mkdir(parents=True, exist_ok=True)
         if folder is not None and item.logs:
-            shutil.move(folder, _free_destination(done_dir, folder.name))
+            _move_into(folder, done_dir)
         elif folder is not None:
             target = done_dir / folder.name
             target.mkdir(parents=True, exist_ok=True)
@@ -111,6 +116,45 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 raise FpvError(f"Cannot delete output file {path}: {exc}") from exc
+
+
+def archive_recording(cfg: Config, item: Source | Path) -> None:
+    """Set aside a source or an unusable folder that will never be published.
+
+    It goes to archive/, not done/: done/ holds what was published. A render left in output/ is deleted.
+    """
+    if isinstance(item, Source):
+        _finish_video(item, cfg.archive_dir, render_path(cfg, item.output_name))
+        return
+    try:
+        _move_into(item, cfg.archive_dir)
+    except OSError as exc:
+        raise FpvError(f"Cannot move {item} to {cfg.archive_dir}: {exc}") from exc
+
+
+def archive(cfg: Config, names: Iterable[str | Path], *, state_path: Path | None = None) -> list[Path]:
+    """Archive videos or folders of videos_dir by name or path. Check them all before moving any."""
+    result = scan(cfg)
+    state = load_state(_state_path(cfg, state_path))
+    folders = [*result.needs_link, *(path for path in result.errors if path != cfg.videos_dir)]
+    entries: dict[Path, list[Source | Path]] = {folder.resolve(): [folder] for folder in folders}
+    for source in result.sources:
+        entries.setdefault(source.video.resolve(), []).append(source)
+        if source.folder is not None:
+            entries.setdefault(source.folder.resolve(), []).append(source)
+    targets: dict[Path, Source | Path] = {}
+    for name in names:
+        found = entries.get(resolve_entry(cfg, name))
+        if not found:
+            raise FpvError(f"{name} is not a video or a folder of videos in {cfg.videos_dir}.")
+        for item in found:
+            # Hashing a DVR video takes seconds: skip it when no upload could match.
+            if isinstance(item, Source) and state.videos and _source_digest(item) in state.videos:
+                raise FpvError(f"{item.relative} has an upload. Run publish to finish it instead.")
+            targets[item.video if isinstance(item, Source) else item] = item
+    for item in targets.values():
+        archive_recording(cfg, item)
+    return list(targets)
 
 
 def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: float, cfg: Config,

@@ -69,6 +69,14 @@ def _link_required(folder: Path) -> str:
     return f"The blackbox logs in {folder.name} must be linked to its videos. Run fpv-uploader link {folder.name}."
 
 
+def resolve_entry(cfg: Config, name: str | Path) -> Path:
+    """Resolve a command argument: an entry of the videos folder first, otherwise a path."""
+    path = Path(name)
+    if not path.is_absolute() and (cfg.videos_dir / path).exists():
+        path = cfg.videos_dir / path
+    return path.resolve()
+
+
 def scan(cfg: Config) -> ScanResult:
     """List usable sources, linkable folders and errors independently, in natural order."""
     result = ScanResult()

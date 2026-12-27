@@ -133,6 +133,7 @@ class Station:
         self._traced = []
         self._linking = self._previewing = None
         self._auto_folders = set()
+        self._archiving = None  # the recording being moved to archive/
         self.auto = False
         self.auto_job: ImportJob | None = None
         self.batch: deque[Recording] = deque()
@@ -342,7 +343,8 @@ class Station:
                 except Exception as exc:
                     records.append(Recording(item.relative, Status.PROBLEM, problem=_error_text(exc)))
             records.extend(Recording(path.name, Status.LINK, folder=path) for path in result.needs_link)
-            records.extend(Recording(path.name, Status.PROBLEM, problem=str(exc)) for path, exc in result.errors.items())
+            records.extend(Recording(path.name, Status.PROBLEM, problem=str(exc), folder=path)
+                           for path, exc in result.errors.items())
             names = {r.name for r in records}
             for digest, record in reversed(state.videos.items()):
                 if digest in seen:
@@ -367,7 +369,7 @@ class Station:
                     self._preview_error = None
                     for record in self.recordings:
                         record.drop_preview()
-                if (cfg.videos_dir, cfg.done_dir) != (old.videos_dir, old.done_dir):
+                if (cfg.videos_dir, cfg.done_dir, cfg.archive_dir) != (old.videos_dir, old.done_dir, old.archive_dir):
                     self._card_revision += 1
                     self._next_poll = 0
                 if cfg.videos_dir != old.videos_dir and self.armed:
@@ -1064,7 +1066,7 @@ class Station:
         return any(other is not None and (
             record.name == other.name or (record.source and other.source
                 and (record.digest == other.digest or record.source.output_name == other.source.output_name))
-        ) for other in (*self.active_recordings, self._previewing)) or bool(
+        ) for other in (*self.active_recordings, self._previewing, self._archiving)) or bool(
             self._linking is not None and record.source and record.source.folder == self._linking
         )
 
@@ -1140,6 +1142,29 @@ class Station:
         return bool(record and not self.conflict(record) and not self.config_error and "link" not in self.working
                     and (record.status == Status.LINK
                          or (record.sync_failed and record.source and len(record.source.logs) == 1)))
+
+    def can_archive(self, record):
+        """Unpublished sources and unusable folders can leave the queues. Saved uploads cannot."""
+        return bool(record and (record.source or record.folder) and not record.record and not self.config_error
+                    and record.status in (Status.READY, Status.FAILED, Status.RENDERED, Status.LINK, Status.PROBLEM)
+                    and not self.conflict(record) and self._archiving is None
+                    and (record.folder is None or record.folder != self._linking))
+
+    def archive(self, record):
+        if not self.can_archive(record):
+            return False
+        cfg, item = self.cfg, record.source or record.folder
+        self._archiving = record
+        if self.links and self.links.folder == record.folder:
+            self.links = None  # the link room would point to a moved folder
+
+        def finished(_, error):
+            self._archiving = None
+            if not error:
+                self.add_event(f"{record.name} archived in {cfg.archive_dir}.")
+            self.reload(card_changed=error is None)
+
+        return self._submit("archive", partial(pipeline.archive_recording, cfg, item), finished)
 
     def inspect_links(self, record):
         if not self.can_link(record):

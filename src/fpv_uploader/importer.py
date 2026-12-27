@@ -166,7 +166,7 @@ def imported_video_index(cfg: Config) -> dict[int, set[str]]:
     """Index visible files by size so a batch of card videos needs only one directory scan."""
     by_size: dict[int, set[str]] = {}
     extensions = video_extensions(cfg)
-    for root in dict.fromkeys((cfg.videos_dir, cfg.done_dir)):
+    for root in dict.fromkeys((cfg.videos_dir, cfg.done_dir, cfg.archive_dir)):
         try:
             folders = [root]
             for folder in folders:

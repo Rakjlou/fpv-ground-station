@@ -18,6 +18,7 @@ from fpv_uploader.config import Config, ConfigError
 from fpv_uploader.console import ConsoleObserver, JobObserver, ProgressFn
 from fpv_uploader.errors import FpvError
 from fpv_uploader.overlay import FPS
+from fpv_uploader.render_sidecar import sidecar_path
 from fpv_uploader.state import State, VideoRecord, file_sha256, load_state, save_state
 from fpv_uploader.tracks import Track
 from fpv_uploader.trim import Timeline
@@ -92,6 +93,7 @@ def _pipeline_config(tmp_path: Path, tracks_dir: Path | None = None) -> Config:
         tracks_file=tmp_path / "tracks.yaml",
         output_dir=tmp_path / "output",
         done_dir=tmp_path / "done",
+        archive_dir=tmp_path / "archive",
         state_file=tmp_path / "state.json",
         playlist_id="PL-fpv",
     )
@@ -968,3 +970,28 @@ def test_finish_video_keeps_folder_with_remaining_videos(tmp_path: Path) -> None
     pipeline._finish_video(pipeline.Source(video, folder), tmp_path / "done")
 
     assert sorted(p.name for p in folder.iterdir()) == [".DS_Store", "PICT0002.AVI"]
+
+
+def test_archive_recording_moves_sources_and_unusable_folders_and_drops_renders(tmp_path: Path) -> None:
+    cfg = _pipeline_config(tmp_path)
+    flight = cfg.videos_dir / "flight_a"
+    flight.mkdir()
+    video = flight / "PICT1.AVI"
+    video.write_bytes(b"video")
+    (flight / "log.bbl").write_bytes(b"log")
+    source = pipeline.Source(video, flight, [flight / "log.bbl"])
+    rendered = pipeline.render_path(cfg, source.output_name)
+    rendered.parent.mkdir()
+    for path in (rendered, pipeline.thumbnail_path(rendered), sidecar_path(rendered)):
+        path.write_bytes(b"render")
+    ambiguous = cfg.videos_dir / "flight_b"
+    ambiguous.mkdir()
+    (ambiguous / "log.bbl").write_bytes(b"log")
+
+    pipeline.archive_recording(cfg, source)
+    pipeline.archive_recording(cfg, ambiguous)
+
+    assert sorted(p.name for p in cfg.archive_dir.iterdir()) == ["flight_a", "flight_b"]
+    assert (cfg.archive_dir / "flight_a" / "PICT1.AVI").read_bytes() == b"video"
+    assert not any(cfg.videos_dir.iterdir()) and not any(rendered.parent.iterdir())
+    assert not cfg.done_dir.exists()
