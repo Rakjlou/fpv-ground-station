@@ -1,5 +1,6 @@
 import hashlib
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,11 +9,15 @@ import pytest
 
 from fpv_uploader import overlay_osd
 from fpv_uploader.chapters import build_chapters, format_chapters
-from fpv_uploader.console import format_clock
+from fpv_uploader.console import JobObserver, format_clock
 from fpv_uploader.flightdata import Flight, throttle_lookup
+from fpv_uploader.osd_events import OsdEdge
 from fpv_uploader.overlay import FPS, H, PANEL, TRAIL, OverlayRenderer
 from fpv_uploader.overlay_osd import roll_pitch
-from fpv_uploader.sync import DISTANT_SHIFTS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock, synchronize
+from fpv_uploader.sync import (
+    DISTANT_SHIFTS, MAX_OSD_ERROR_MS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock, synchronize,
+)
+from fpv_uploader.sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
 
 RATE = 800.0
 
@@ -62,9 +67,11 @@ def scenario():
 def test_frame_times_preserve_gaps_relative_to_first_frame(monkeypatch) -> None:
     from fpv_uploader import sync
 
-    packets = "N/A,0\n3600.000000,3511\n3600.033333,0\n3600.066667,3288\n"
-    monkeypatch.setattr(sync, "run_ffprobe", lambda *args: packets)
-    assert sync.video_frame_times(Path("ffprobe"), Path("test.avi")) == pytest.approx([0.0, 0.066667])
+    frames = "N/A\n3600.000000\n3600.066667\n"
+    monkeypatch.setattr(sync, "run_ffprobe", lambda *args: frames)
+    pts, origin = sync.video_frame_times(Path("ffprobe"), Path("test.avi"))
+    assert pts == pytest.approx([0.0, 0.066667])
+    assert origin == 3600.0
 
 
 @pytest.mark.parametrize(("offset", "origin"), [(12.3, 0), (-15.0, 0), (12.3, 3600)])
@@ -73,7 +80,9 @@ def test_find_clock_recovers_offset_and_drift(scenario, offset: float, origin: f
     drift = 0.0019
     flow = make_flow(flights, drift, offset, 160, np.random.default_rng(7))
     flow[:, :2] += origin
-    model = find_clock(flow, flights, out=lambda _: None)
+    messages = []
+    model = find_clock(flow, flights, out=messages.append, osd=unexpected_osd)
+    assert any("plan A" in message for message in messages)
     for v in (30.0, 80.0, 130.0):
         assert abs(model.to_fc(v + origin) - (v * (1 + drift) + offset)) < 0.012
 
@@ -180,6 +189,37 @@ def test_synchronize_skips_unmatched_cycles_that_ended_before_the_video() -> Non
     assert clock.to_video(flights[0].start) == pytest.approx(2 / 1.001, abs=0.012)
 
 
+@pytest.mark.parametrize(("ground", "skipped"), [
+    ([(26, 27), (52, 55.5)], True),   # arms on the ground after a flight, too short and still to sync
+    ([(26, 40)], False),              # a flight long enough for trim to keep must sync
+])
+def test_synchronize_skips_unsyncable_cycles_without_a_flight(monkeypatch, scenario, ground, skipped) -> None:
+    flights, rng = scenario
+    cycle = [make_flight(a, b - a, rng) for a, b in ground]
+    results = iter([ClockModel(0, 0), SyncError("Too little")])
+
+    def find(*args):
+        result = next(results)
+        if isinstance(result, SyncError):
+            raise result
+        return result
+
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    if skipped:
+        aligned, _ = synchronize(np.array([[0, 300]]), [flights[:1], cycle])
+        assert [f.gyro is flights[0].gyro for f in aligned] == [True]
+    else:
+        with pytest.raises(SyncError, match="Power cycle 2/2: Too little"):
+            synchronize(np.array([[0, 300]]), [flights[:1], cycle])
+
+
+def test_synchronize_fails_when_every_cycle_is_skipped(monkeypatch, scenario) -> None:
+    _, rng = scenario
+    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: (_ for _ in ()).throw(SyncError("Too little")))
+    with pytest.raises(SyncError, match="Power cycle 1/2: Too little"):
+        synchronize(np.array([[0, 300]]), [[make_flight(5, 3, rng)], [make_flight(5, 4, rng)]])
+
+
 @pytest.mark.parametrize("offset", [
     -5,    # power-on during the video: the unmatched cycle can be in it
     0.03,  # power-on 30 ms before the video: within the clock uncertainty
@@ -246,10 +286,16 @@ def parabola(bow: float):
 def test_find_clock_follows_a_slow_change_of_drift() -> None:
     bend = parabola(0.045)
     flight, flow = bent_scenario(bend)
-    model = find_clock(flow, [flight], out=lambda _: None)
+    messages = []
+    trace = []
+    model = find_clock(flow, [flight], out=messages.append, trace=trace.append, osd=unexpected_osd)
+    assert any("plan B" in message for message in messages)
     assert model.curve != 0
     v = np.linspace(5, 235, 50)
     assert model.to_fc(v) == pytest.approx(12.3 + v * 1.00129 + bend(v), abs=0.012)
+    a, b = [item for item in trace if isinstance(item, VerifyTrace)]
+    assert a.plan == "A" and a.sd is None and a.reason
+    assert b.plan == "B" and b.sd is not None and b.reason is None
 
 
 @pytest.mark.parametrize("bend", [parabola(0.090), lambda v: 0.1 * (v > 80)], ids=["large bow", "jump"])
@@ -257,6 +303,145 @@ def test_find_clock_rejects_a_curve_that_hides_a_fault(bend) -> None:
     flight, flow = bent_scenario(bend)
     with pytest.raises(SyncError):
         find_clock(flow, [flight], out=lambda _: None)
+
+
+def unexpected_osd(predicted, armed):
+    pytest.fail("Plan C searched for OSD edges before plans A and B failed.")
+
+
+@pytest.fixture(scope="module")
+def osd_scenario():
+    return make_osd_scenario()
+
+
+def make_osd_scenario(bow=0.075, ripple=0.0):
+    rng = np.random.default_rng(42)
+    base = ClockModel(0.00129, 12.3)
+    starts = (5, 36, 67, 98, 129)
+    duration = 28
+    flights = [make_flight(base.to_fc(start), duration * (1 + base.drift), rng) for start in starts]
+    flow = make_flow(flights, base.drift, base.offset, 162, rng)
+    # The larger bow exceeds B's cap. A smaller bow with a ripple gives B a curve that fails verification.
+    start, end = starts[0], starts[-1] + duration
+    curve = -4 * bow / (end - start) ** 2
+    truth = ClockModel(base.drift - curve * (start + end), base.offset + curve * start * end, curve)
+    bent = []
+    for flight in flights:
+        video = base.to_video(flight.t)
+        t = truth.to_fc(video) + ripple * np.sin(6 * np.pi * (video - start) / (end - start))
+        bent.append(replace(flight, t=t))
+    return bent, flow, truth, (start, end)
+
+
+def fake_osd(flights, truth, searches, missing=(), late_stats=None, height=576, thumbnails=None):
+    def lookup(predicted, armed):
+        events = [truth.to_video(f.start if armed else f.end) for f in flights]
+        index = min(range(len(events)), key=lambda i: abs(events[i] - predicted))
+        assert predicted == pytest.approx(events[index], abs=0.1)
+        searches.append((armed, index))
+        if (armed, index) in missing:
+            return None
+        latency = -0.130 if armed else {480: 0.035, 576: 0.040}[height]
+        mid = events[index] + latency
+        if not armed and index == late_stats:
+            mid += 3 / 30
+        thumbnail = None
+        if thumbnails is not None:
+            thumbnail = np.full((16, 40), 200, dtype=np.uint8)
+            thumbnails.append(thumbnail)
+        return OsdEdge(mid - 1 / 60, mid + 1 / 60, height, armed, thumbnail)
+
+    return lookup
+
+
+@pytest.fixture(scope="module")
+def straight_error(osd_scenario):
+    flights, flow, _, _ = osd_scenario
+    messages = []
+    with pytest.raises(SyncError, match="Inconsistent synchronization") as exc:
+        find_clock(flow, flights, out=messages.append, osd=None)
+    assert all("plan C" not in message for message in messages)
+    return str(exc.value)
+
+
+@pytest.mark.parametrize("plan_b", [False, True])
+def test_synchronize_accepts_osd_verified_curve(plan_b) -> None:
+    flights, flow, truth, (start, end) = make_osd_scenario(.048, .024) if plan_b else make_osd_scenario()
+    searches, messages, trace, thumbnails = [], [], [], []
+
+    class Observer(JobObserver):
+        wants_sync = True
+        message = staticmethod(messages.append)
+        sync = staticmethod(trace.append)
+
+    aligned, model = synchronize(flow, [flights], Observer(),
+                                 osd=fake_osd(flights, truth, searches, height=480, thumbnails=thumbnails))
+    assert aligned is flights and model.curve != 0
+    actual = np.linspace(start, end, 100)
+    assert model.to_video(truth.to_fc(actual)) == pytest.approx(actual, abs=1 / 30)
+    assert searches == [(armed, i) for i in range(len(flights)) for armed in (True, False)]
+    assert any("plan C: OSD-verified curved clock" in message for message in messages)
+    assert any("5 STATS and 5 ARMED" in message and "motion SD" in message for message in messages)
+    assert [type(item) for item in trace] == [SearchTrace, RefineTrace, VerifyTrace] + (
+        [VerifyTrace] if plan_b else []) + [OsdTrace]
+    assert [(item.plan, item.sd) for item in trace[2:-1]] == [("A", None)] + ([("B", None)] if plan_b else [])
+    assert all(item.reason for item in trace[2:-1])
+    a, osd = trace[2], trace[-1]
+    assert (osd.cycle, osd.cycles, osd.reason) == (1, 1, None)
+    np.testing.assert_array_equal(osd.windows, a.windows[np.isfinite(a.windows[:, 2])])
+    assert osd.windows.base is None and osd.correction_ms.base is None
+    offset, drift, _ = trace[1].candidates[-1]
+    straight = ClockModel(drift, offset)
+    assert osd.times[[0, -1]] == pytest.approx([straight.to_video(flights[0].start),
+                                              straight.to_video(flights[-1].end)])
+    assert np.all(np.diff(osd.times) > 0) and osd.video_end == flow[-1, 1]
+    np.testing.assert_allclose(osd.correction_ms, (model.to_fc(osd.times) - straight.to_fc(osd.times)) * 1000)
+    assert osd.tolerance_ms == MAX_OSD_ERROR_MS
+    events = [time for flight in flights for time in (flight.start, flight.end)]
+    assert [row.kind for row in osd.searches] == ["ARMED", "STATS"] * len(flights)
+    assert [row.predicted for row in osd.searches] == pytest.approx(straight.to_video(np.array(events)))
+    assert [row.error_ms for row in osd.searches] == pytest.approx(
+        (truth.to_video(np.array(events)) - model.to_video(np.array(events))) * 1000)
+    assert all(row.thumbnail is thumbnail and row.thumbnail.dtype == np.uint8 and np.all(row.thumbnail == 200)
+               for row, thumbnail in zip(osd.searches, thumbnails, strict=True))
+    assert len({id(row.thumbnail) for row in osd.searches}) == len(events)
+
+
+@pytest.mark.parametrize(("missing", "late_stats", "reason"), [
+    ([(True, 0)], None, "no ARMED edge on the first"),
+    ([(False, 4)], None, "no STATS edge on the last"),
+    ([(False, 1), (False, 2)], None, "fewer than 4 STATS"),
+    ([(False, 0)], None, "STATS edges span less"),
+    ([], 2, "STATS edge differs"),
+])
+def test_find_clock_rejects_insufficient_or_conflicting_osd(osd_scenario, straight_error, missing, late_stats, reason):
+    flights, flow, truth, _ = osd_scenario
+    messages, trace = [], []
+    osd = fake_osd(flights, truth, [], missing, late_stats)
+    with pytest.raises(SyncError) as exc:
+        find_clock(flow, flights, out=messages.append, trace=trace.append, osd=osd)
+    assert str(exc.value) == straight_error
+    assert sum("plan C did not apply" in message and reason in message for message in messages) == 1
+    evidence = trace[-1]
+    assert isinstance(evidence, OsdTrace) and reason in evidence.reason
+    assert len(evidence.searches) == 2 * len(flights)
+    for armed, index in missing:
+        row = evidence.searches[2 * index + (not armed)]
+        assert np.isnan(row.error_ms) and row.thumbnail is None
+    if late_stats is not None:
+        row = evidence.searches[2 * late_stats + 1]
+        assert row.kind == "STATS" and row.error_ms > evidence.tolerance_ms
+
+
+def test_verify_osd_stops_at_missing_first_armed_without_trace(osd_scenario) -> None:
+    from fpv_uploader.sync import _verify_osd
+
+    flights, _, truth, (start, end) = osd_scenario
+    searches = []
+    osd = fake_osd(flights, truth, searches, missing=[(True, 0)])
+    with pytest.raises(SyncError, match="no ARMED edge on the first overlapping arming."):
+        _verify_osd(flights, truth, truth, start - 1, end + 1, osd)
+    assert searches == [(True, 0)]
 
 
 def test_find_clock_rejects_unrelated_video(scenario) -> None:

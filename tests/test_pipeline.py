@@ -663,7 +663,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     monkeypatch.setattr(render_module.subprocess, "Popen", popen)
     if step == "OPTICAL FLOW":
         monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)]])
-        monkeypatch.setattr(sync, "video_frame_times", lambda *_: list(range(30)))
+        monkeypatch.setattr(sync, "video_frame_times", lambda *_: (list(range(30)), 0.0))
         monkeypatch.setattr(sync.cv2, "goodFeaturesToTrack", lambda *args, **kwargs: None)
     else:
         frames = SimpleNamespace(n_frames=30, fps=30, size=(8, 8), video_box=(0, 8, 8),

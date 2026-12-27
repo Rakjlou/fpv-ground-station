@@ -747,7 +747,7 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
                 rig.time += seconds
             await until(pilot, lambda: scope.shown[1:3] == (1.0, ""))
             assert s.recordings[0].status == "Rendering" and s.recordings[0].render.step.name == "FRAMES"
-            assert scope.strips
+            assert "SYNC LOCK · plan A" in scope.render().plain
             await pilot.press("v")
             assert isinstance(app.screen, SyncReplay)
             replay = app.screen.query_one(SyncScope)
@@ -764,6 +764,69 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
             # Watching the replay did not cancel the move to Publish.
             await until(pilot, lambda: app.query_one_optional("#publish-layout") is not None)
             assert app.stage == 3 and app.publish_record.status == "Rendered" and not app.query(SyncScope)
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize(("size", "accepted"), [((42, 14), True), ((80, 24), False), ((120, 36), True)])
+def test_pilot_replays_the_osd_check(rig, size, accepted):
+    from fpv_uploader.sync import MAX_OSD_ERROR_MS
+    from fpv_uploader.sync_trace import OsdSearch, OsdTrace, VerifyTrace
+    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_uploader.tui.model import Recording, Status
+    from fpv_uploader.tui.scope import OSD_PANEL_MIN_WIDTH, SCENE_SECONDS, SyncReplay, SyncScope
+    from fpv_uploader.tui.widgets import AMBER, OSD_WHITE, RED
+
+    record = Recording("PICT1.AVI", Status.RENDERED)
+    windows = np.array([[10., 20., -.018], [70., 80., .023], [130., 140., -.027]])
+    for plan in ("A", "B"):
+        record.trace.add(VerifyTrace(1, 1, plan, windows.copy(), np.array([0.]), np.ones((3, 1)),
+                                     .050, 160, None, None, "Inconsistent synchronization."), rig.time)
+    thumbnail = np.tile(np.arange(64, dtype=np.uint8), (24, 1))
+    error_ms = 25.0 if accepted else 92.0
+    reason = None if accepted else "A detected STATS edge differs from the curve."
+    searches = (OsdSearch(15, "ARMED", -5, thumbnail.copy()),
+                OsdSearch(80, "ARMED", np.nan, None),
+                OsdSearch(138, "STATS", error_ms, thumbnail.copy()))
+    osd = OsdTrace(1, 1, windows, np.array([0., 80., 150.]), np.array([-25., 20., -30.]),
+                   searches, MAX_OSD_ERROR_MS, 160, reason)
+    record.trace.add(osd, rig.time)
+
+    async def drive():
+        app = FpvUploaderApp(rig.config, station=rig.station)
+        async with app.run_test(size=size) as pilot:
+            replay = SyncReplay(record)
+            await app.push_screen(replay)
+            scope = replay.query_one(SyncScope)
+            await until(pilot, lambda: bool(scope.strips))
+            assert "VERIFY · plan A" in scope.strips[0].text
+            await pilot.press("right")
+            assert "VERIFY · plan B · curved clock" in scope.strips[0].text
+            await pilot.press("right")
+
+            def at(progress):
+                replay.elapsed = SCENE_SECONDS[OsdTrace] * progress
+                replay.paint()
+                assert scope.shown[0] is osd
+                assert len(scope.strips) == scope.content_size.height
+                return scope.render().plain
+
+            def mark_color(mark):
+                return next(segment.style.color.name.lower() for row in scope.strips[2:-2] for segment in row
+                            if mark in segment.text)
+
+            start = at(0)
+            assert "OSD CHECK · plan C" in start and "0 / 3 searches" in start
+            assert "1 / 3 searches" in at(.3) and mark_color("▲") == OSD_WHITE.lower()
+            mid = at(.5)
+            assert "2 / 3 searches" in mid and "╵" in mid and mark_color("▲") == AMBER.lower()
+            assert ("▀" in mid) == (scope.content_size.width >= OSD_PANEL_MIN_WIDTH)
+            final = at(1)
+            assert f"1 STATS · 1 ARMED · worst {error_ms:.1f} ms" in final
+            assert ("SYNC LOCK · plan C" in final) == accepted
+            assert mark_color("◆") == (AMBER if accepted else RED).lower()
+            if reason:
+                assert reason in final
 
     asyncio.run(drive())
 

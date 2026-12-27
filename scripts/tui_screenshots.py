@@ -1,42 +1,96 @@
-"""Capture seven review screens from an in-memory station."""
+"""Capture eight review screens from an in-memory station."""
 
 import argparse
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from fpv_uploader.config import Config
 from fpv_uploader.console import JobObserver
 from fpv_uploader.flightdata import Flight
 from fpv_uploader.importer import Device as ImportDevice, Phase, StagedFile
+from fpv_uploader.osd_events import ARMED_LATENCY_MS, PAL_HEIGHT_PX, STATS_LATENCY_MS, THUMBNAIL_WIDTH_PX, OsdEdge
+from fpv_uploader.overlay import FONT_PATH
 from fpv_uploader.pipeline import PublishPreview
 from fpv_uploader.render_sidecar import RenderSidecar, RenderTrack
 from fpv_uploader.sources import Source
-from fpv_uploader.sync import synchronize
+from fpv_uploader.sync import ClockModel, synchronize
+from fpv_uploader.sync_trace import OsdTrace
 from fpv_uploader.trim import Timeline
 from fpv_uploader.tui import FpvUploaderApp
 from fpv_uploader.tui.model import Clip, Device, Job, Links, Log, Recording, Status
 from fpv_uploader.tui.preview import PreviewFrame, Telemetry
+from fpv_uploader.tui.scope import SCENE_SECONDS
 from fpv_uploader.tui.station import Station
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXAMPLE = Path("FPV library")
+DEMO_FPS = 30
+DEMO_BOW_S = .075
 
 
-def synthetic_trace():
-    """Run the real sync on an invented flight whose image motion follows its gyro."""
-    rng = np.random.default_rng(7)
-    t = 20 + np.arange(0, 90, 1 / 800)
+def demo_flight(start, duration, clock, rng):
+    t = clock.to_fc(start) + np.arange(0, duration * (1 + clock.drift), 1 / 800)
     kernel = np.hanning(161)
     gyro = np.stack([np.convolve(rng.normal(size=len(t)), kernel / kernel.sum(), "same")
                      for _ in range(3)], 1) * 2000
-    times = np.arange(0, 80, 1 / 30)
-    mean = np.stack([np.interp(times + 22.4, t, axis) for axis in gyro.T], 1)
-    motion = -mean[:-1, ::-1] * np.diff(times)[:, None] * 0.7
+    return Flight(t, gyro, *[None] * 9)
+
+
+def demo_osd(flights, clock):
+    """Make plausible timestamp brackets and grayscale crops for the synthetic screen edges."""
+    events = {armed: np.array([clock.to_video(f.start if armed else f.end) for f in flights])
+              for armed in (True, False)}
+    font = ImageFont.truetype(str(FONT_PATH), 10)
+    thumbnails = {}
+    for armed, labels in ((True, ("ARMED",)), (False, ("STATS", "FLIGHT  0:28", "MAX G  5.2"))):
+        line_height = 11
+        image = Image.new("L", (THUMBNAIL_WIDTH_PX, line_height * len(labels) + 4), 35)
+        draw = ImageDraw.Draw(image)
+        for i, label in enumerate(labels):
+            draw.text((3, 2 + i * line_height), label, font=font, fill=235)
+        thumbnails[armed] = np.array(image)
+
+    def lookup(predicted, armed):
+        index = int(np.argmin(np.abs(events[armed] - predicted)))
+        if armed and index == 2:
+            return None  # one missed search, while both ends still have anchors
+        latency_ms = ARMED_LATENCY_MS if armed else STATS_LATENCY_MS[PAL_HEIGHT_PX]
+        mid = events[armed][index] + latency_ms / 1000
+        half_frame = .5 / DEMO_FPS
+        return OsdEdge(mid - half_frame, mid + half_frame, PAL_HEIGHT_PX, armed, thumbnails[armed])
+
+    return lookup
+
+
+def synthetic_trace(plan_c=False):
+    """Run the real sync on invented armings whose image motion follows their gyro."""
+    rng = np.random.default_rng(7)
+    clock = ClockModel(.00129 if plan_c else 0, 22.4)
+    starts, duration, video_end = ((5, 36, 67, 98, 129), 28, 162) if plan_c else ((-2.4,), 90, 80)
+    flights = [demo_flight(start, duration, clock, rng) for start in starts]
+    times = np.arange(0, video_end, 1 / DEMO_FPS)
+    sampled = clock.to_fc((times[:-1] + times[1:]) / 2 if plan_c else times[:-1])
+    mean = np.zeros((len(sampled), 3))
+    for flight in flights:
+        mean += np.stack([np.interp(sampled, flight.t, axis, left=0, right=0) for axis in flight.gyro.T], 1)
+    motion = -mean[:, ::-1] * np.diff(times)[:, None] * 0.7
     motion += rng.normal(0, 0.15 * np.abs(motion) + 0.3)
     flow = np.column_stack((times[:-1], times[1:], motion))
+
+    osd = None
+    if plan_c:
+        osd = demo_osd(flights, clock)
+        span = starts[-1] + duration - starts[0]
+        bent = []
+        for flight in flights:
+            x = (clock.to_video(flight.t) - starts[0]) / span
+            # A and B cannot account for this bow. The bounded plan C fit is close enough for the OSD.
+            bent.append(replace(flight, t=flight.t + 4 * DEMO_BOW_S * x * (1 - x)))
+        flights = bent
 
     class Collect(JobObserver):
         wants_sync = True
@@ -46,7 +100,9 @@ def synthetic_trace():
         def message(self, text):
             pass
 
-    synchronize(flow, [[Flight(t, gyro, *[None] * 9)]], Collect())
+    synchronize(flow, [flights], Collect(), osd=osd)
+    if plan_c:
+        assert isinstance(Collect.items[-1], OsdTrace) and Collect.items[-1].reason is None
     return Collect.items
 
 
@@ -104,12 +160,15 @@ class ScreenshotStation(Station):
         ])
         self.add_event("Link the blackbox logs to the videos.")
 
-    def show_scope(self):
+    def show_scope(self, plan_c=False):
         self.show_render()
         self.recordings[0].render_frame = None
-        # The first scene after optical flow, with its final state on screen.
-        for item in synthetic_trace():
+        items = synthetic_trace(plan_c)
+        for item in items:
             self._sync_item(self.recordings[0], item)
+        if plan_c:
+            end = self.clock() + sum(SCENE_SECONDS[type(item)] for item in items)
+            self.clock = lambda: end
 
     def show_render(self, finished=False):
         folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
@@ -150,7 +209,7 @@ class ScreenshotStation(Station):
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
-                        ("render", 2), ("scope", 2), ("publish", 3), ("auto", 1)):
+                        ("render", 2), ("scope", 2), ("scope-osd", 2), ("publish", 3), ("auto", 1)):
         station = ScreenshotStation()
         app = FpvUploaderApp(station.config_path, station=station)
         app.animation_level = "none"
@@ -166,8 +225,8 @@ async def main(folder):
         elif name == "link":
             station.show_links()
             app.linking = True
-        elif name == "scope":
-            station.show_scope()
+        elif name in ("scope", "scope-osd"):
+            station.show_scope(plan_c=name == "scope-osd")
         elif name in ("render", "publish"):
             station.show_render(finished=name == "publish")
         async with app.run_test(size=(120, 36)) as pilot:

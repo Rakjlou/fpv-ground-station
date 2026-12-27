@@ -21,14 +21,18 @@ from textual.strip import Strip
 from textual.widgets import Static
 
 from ..console import format_clock
-from ..sync_trace import RefineTrace, SearchTrace, VerifyTrace
+from ..sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
 from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE
 
 AXES = ("ROLL", "PITCH", "YAW")
 # Keyed like TITLES: optical flow has no item.
-SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8}
+SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8, OsdTrace: 3.5}
+VERDICT_SCENES = (VerifyTrace, OsdTrace)
 MIN_WIDTH, MIN_HEIGHT = 32, 7  # cells, below which the scope stays empty
-LOCK_SECONDS = 1               # SYNC LOCK shows for the end of the verification scene
+LOCK_SECONDS = 1               # hold the verdict at the end of a verification scene
+LANDING_HOLD_SECONDS = .24     # two repaint intervals between the last landing and the verdict
+OSD_PANEL_MIN_WIDTH = 68       # terminal cells needed for both the crop and a readable plot
+OSD_PANEL_MAX_WIDTH = 30       # terminal cells for the crop
 REFINE_HOLD = .20              # fraction of its scene during which the refined clock stays still
 SEARCH_SCAN_STEPS = 12         # steps of the scan line across one drift rate
 LIVE_FLOW_SECONDS = .25          # s between live repaints: more often slows the optical flow it shows
@@ -38,9 +42,11 @@ TITLES = {
     SearchTrace: ("GLOBAL SEARCH", "Trying every offset at {} drift rates"),
     RefineTrace: ("REFINE", "Sliding the video onto the gyro"),
     VerifyTrace: ("VERIFY", "Checking each 10-second window on its own"),
+    OsdTrace: ("OSD CHECK · plan C", "Matching STATS and ARMED screens to a curved clock"),
 }
 DEEP_AMBER = "#5A3A00"
 OUTLIER = "#AC706B"
+TOLERANCE_BG = "#22252A"
 BRAILLE_BITS = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), np.uint8)
 BRAILLE = np.array([chr(0x2800 + dots) if dots else " " for dots in range(256)])
 GRAY_PALETTE = tuple(f"#{i:02x}{i:02x}{i:02x}" for i in range(0, 256, 8))
@@ -119,15 +125,21 @@ def half_rows(values, palette):
     return rows
 
 
-def frame_pixels(sample, width, height):
-    """Palette indices of the frame and its tracked points, two pixels per terminal row."""
-    gray = sample.frame
+def gray_pixels(gray, width, height):
+    """Scale a gray image to two pixels per terminal row with a shared contrast stretch."""
     source_h, source_w = gray.shape
     y = (np.arange(height * 2) + .5) / (height * 2)
     x = (np.arange(width) + .5) / width
     low, high = np.percentile(gray, (2, 98))
     scaled = gray[(y * source_h).astype(int)[:, None], (x * source_w).astype(int)]
-    image = np.rint(np.clip((scaled - low) / max(high - low, 1), 0, 1) * (len(GRAY_PALETTE) - 1))
+    return np.rint(np.clip((scaled - low) / max(high - low, 1), 0, 1) * (len(GRAY_PALETTE) - 1))
+
+
+def frame_pixels(sample, width, height):
+    """Palette indices of the frame and its tracked points, two pixels per terminal row."""
+    source_h, source_w = sample.frame.shape
+    image = gray_pixels(sample.frame, width, height)
+    y = (np.arange(height * 2) + .5) / (height * 2)
     mask_start, mask_end = sample.mask
     image[(y < mask_start) | (y >= mask_end)] *= .55
     image = image.astype(np.uint8)
@@ -155,6 +167,10 @@ def frame_pixels(sample, width, height):
 
 def legend(*labels):
     return Text("  ·  ", end="").join(Text(name, color, end="") for name, color in labels)
+
+
+def lock_banner(width, plan):
+    return Text(f"SYNC LOCK · plan {plan}".center(width), f"bold {GREEN} on #19362A", end="")
 
 
 def moments(values, present):
@@ -224,7 +240,7 @@ class SyncScope(Static):
         self.shown = None  # the arguments of state(), kept for a resize
         self.last = None
         self.heat = {}
-        self.verify_shown = 0
+        self.landed = 0
         self.live_drawn = float("-inf")
         self.strips = []
 
@@ -239,13 +255,19 @@ class SyncScope(Static):
                 self.live_drawn = now
                 self.state(None, 1.0, error=error)
             return
-        index, progress = (len(later) - 1, 1.0) if error else playback(later, now)
         last = len(later) - 1
+        if error and not isinstance(later[last][1], VERDICT_SCENES):
+            index, progress = last, 1.0
+        else:
+            index, progress = playback(later, now)
         behind = (index, progress) != (last, 1.0) and (synced or index < last)
-        self.state(later[index][1], progress, note="Replay in slow motion" if behind else "", error=error)
+        final_error = error if index == last else ""
+        self.state(later[index][1], progress, note="Replay in slow motion" if behind else "", error=final_error)
 
     def state(self, item, progress, *, note="", error=""):
         """Show the scene of `item`, or optical flow when it is None, at `progress` from 0 to 1."""
+        if self.shown is None or item is not self.shown[0]:
+            self.landed = 0
         self.shown = item, min(1.0, max(0.0, progress)), note, error
         self.refresh_frame()
 
@@ -264,8 +286,7 @@ class SyncScope(Static):
             return
         animation = self.app.animation_level != "none"
         p = p if animation else 1.0
-        windows = flash_from = 0
-        lock = False
+        failure_reason = error
         if item is None:
             samples = self.trace.samples
             position = len(samples), min(len(samples) - 1, int(p * len(samples)))
@@ -275,16 +296,18 @@ class SyncScope(Static):
         elif isinstance(item, RefineTrace):
             position = round(min(1 - REFINE_HOLD, p) * 100)
         else:
-            seconds = SCENE_SECONDS[VerifyTrace]
-            verify_time = p * seconds
+            seconds = SCENE_SECONDS[type(item)]
             lock_at = seconds - LOCK_SECONDS
-            lock = item.sd is not None and not error and verify_time >= lock_at
-            # Leave two normal repaint intervals between the last landing and the lock.
-            windows = min(len(item.windows), int(verify_time / (lock_at - .24) * len(item.windows)))
-            flash_from = min(windows, self.verify_shown) if animation and not lock else windows
-            position = windows, flash_from, lock
-        self.verify_shown = windows
-        key = width, height, id(item), position, note, error
+            reveal = min(1, p * seconds / (lock_at - LANDING_HOLD_SECONDS))
+            count = len(item.searches) if isinstance(item, OsdTrace) else len(item.windows)
+            landed = int(reveal * count)
+            verdict = p * seconds >= lock_at
+            lock = verdict and item.reason is None and not error
+            failure_reason = (item.reason or error) if verdict else ""
+            flash_from = min(landed, self.landed) if animation and not verdict else landed
+            self.landed = landed
+            position = landed, flash_from, lock
+        key = width, height, id(item), position, note, failure_reason
         if key == self.last:
             return
         self.last = key
@@ -292,6 +315,10 @@ class SyncScope(Static):
         name, caption = TITLES[type(item)]
         if isinstance(item, SearchTrace):
             caption = caption.format(len(item.drifts))
+        elif isinstance(item, VerifyTrace):
+            name += f" · plan {item.plan}"
+            if item.plan == "B":
+                name += " · curved clock"
         title = Text(name, "bold", end="")
         if item is not None and item.cycles > 1:
             title.append(f"  ·  Power cycle {item.cycle}/{item.cycles}", AMBER)
@@ -300,8 +327,12 @@ class SyncScope(Static):
         if len(title) + len(caption) + 5 <= width:
             title.append("  ·  " + caption)
 
-        failure = [Text(row, RED, end="") for row in wrap(error, width, max_lines=3)]
-        if height - len(failure) < MIN_HEIGHT:
+        verdict_scene = isinstance(item, VERDICT_SCENES)
+        max_lines = min(3, max(1, height - MIN_HEIGHT)) if verdict_scene else 3
+        placeholder = "…" if verdict_scene else " [...]"
+        failure = [Text(row, RED, end="") for row in wrap(
+            failure_reason, width, max_lines=max_lines, placeholder=placeholder)]
+        if not verdict_scene and height - len(failure) < MIN_HEIGHT:
             failure = []  # the checklist shows the error in full
         height -= len(failure)
         if item is None:
@@ -310,8 +341,10 @@ class SyncScope(Static):
             body = self.search(item, width, height - 1, *position)
         elif isinstance(item, RefineTrace):
             body = self.refine(item, width, height - 2, position / 100)
+        elif isinstance(item, OsdTrace):
+            body = self.osd_check(item, width, height - 1, *position)
         else:
-            body = self.verify(item, width, height - 1, windows, flash_from, lock)
+            body = self.verify(item, width, height - 1, *position)
         # The plots already use terminal coordinates. Give Textual rows directly to skip text layout.
         style, console = self.rich_style, self.app.console
         self.strips = [
@@ -452,7 +485,7 @@ class SyncScope(Static):
     def shift_scores(self, t):
         """The verification's scores around the clock for the window shown in the refinement, if it got there."""
         for _, item in self.trace.later:
-            if isinstance(item, VerifyTrace) and item.cycle == t.cycle:
+            if isinstance(item, VerifyTrace) and item.plan == "A" and item.cycle == t.cycle and len(item.windows):
                 i = int(np.argmin(np.abs(item.windows[:, 0] - t.start)))
                 if np.isfinite(item.scores[i]).any():
                     return item.shifts, item.scores[i]
@@ -527,7 +560,7 @@ class SyncScope(Static):
         if label_w < len(no_peak):
             header.append("  ·  ╵ " + no_peak, MUTED)
         if lock:
-            header = Text("SYNC LOCK".center(width), f"bold {GREEN} on #19362A", end="")
+            header = lock_banner(width, t.plan)
         w, h = width - label_w, height - 3
 
         def residual_y(ms):
@@ -547,7 +580,7 @@ class SyncScope(Static):
         plot[zero] = "┄"
         marks = np.where(y == h, "╵", np.where(use, "●", "×"))
         plot[y[:shown], columns[:shown]] = marks[:shown]
-        backgrounds = [SURFACE if i < upper or i > lower else "#22252A" for i in range(h + 1)]
+        backgrounds = [SURFACE if i < upper or i > lower else TOLERANCE_BG for i in range(h + 1)]
         colors = [[f"{'#4A504F' if i == zero else '#42464B'} on {bg}"] * w
                   for i, bg in enumerate(backgrounds)]
         for i in range(shown):
@@ -569,6 +602,94 @@ class SyncScope(Static):
             verdict = ("Verification failed" if t.sd is None else
                        f"{t.agreeing} windows agree · sd {t.sd * 1000:.1f} ms")
             summary = f"{verdict} · {no_peak_count} {no_peak}"
+        rows.append(Text(summary, end=""))
+        return rows
+
+    def osd_check(self, t, width, height, landed, flash_from, lock):
+        searches = t.searches
+        shown = searches[:landed]
+        panel_w = min(OSD_PANEL_MAX_WIDTH, width // 4) if width >= OSD_PANEL_MIN_WIDTH else 0
+        gap = 2 if panel_w else 0
+        label_w = 8
+        w, h = width - panel_w - gap - label_w, height - 4
+        header = legend(("◆ STATS", AMBER), ("▲ ARMED", AMBER), ("╵ no screen found", MUTED))
+        if lock:
+            header = lock_banner(width, "C")
+        elif len(header) > width:
+            header = Text("◆ STATS ▲ ARMED ", AMBER, end="").append("╵no screen found", MUTED)
+
+        starts, ends, shifts = t.windows.T
+        motion_ms = shifts * 1000
+        times = np.array([search.predicted for search in searches])
+        errors = np.array([search.error_ms for search in searches])
+        edges_ms = np.interp(times, t.times, t.correction_ms) + errors
+        measured = np.isfinite(errors)
+        # Fix the scale for the whole replay so later edges do not move earlier ones.
+        span = max(np.abs(t.correction_ms).max() + t.tolerance_ms, np.abs(motion_ms).max(initial=0),
+                   np.abs(edges_ms[measured]).max(initial=0))
+
+        def x(times):
+            return np.rint(np.clip(times / t.video_end, 0, 1) * (w * 2 - 1)).astype(int)
+
+        def y(ms):
+            return np.rint(np.clip((span - ms) / (2 * span), 0, 1) * (h * 4 - 1)).astype(int)
+
+        curve = raster(x(t.times), y(t.correction_ms), w * 2, h * 4)
+        motion = np.zeros_like(curve)
+        motion[y(motion_ms), x((starts + ends) / 2)] = True
+        # Keep motion dots and the fitted line visible when they fall in the same braille cell.
+        motion_cells = bits(motion)
+        cells = BRAILLE[bits(curve) | motion_cells].tolist() + [[" "] * w]
+        column_times = np.linspace(0, t.video_end, w)
+        center = np.interp(column_times, t.times, t.correction_ms)
+        upper = y(center + t.tolerance_ms) // 4
+        lower = y(center - t.tolerance_ms) // 4
+        in_overlap = (column_times >= t.times[0]) & (column_times <= t.times[-1])
+        row_numbers = np.arange(h + 1)[:, None]
+        backgrounds = np.where(in_overlap & (row_numbers >= upper) & (row_numbers <= lower), TOLERANCE_BG, SURFACE)
+        foregrounds = np.where(np.pad(motion_cells, ((0, 1), (0, 0))), MUTED, BLUE)
+        colors = [[half_style(fg, bg) for fg, bg in zip(foreground, background)]
+                  for foreground, background in zip(foregrounds, backgrounds)]
+        for i, col in enumerate(x(times[:landed]) // 2):
+            search = shown[i]
+            row = y(edges_ms[i]) // 4 if measured[i] else h
+            mark = ("◆" if search.kind == "STATS" else "▲") if measured[i] else "╵"
+            color = MUTED
+            if measured[i]:
+                color = OSD_WHITE if i >= flash_from else AMBER if abs(errors[i]) <= t.tolerance_ms else RED
+            cells[row][col] = mark
+            colors[row][col] = half_style(color, backgrounds[row, col])
+
+        thumbs = [Text(" " * panel_w, end="") for _ in range(h + 1)]
+        latest = next((search for search in reversed(shown) if np.isfinite(search.error_ms)), None)
+        if panel_w and latest is not None and latest.thumbnail is not None:
+            source_h, source_w = latest.thumbnail.shape
+            aspect = 2 * source_w / source_h
+            image_w = min(panel_w, round(h * aspect))
+            image_h = min(h, max(1, round(image_w / aspect)))
+            pixels = gray_pixels(latest.thumbnail, image_w, image_h).astype(np.uint8)
+            top = (h - image_h) // 2
+            padding = Text(" " * (panel_w - image_w), end="")
+            for i, row in enumerate(half_rows(pixels, GRAY_PALETTE), top):
+                thumbs[i] = row.append_text(padding)
+            thumbs[h] = Text(latest.kind.ljust(panel_w), MUTED, end="")
+
+        labels = {int(y(0) // 4): "0", 0: f"+{span:.0f} ms"}
+        if h > 1:
+            labels[h - 1] = f"−{span:.0f} ms"
+        rows = [header]
+        for i, (row, ink, thumb) in enumerate(zip(cells, colors, thumbs)):
+            label = f"{labels.get(i, ''):>{label_w - 1}} "
+            rows.append(thumb.append(" " * gap).append(label, MUTED).append_text(styled(row, ink)))
+        ticks = "0:00" + format_clock(round(t.video_end)).rjust(w - len("0:00"))
+        rows.append(Text(" " * (panel_w + gap + label_w) + ticks, MUTED, end=""))
+        if landed < len(searches):
+            summary = f"{landed} / {len(searches)} searches"
+        else:
+            stats = sum(found and search.kind == "STATS" for search, found in zip(searches, measured))
+            armed = sum(found and search.kind == "ARMED" for search, found in zip(searches, measured))
+            worst = f"{np.abs(errors[measured]).max():.1f} ms" if measured.any() else "—"
+            summary = f"{stats} STATS · {armed} ARMED · worst {worst}"
         rows.append(Text(summary, end=""))
         return rows
 

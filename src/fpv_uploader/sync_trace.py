@@ -57,6 +57,7 @@ class RefineTrace:
 class VerifyTrace:
     cycle: int
     cycles: int
+    plan: str                 # A or B
     windows: "np.ndarray"     # (n, 3): start (s), end (s), residual (s) or NaN when too smooth to judge
     shifts: "np.ndarray"      # s, the corrections tried near the clock
     scores: "np.ndarray"      # (n, len(shifts)): each window's score at each correction
@@ -64,3 +65,25 @@ class VerifyTrace:
     video_end: float          # s
     sd: float | None          # s, None when verification failed
     agreeing: int | None
+    reason: str | None        # None when verification passed
+
+
+@dataclass(frozen=True)
+class OsdSearch:
+    predicted: float          # video time from the straight clock (s)
+    kind: str                 # STATS or ARMED
+    error_ms: float           # signed video time error after latency, NaN if unavailable
+    thumbnail: "np.ndarray | None"  # gray uint8 crop of the first frame showing the screen
+
+
+@dataclass(frozen=True)
+class OsdTrace:
+    cycle: int
+    cycles: int
+    windows: "np.ndarray"     # (n, 3): video start, end and shift from the straight clock (s)
+    times: "np.ndarray"       # video times sampled over the overlap (s)
+    correction_ms: "np.ndarray"  # fitted correction relative to the straight clock
+    searches: tuple[OsdSearch, ...]
+    tolerance_ms: float
+    video_end: float          # s
+    reason: str | None        # None when plan C was accepted

@@ -1,7 +1,7 @@
 """The traced sync computes the same numbers as the untraced one, and the trace describes them."""
 import numpy as np
 import pytest
-from test_flight_sync import make_flight, make_flow
+from test_flight_sync import make_flight, make_flow, unexpected_osd
 
 from fpv_uploader.console import JobObserver
 from fpv_uploader.sync import MAX_RESIDUAL, SAMPLE_FRAMES, SyncError, compute_flow, synchronize, video_frame_times
@@ -30,12 +30,13 @@ def one_flight(seed=42):
 def test_the_clock_is_identical_and_the_traces_describe_it() -> None:
     flight, flow = one_flight()
     observer = Collect()
-    _, traced = synchronize(flow, [[flight]], observer)
+    _, traced = synchronize(flow, [[flight]], observer, osd=unexpected_osd)
     _, plain = synchronize(flow, [[flight]], Refuse())
     assert (traced.offset, traced.drift) == (plain.offset, plain.drift)
 
     search, refine, verify = observer.items
     assert [type(item) for item in observer.items] == [SearchTrace, RefineTrace, VerifyTrace]
+    assert verify.plan == "A" and verify.reason is None
     assert search.winner[0] == pytest.approx(traced.offset, abs=0.1)
     assert search.ratio >= search.min_ratio and abs(search.rival[0] - search.winner[0]) > 0.5
     assert search.heat.max() == pytest.approx(max(search.winner[2], search.heat.max()))
@@ -55,9 +56,12 @@ def test_a_failure_keeps_the_items_sent_before_it() -> None:
     flow[:, :2] += 0.6 * (flow[:, :2] > 90)  # a time jump that only the verification sees
     observer = Collect()
     with pytest.raises(SyncError, match="Inconsistent"):
-        synchronize(flow, [[flight]], observer)
-    assert [type(item) for item in observer.items] == [SearchTrace, RefineTrace, VerifyTrace]
-    assert observer.items[-1].sd is None and len(observer.items[-1].windows) > 3
+        synchronize(flow, [[flight]], observer, osd=unexpected_osd)
+    assert [type(item) for item in observer.items[:3]] == [SearchTrace, RefineTrace, VerifyTrace]
+    verify = observer.items[2]
+    assert verify.plan == "A" and verify.sd is None and len(verify.windows) > 3
+    assert any("plan C did not apply:" in message for message in observer.messages)
+    assert all(isinstance(item, VerifyTrace) and item.reason for item in observer.items[2:])
 
 
 def test_every_power_cycle_has_its_own_scenes() -> None:
@@ -90,7 +94,7 @@ def test_an_unmatched_cycle_stays_on_screen_unless_a_later_cycle_rules_it_out() 
 
 def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries, sample_video) -> None:
     ffmpeg, ffprobe = ffmpeg_binaries
-    pts = video_frame_times(ffprobe, sample_video)
+    pts, _ = video_frame_times(ffprobe, sample_video)
     observer = Collect()
     traced = compute_flow(ffmpeg, sample_video, pts, observer)
     np.testing.assert_array_equal(traced, compute_flow(ffmpeg, sample_video, pts, Refuse()))

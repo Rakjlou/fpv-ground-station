@@ -119,6 +119,7 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
     from .chapters import build_chapters, format_chapters
     from .flightdata import load_cycles
+    from .osd_events import lookup
     from .overlay import FPS, OverlayRenderer, frame_count
     from .sync import compute_flow, synchronize, video_frame_times
     from .trim import build_timeline
@@ -133,12 +134,14 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     observer.check()
     observer.stage("OPTICAL FLOW")
     observer.message("  Synchronizing video with blackbox logs")
-    pts = video_frame_times(ffprobe, source.video)
+    pts, origin = video_frame_times(ffprobe, source.video)
     missing = round(duration * FPS) - len(pts)
     observer.message(f"    {len(pts)} frame(s) present" + (f" ({missing} missing)" if missing > 0 else ""))
     flow = compute_flow(ffmpeg, source.video, pts, observer)
+
+    osd = lookup(ffmpeg, source.video, pts, origin, check=observer.check, thumbnails=observer.wants_sync)
     observer.stage("SYNC LOCK")
-    flights, clock = synchronize(flow, cycles, observer)
+    flights, clock = synchronize(flow, cycles, observer, osd=osd)
 
     timeline = None
     if cfg.trim_idle:

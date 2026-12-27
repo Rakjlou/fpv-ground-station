@@ -6,6 +6,7 @@ from fpv_uploader.config import Config
 from fpv_uploader.errors import FpvError
 from fpv_uploader.flightdata import load_cycles
 from fpv_uploader.media import resolve_binaries
+from fpv_uploader.osd_events import lookup
 from fpv_uploader.sources import discover
 from fpv_uploader.sync import SyncError, compute_flow, synchronize, video_frame_times
 
@@ -25,30 +26,32 @@ def main() -> int:
     if args.mismatches and len(sessions) < 2:
         parser.error("Comparing sessions requires at least two flight folders.")
 
-    # Keep only the small motion arrays between sessions. Decode each video and log file once.
-    flows = {}
+    # Reuse the motion and frame times for every comparison. The OSD lookup decodes short spans on demand.
+    recordings = {}
     for source in sessions:
         print(f"Reading {source.video}", flush=True)
-        pts = video_frame_times(ffprobe, source.video)
-        flows[source.video] = compute_flow(ffmpeg, source.video, pts)
+        pts, origin = video_frame_times(ffprobe, source.video)
+        flow = compute_flow(ffmpeg, source.video, pts)
+        recordings[source.video] = flow, lookup(ffmpeg, source.video, pts, origin)
 
     matched = rejected = comparisons = 0
     for source in sessions:
         print(f"Checking {source.video}", flush=True)
         cycles = load_cycles(source.logs)
+        flow, osd = recordings[source.video]
         try:
-            synchronize(flows[source.video], cycles)
+            synchronize(flow, cycles, osd=osd)
         except SyncError as exc:
             print(f"  FAILED to match {source.video} to its logs. {exc}")
         else:
             matched += 1
         if args.mismatches:
-            for video, flow in flows.items():
+            for video, (flow, osd) in recordings.items():
                 if video == source.video:
                     continue
                 comparisons += 1
                 try:
-                    synchronize(flow, cycles, out=lambda _: None)
+                    synchronize(flow, cycles, osd=osd)
                 except SyncError:
                     rejected += 1
                 else:

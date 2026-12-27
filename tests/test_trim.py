@@ -5,7 +5,7 @@ from fpv_uploader.chapters import build_chapters
 from fpv_uploader.flightdata import Flight
 from fpv_uploader.overlay import FPS, TRAIL, OverlayRenderer, frame_count
 from fpv_uploader.sync import ClockModel
-from fpv_uploader.trim import Timeline, build_timeline
+from fpv_uploader.trim import Timeline, build_timeline, may_keep
 
 CLOCK = ClockModel(0.0, 0.0)
 
@@ -168,3 +168,28 @@ def test_chapters_use_output_starts_and_minimum_duration() -> None:
 
     chapters = build_chapters(flights, CLOCK, 130, "Intro", lambda k: f"Flight {k}", timeline=timeline)
     assert chapters == [(0, "Flight 1"), (34, "Flight 2"), (56, "Flight 3")]
+
+
+@pytest.mark.parametrize(("armings", "kept"), [
+    ([(26, 27), (52, 55.5)], False),             # two arms on the ground, far apart
+    ([(10, 14), (16.5, 20.5)], True),            # joined across a short disarm, as build_timeline joins runs
+    ([(10, 14), (17, 21)], False),               # a 3 s gap is not joined
+    ([(10, 18.1)], True),
+])
+def test_may_keep_bounds_the_runs_build_timeline_keeps(armings, kept: bool) -> None:
+    flights = [make_flight(a, b, clean=rest[0] if rest else True) for a, b, *rest in armings]
+    assert may_keep(flights) is kept
+    end = max(f.end for f in flights) + 20
+    has_flight = build_timeline(flights, CLOCK, round(end * FPS), FPS) is not None
+    assert has_flight is kept
+
+
+def test_may_keep_a_truncated_log() -> None:
+    # build_timeline keeps the footage after it as soon as another flight qualifies.
+    assert may_keep([make_flight(10, 12, clean=False)])
+
+
+def test_may_keep_does_not_join_armings_exactly_three_seconds_apart() -> None:
+    flights = [make_flight(10, 14 + 1 / FPS), make_flight(17, 21)]
+    assert flights[1].start - flights[0].end == 3
+    assert not may_keep(flights)

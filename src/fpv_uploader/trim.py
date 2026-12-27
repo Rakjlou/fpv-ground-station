@@ -79,8 +79,8 @@ class Timeline:
         return tuple((a, b) for a, b in zip(starts, ends) if a < b)
 
 
-def _join(ranges: list[tuple[int, int]], min_gap: float) -> list[tuple[int, int]]:
-    joined: list[tuple[int, int]] = []
+def _join[T: (int, float)](ranges: list[tuple[T, T]], min_gap: float) -> list[tuple[T, T]]:
+    joined: list[tuple[T, T]] = []
     for start, end in ranges:
         if joined and start - joined[-1][1] < min_gap:
             previous_start, previous_end = joined[-1]
@@ -102,6 +102,17 @@ def _fill_dives(moving: np.ndarray, gyro: np.ndarray, fps: int) -> np.ndarray:
         if end - start >= MIN_STILL * fps:
             airborne[start:end] = False
     return airborne
+
+
+def may_keep(flights: list[Flight]) -> bool:
+    """Whether build_timeline could keep any footage of these armings, whatever the clock.
+
+    Flying runs lie inside armings, and runs closer than MAX_THROTTLE_CHOP are joined,
+    so armings joined the same way bound the longest run. A truncated log keeps the footage after it.
+    """
+    return any(not f.ended_cleanly for f in flights) or any(
+        b - a >= MIN_FLIGHT for a, b in _join([(f.start, f.end) for f in flights], MAX_THROTTLE_CHOP)
+    )
 
 
 def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fps: int) -> Timeline | None:

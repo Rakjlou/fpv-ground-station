@@ -46,7 +46,7 @@ any copies still needed by that plan before committing. Quitting cancels and joi
 before removing the cache. Import, render and publish can run together, with exclusive render, link and
 publish access to each recording. Import handoff follows the imported folders through linking.
 Use the stub station in
-`scripts/tui_screenshots.py` to capture the seven review views.
+`scripts/tui_screenshots.py` to capture the eight review views.
 
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
 `sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
@@ -80,7 +80,7 @@ and the listed sources' sidecars.
 - `overlay_osd.py` draws the analog OSD panels from the telemetry prepared by `overlay.py`: pixel glyphs, a pulsing red REC light on the camera of the two attitude views, analog damage and a rolling dark band, all seeded by the frame index.
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It removes duplicates and uses flash order to group armings by power cycle. Each cycle must independently match the full video in chronological order.
-- `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, then a refinement step, then checks 10 s windows. If a constant drift fails that check, it tries one slowly changing drift (`ClockModel.curve`) under stricter limits. The thresholds are module constants. Any doubtful sync raises `SyncError`, and no video is produced: never relax this into a silent fallback.
+- `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, refines the clock, then checks 10 s windows (plan A). If that check fails, it tries one slowly changing drift (`ClockModel.curve`) under stricter limits (plan B). If both plans fail and the straight clock has enough window evidence, plan C fits one bounded curve to the original window shifts and checks it against ARMED and STATS screen transitions detected by `osd_events.py`. The thresholds are module constants. Any doubtful sync raises `SyncError` and prevents the render.
 - `trim.py` uses synced throttle and motor RPM to cut idle footage by default. Its timeline maps source frames to the output for video, panels, chapters, and thumbnails.
 - `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
 
