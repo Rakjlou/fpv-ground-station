@@ -3,6 +3,8 @@ client_secret*.json
 token.json
 state.json
 *_state.json
+flights/
+migration-backup/
 config.yaml
 
 # Media and output

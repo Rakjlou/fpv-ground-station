@@ -12,7 +12,7 @@ FPV Ground Station (`fpv-ground-station`) is a Python CLI that takes FPV drone D
 uv sync                                         # install deps (Python ≥ 3.12, uv-managed)
 uv run pytest -q                                # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
 uv run pytest tests/test_pipeline.py::test_name   # single test
-uv run fpv-ground-station render --state /tmp/state-test.json  # render to output/ without YouTube/state/moves
+uv run fpv-ground-station render --flights /tmp/flights-test  # render to output/ without YouTube/state/moves
 uv run fpv-ground-station publish               # publish finished renders and resume pending steps
 uv run fpv-ground-station run                   # render as needed and publish
 uv run fpv-ground-station import --keep         # import a flight without erasing SD card or drone flash
@@ -28,7 +28,7 @@ uv run fpv-ground-station --debug <cmd>         # full traceback instead of the 
 .venv/bin/python scripts/tui_screenshots.py     # capture the ground station views in docs/
 ```
 
-Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
+Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--flights` path resolves against the current directory. There is no linter configured.
 
 The launchers at the root (`fpv-ground-station.cmd`/`.ps1` for Windows, `fpv-ground-station.command` for macOS) open the TUI. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
 
@@ -63,13 +63,19 @@ their arrival times. The replay (**V**) puts optical flow after the voltage. The
 
 The CLI and station share `render_source`, `preview_with_thumbnail` and `publish_source`. A job
 observer receives stages, progress and messages and checks for cancellation. A stopped render kills
-ffmpeg and removes partial output. A verified render gets an atomic sidecar and can get a provisional
-thumbnail. `source_status` uses that sidecar and saved upload state to identify a reusable render,
-unfinished upload steps or a published source still pending archive. Reuse also requires matching
-settings. Before each render, `render` and `run` take the highest soundtrack cursor from local state
-and the listed sources' sidecars.
+ffmpeg and removes partial output. A verified render is saved in the flight record and can get a provisional
+thumbnail. `source_status` uses that record to identify a reusable render, unfinished upload steps or a
+published source still pending archive. Reuse also requires the same logs and matching settings. The
+soundtrack cursor of a new render is the highest one in the records.
 
-**State/resume semantics matter.** An index is consumed only after an upload succeeds. The state is written atomically after the upload (with the audio cursor), after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV, JPEG, and sidecar are removed. `archive_recording` moves an unpublished source or an unusable folder to `archive/` (the station's Archive action, **D**; `archive` on the CLI checks every name and refuses uploads before moving any); the importer counts `archive/` as imported, so the card can still be erased.
+**Flight records (`state.py`).** `flights/<SHA-256 of the video>.json` is the only saved state of a flight: `sync`
+(the clock of each power cycle), `render` and `upload`. It stays apart from the media, so links, moves and
+deleting a published video cannot lose it. `State.update` writes the given parts and reads the others from
+disk. An unreadable `sync` or `render` is ignored, an unreadable `upload` is an error. The clock is saved as soon as it is
+found and reused while the logs and `sync.SYNC_VERSION` are the same. **Raise `SYNC_VERSION` with any change that can
+move a clock or reject one.** `scripts/migrate_to_flights.py` converts the older `state.json`.
+
+**State/resume semantics matter.** An index is consumed only after an upload succeeds. The record is written atomically after the upload, after setting the thumbnail, and after inserting the video at playlist position 0. Both `run` and `publish` resume pending steps. On completion, the source moves to `done/` and the MOV and JPEG are removed. `archive_recording` moves an unpublished source or an unusable folder to `archive/` (the station's Archive action, **D**; `archive` on the CLI checks every name and refuses uploads before moving any); the importer counts `archive/` as imported, so the card can still be erased.
 
 **Flight numbering is shared across computers.** Before each upload, `pipeline.next_index` takes the highest `{n}` parsed (prefix, case-insensitive) from the target playlist and local records, plus 1, with `start_index` as the floor. `preview_publish` builds an editable title and description from the current templates, playlist titles and local state. `publish_source` accepts a privacy string and an optional preview. It checks the number again, validates the text, and generates a new thumbnail with the final number and saved trim timeline. `render` uses provisional numbers from local state and `start_index`.
 
@@ -107,7 +113,7 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 
 **YouTube (`youtube.py`)** uses the OAuth desktop flow with `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. `authorization` checks saved credentials and can refresh them without opening the browser. The explicit OAuth flow runs through `get_credentials`. Upload progress reports bytes sent and total bytes. The pipeline saves the returned video ID before forwarding the completion update. Tests mock the API.
 
-**Configuration (`config.py`)** uses the same validation for loading a file and editing it with `update_config`. Edits use YAML marks to replace top-level scalar values, including block scalars, and preserve comments and surrounding text. Config and upload state share the atomic write helper.
+**Configuration (`config.py`)** uses the same validation for loading a file and editing it with `update_config`. Edits use YAML marks to replace top-level scalar values, including block scalars, and preserve comments and surrounding text. Config and flight records share the atomic write helper.
 
 ## Working method
 
@@ -126,11 +132,11 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 
 - **Everything in the program is in English, with no exception:** code, identifiers, comments, docstrings, console output, error messages, CLI help, tests, README, config comments, launchers and YouTube texts. The conversation with the owner can happen in another language; whatever is written into the repo is English.
 - Tests generate their media with ffmpeg `lavfi` in `tmp_path` (see `tests/conftest.py`). The video has the same shape as the DVR output (720×576 MJPEG + ADPCM AVI), and the tracks are sine-wave MP3s.
-- Never commit `config.yaml`, `state.json`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, `archive/`, or any flight data (videos, `.bbl` logs).
+- Never commit `config.yaml`, `state.json`, `flights/`, `client_secret*.json`, `token.json`, `videos/`, `tracks/`, `output/`, `done/`, `archive/`, or any flight data (videos, `.bbl` logs).
 
 ## Safety rules (from the owner)
 
 - Never erase the drone's flash or anything on an SD card without explicit approval, and only after a verified copy. `import --keep` erases nothing.
-- Never run a real upload (`run`) unless asked; use `render` to test. When testing, pass `--state` pointing to a throwaway file to protect the real `state.json`.
+- Never run a real upload (`run`) unless asked; use `render` to test. When testing, pass `--flights` pointing to a throwaway folder to protect the real `flights/`.
 - Commit and push only with the owner's approval.
 - Betaflight Configurator must be closed, or the serial port is busy. During a flash erase the drone stops responding for 5–10 s, which is normal.

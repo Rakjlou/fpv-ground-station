@@ -664,7 +664,7 @@ class GroundStationApp(App[None]):
             yield line(s.youtube.detail, classes="muted")
         if not r:
             if s.last_upload:
-                yield line(Text(f"✓  {s.last_upload.record.title}", GREEN))
+                yield line(Text(f"✓  {s.last_upload.upload.title}", GREEN))
                 yield Horizontal(secondary("Copy link", "copy"), button("Open", "open"), classes="chips")
             else:
                 yield line("✓  Publish queue empty", classes="muted")
@@ -698,7 +698,7 @@ class GroundStationApp(App[None]):
                 if r.preview:
                     right += [line(id="description-label"), TextArea(s.text(r, False), id="description", compact=True),
                               button("Reset to template", "reset-description")]
-                if r.sidecar and r.sidecar.timeline:
+                if r.saved_render and r.saved_render.timeline:
                     left.append(line(id="timeline"))
             if r.publish and r.publish.error:
                 right.append(line(Text(r.publish.error, RED), classes="gap"))
@@ -734,7 +734,7 @@ class GroundStationApp(App[None]):
         elif self.stage == 3 and (r := self.publish_record):
             if ruler := self.query_one_optional("#timeline"):
                 if ruler.size.width:
-                    self.set_text("timeline", timeline(r.sidecar, ruler.size.width))
+                    self.set_text("timeline", timeline(r.saved_render, ruler.size.width))
             if self.query_one_optional("#pipeline"):
                 self.paint_pipeline(r.publish)
             if self.query_one_optional("#preview-status"):

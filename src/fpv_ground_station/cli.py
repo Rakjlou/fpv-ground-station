@@ -89,12 +89,12 @@ def main(argv: list[str] | None = None) -> int:
 
     run = commands.add_parser("run", help="Process FPV videos.")
     render = commands.add_parser("render", help="Render the videos to the output folder without uploading.")
-    render.add_argument("--force", action="store_true", help="Render the videos again.")
+    render.add_argument("--force", action="store_true", help="Synchronize and render the videos again.")
     publish = commands.add_parser("publish", help="Upload finished renders and resume pending steps.")
     for command in (run, publish):
         command.add_argument("--unlisted", action="store_true")
     for command in (run, render, publish):
-        command.add_argument("--state", type=Path, metavar="FILE")
+        command.add_argument("--flights", type=Path, metavar="DIR")
         command.add_argument("--no-trim", action="store_true", help="Keep idle phases in flight folders.")
 
     tracks = commands.add_parser("tracks", help="Manage tracks.yaml.")
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
 
     archive = commands.add_parser("archive", help="Move recordings that will never be published to the archive folder.")
     archive.add_argument("names", nargs="+", metavar="NAME", help="A video or folder: a path or a name in the videos folder.")
-    archive.add_argument("--state", type=Path, metavar="FILE")
+    archive.add_argument("--flights", type=Path, metavar="DIR")
 
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
@@ -134,14 +134,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
+        if getattr(args, "flights", None) is not None:
+            cfg.flights_dir = Path.cwd() / args.flights
         if args.command in ("run", "render", "publish"):
             if args.no_trim:
                 cfg.trim_idle = False
             if args.command == "render":
-                return pipeline.render(cfg, force=args.force, state_path=args.state, observer=ConsoleObserver())
+                return pipeline.render(cfg, force=args.force, observer=ConsoleObserver())
             if args.command == "publish":
-                return pipeline.publish(cfg, unlisted=args.unlisted, state_path=args.state, observer=ConsoleObserver())
-            return pipeline.run(cfg, unlisted=args.unlisted, state_path=args.state, observer=ConsoleObserver())
+                return pipeline.publish(cfg, unlisted=args.unlisted, observer=ConsoleObserver())
+            return pipeline.run(cfg, unlisted=args.unlisted, observer=ConsoleObserver())
         if args.command == "import":
             from .importer import run_import
 
@@ -157,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
             _link(cfg, args.folder, args.assignments)
             return 0
         if args.command == "archive":
-            for path in pipeline.archive(cfg, args.names, state_path=args.state):
+            for path in pipeline.archive(cfg, args.names):
                 print(f"Archived {path.relative_to(cfg.videos_dir)} in {cfg.archive_dir}")
             return 0
         if args.command == "auth":

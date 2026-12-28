@@ -140,7 +140,7 @@ def test_config_paths_are_relative_to_the_config_directory(tmp_path: Path) -> No
 
     assert cfg.videos_dir == tmp_path / "custom-videos"
     assert cfg.tracks_file == folder / "tracks.yaml"
-    assert cfg.state_file == folder / "state.json"
+    assert cfg.flights_dir == folder / "flights"
     assert cfg.ffmpeg_path == folder / "tools" / "ffmpeg.exe"
     assert cfg.ffprobe_path == absolute
 
