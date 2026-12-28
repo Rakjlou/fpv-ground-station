@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-FPV Ground Station (`fpv-ground-station`) is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It runs on Windows and macOS. The README is the user documentation, written in Simplified Technical English.
+FPV Ground Station (`fpv-ground-station`) is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It runs on Windows and macOS. The README is the user documentation, written in Simplified Technical English. It follows [standard-readme](https://github.com/RichardLitt/standard-readme/blob/main/spec.md): keep the order of its sections, its table of contents, and the same short description in `pyproject.toml` and on GitHub.
 
 ## Commands
 

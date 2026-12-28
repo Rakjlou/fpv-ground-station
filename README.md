@@ -1,39 +1,154 @@
-# FPV Ground Station
+# FPV Ground Station _(fpv-ground-station)_
 
-Turn FPV DVR recordings into YouTube videos, on Windows and macOS.
+![A flight video with the telemetry panels in the Classic style](docs/overlay.jpg)
 
-![Telemetry overlay](docs/overlay.jpg)
+[![standard-readme compliant](https://img.shields.io/badge/readme%20style-standard-brightgreen.svg?style=flat-square)](https://github.com/RichardLitt/standard-readme)
 
-## What it does
+FPV DVR to YouTube: drone import, Betaflight blackbox telemetry overlay, music and playlist upload.
+
+FPV Ground Station runs on Windows and macOS. It takes a flight from the drone to YouTube in three steps:
 
 1. **Import.** Copy the videos from the DVR SD card and the blackbox logs from the drone at the same time. Verify all copies. Then erase the originals.
 2. **Render.** Replace the DVR audio with music. If the flight has blackbox logs, add telemetry panels around the video.
 3. **Publish.** Upload the video to YouTube, give it the next flight number and put it at the top of a playlist.
 
-You can do all three steps from the ground station. You can also do each step alone. For example, import and render to get the telemetry video without YouTube.
+You can do all three steps from the ground station, a program in the terminal. You can also do each step alone.
+For example, import and render to get the telemetry video without YouTube.
+
+## Table of Contents
+
+- [Security](#security)
+- [Background](#background)
+- [Install](#install)
+  - [Dependencies](#dependencies)
+  - [Project](#project)
+  - [YouTube API setup](#youtube-api-setup)
+  - [Updating](#updating)
+- [Usage](#usage)
+  - [Ground station](#ground-station)
+  - [CLI](#cli)
+- [Sources](#sources)
+- [Import from the SD card](#import-from-the-sd-card)
+- [Link blackbox logs to videos](#link-blackbox-logs-to-videos)
+- [Telemetry overlay](#telemetry-overlay)
+  - [Synchronization](#synchronization)
+  - [Idle phases](#idle-phases)
+- [Flight numbers and playlist](#flight-numbers-and-playlist)
+- [Thumbnails](#thumbnails)
+- [Resume after an interruption](#resume-after-an-interruption)
+- [Configuration](#configuration)
+- [Troubleshooting](#troubleshooting)
+- [Maintainer](#maintainer)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Security
+
+- **The import erases the originals by default**, on the SD card and in the drone. It does this only after it verified all copies. To keep the originals, see [Import from the SD card](#import-from-the-sd-card).
+- **The default visibility of an upload is public.** See [Publish](#publish) and [CLI](#cli).
+- `client_secret.json` and `token.json` give access to your YouTube account. Do not share them.
+- Git ignores `config.yaml`, `flights/`, the credentials and the media folders. Do not add them to the repository.
+
+## Background
+
+A goggles DVR records a video with no useful sound and no flight data. The drone records the flight data in its blackbox, with a different clock.
+This tool puts the two together and does the repetitive work between the landing and the YouTube playlist.
+
+This is a personal project. It was tested only with blackbox logs from a BetaFPV Air75 II and videos from an Eachine EV800D DVR.
+Other flight controllers, DVRs and video formats can need changes.
+
+See also:
+
+- [Synchronization review](docs/synchronization.md): how the tool matches a video with its logs, and the test results.
+- [Betaflight](https://betaflight.com): the firmware that writes the blackbox logs.
 
 ## Install
 
-| Step | Windows | macOS |
-| --- | --- | --- |
-| 1. Install uv and FFmpeg. | `winget install --id astral-sh.uv -e`<br>`winget install --id Gyan.FFmpeg -e` | `brew install uv ffmpeg` |
-| 2. Open a new terminal. Check FFmpeg. | `ffmpeg -version` | `ffmpeg -version` |
-| 3. In the repository folder, install the dependencies. | `uv sync` | `uv sync` |
-| 4. Create the configuration. | `copy config.example.yaml config.yaml` | `cp config.example.yaml config.yaml` |
+### Dependencies
 
-uv installs Python 3.12 or later if necessary.
+Install [uv](https://docs.astral.sh/uv/) and [FFmpeg](https://ffmpeg.org) first. uv installs Python 3.12 or later if necessary.
+
+Windows:
+
+```powershell
+winget install --id astral-sh.uv -e
+winget install --id Gyan.FFmpeg -e
+```
+
+macOS:
+
+```sh
+brew install uv ffmpeg
+```
+
+Open a new terminal and run `ffmpeg -version` to check FFmpeg.
 If `ffmpeg` or `ffprobe` is not on `PATH`, set `ffmpeg_path` and `ffprobe_path` in `config.yaml`.
+
+### Project
+
+```sh
+git clone https://github.com/Rakjlou/fpv-ground-station.git
+cd fpv-ground-station
+uv sync
+cp config.example.yaml config.yaml
+```
+
+In the Windows Command Prompt, use `copy` in place of `cp`.
 
 Before the first video, do these steps one time:
 
 1. Put music files in `tracks/`, for example from the YouTube Audio Library.
-2. To publish, do the [YouTube setup](#youtube-setup).
+2. Run `uv run fpv-ground-station tracks sync` to add them to `tracks.yaml`.
+3. To publish, do the [YouTube API setup](#youtube-api-setup).
 
-## Open the ground station
+### YouTube API setup
 
-- Windows: double-click `fpv-ground-station.cmd`.
-- macOS: double-click `fpv-ground-station.command`.
-- Terminal: run `uv run fpv-ground-station tui`.
+Do these steps one time, in the [Google Cloud Console](https://console.cloud.google.com).
+
+1. **Create a project.** Go to <https://console.cloud.google.com/projectcreate>. With a personal Gmail account, select **No organization**.
+2. **Enable the API.** In the [API Library](https://console.cloud.google.com/apis/library), enable **YouTube Data API v3**.
+3. **Configure the consent screen.** Open **Google Auth platform › Branding** and click **Get Started**. Enter the app name and your email. Select the **External** audience.
+4. **Add a test user.** In **Audience › Test users**, add the Gmail account of the channel. Keep the status **Testing**.
+5. **Create the OAuth client.** In **Clients › Create Client**, select **Desktop app**. Download the JSON file immediately: Google shows the secret only one time. Save it as `client_secret.json` in the repository folder.
+6. **Authorize.** In the ground station, press **S** and select **Sign in to YouTube**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
+7. **Select the playlist.** In the same settings, select a playlist. The station saves it as `playlist_id` in `config.yaml`.
+
+On the command line, use `auth` for step 6. For step 7, use `playlists` and copy the ID into `config.yaml`.
+
+In **Testing** status, the authorization expires after 7 days. In the ground station, sign in again in the settings.
+On the command line, the tool opens the browser again. Authorize again and the task continues.
+
+### Updating
+
+Close the ground station. Then run these commands in the repository folder:
+
+```sh
+git pull
+uv sync
+```
+
+Older versions used `state.json` and a JSON file for each render. The tool does not start while it finds them in use.
+If you update from one of these versions, also run this command one time on each computer:
+
+```sh
+uv run python scripts/migrate_to_flights.py
+```
+
+The script does not move, change or delete videos, logs or rendered files. It puts the replaced files in `migration-backup/`.
+
+## Usage
+
+Open the ground station:
+
+```sh
+uv run fpv-ground-station tui
+```
+
+You can also double-click `fpv-ground-station.cmd` on Windows or `fpv-ground-station.command` on macOS.
+
+### Ground station
+
+![The ground station, with a flight that is ready to publish](docs/tui-flight.svg)
 
 The ground station has one screen. The list on the left has three parts:
 
@@ -47,7 +162,7 @@ Press **Space**, or click the box, to tick or clear a flight. If you ticked othe
 The line below the button shows the last job message. Press **L** to see all messages.
 Press **S** for the settings, **?** for more keys and **Ctrl+Q** to quit.
 
-### Import
+#### Import
 
 Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
 **IMPORT** opens automatically. It folds when you select a flight. You can also click its title.
@@ -67,21 +182,21 @@ Press **Ctrl+A** to select or clear all clips.
 You can start the import before the end of the copies. A new line in **TO DO** shows the progress.
 The station erases originals only after it verified all copies, and only on connected devices.
 The drone keeps its flash if you leave new clips out. Before the erasure starts, press **Escape** to cancel the import.
-The render starts automatically unless you clear **Render on import** in the settings.
+The render starts automatically. To prevent this, clear **Render on import** in the settings. The station does not save this setting.
 
-### Auto
+#### Auto
 
-**Auto is off on launch. Turning it on authorizes verified erasure and public YouTube uploads
-for this session.** First, choose the account and the playlist and enable telemetry in the settings.
-Click **Auto** or press **A**. When both devices are connected, the card holds exactly one new video,
-and the drone has blackbox data, Auto confirms the import. It waits for verification, erases the originals
-using its own erase setting, synchronizes, renders and publishes that flight. It then waits for the next flight.
+**Auto is off when the station opens. If you turn it on, you authorize the station to erase the originals after verification
+and to upload public videos to YouTube, until you turn it off or quit.** First, choose the account and the playlist and enable telemetry in the settings.
+Click **Auto** or press **A**. When both devices are connected, the card holds exactly one video, this video is new,
+and the drone has blackbox data, Auto confirms the import. It waits for verification and erases the originals,
+even if **Erase originals** is clear. Then it synchronizes, renders and publishes that flight, and waits for the next flight.
 The other flights stay untouched.
 
 Turning Auto off prevents the next upload. An upload in progress continues until you stop it with **Escape**.
 An error turns Auto off so you can inspect the log and retry manually.
 
-### Link and render
+#### Link and render
 
 If a folder contains several clips and a blackbox dump, press **K** to link the logs. Select a log or a
 power-cycle row and press the number of the clip. Click or press **Space** to cycle through clips.
@@ -99,9 +214,9 @@ needs the full width. After the render, press **V** to replay the synchronizatio
 If the synchronization fails, the panel shows the step that failed and what you can do: link other logs, replay the
 synchronization, render without telemetry (**N**) or archive the flight.
 
-### Publish
+#### Publish
 
-Sign in and select a playlist in the settings. Select a rendered flight to check its thumbnail, title, description
+Press **S** to sign in and to select a playlist in the settings. Select a rendered flight to check its thumbnail, title, description
 and visibility. Press **R** to render it again.
 
 1. Press **G**. The panel shows each video that the station will send, with its title and visibility. Nothing is sent yet.
@@ -112,13 +227,49 @@ The station refreshes the flight number for each upload. If an edited flight num
 review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
 including thumbnails and playlist additions. Press **O** to open the video of a published flight.
 
-### Archive a recording
+#### Archive a recording
 
 If you cannot render or do not want to publish a flight, select it and press **D**. Confirm to move
 its source (or the full folder) to `archive/`. The rendered files of the flight are deleted from
 `output/`. The flight leaves the list. The tool cannot archive a flight that
 has an upload. On the command line, use `archive` with a video or folder name.
 To process an archived flight again, move it back to `videos/`.
+
+### CLI
+
+Each step is also a command. This example imports a flight, keeps the originals, renders the video and publishes it as unlisted:
+
+```sh
+uv run fpv-ground-station import --keep
+uv run fpv-ground-station render
+uv run fpv-ground-station publish --unlisted
+```
+
+| Command | Action |
+| --- | --- |
+| `import --keep` | Import and keep the originals. |
+| `import` | Import using the erase setting in the configuration. |
+| `import --no-blackbox` | Import the videos without the drone. |
+| `link FOLDER [VIDEO=LOGS ...]` | List or link the logs for a folder. |
+| `archive NAME ...` | Move videos or folders that you will not publish to `archive/`. |
+| `render` | Render the videos that have no render. Nothing is uploaded. |
+| `publish` | Publish finished renders and resume pending steps. |
+| `run --unlisted` | Render as needed and publish as unlisted. |
+| `run` | Render as needed and publish as public. |
+| `tracks sync` | Add the new files in `tracks/` to `tracks.yaml`. |
+| `auth` | Authorize the access to YouTube. |
+| `playlists` | List the YouTube playlists and their IDs. |
+| `tui` | Open the ground station. |
+
+Options:
+
+- `--config FILE` selects a configuration file. The default is `config.yaml`.
+- `--flights DIR` (on `render`, `publish`, `run`, and `archive`) selects a different folder for the flight records. Use it for tests.
+- `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
+- `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
+- `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
+- `--port` and `--sd` (on `import`) set the drone serial port and the SD card folder. Examples: `--port COM4 --sd F:\` on Windows, `--port /dev/cu.usbmodem1 --sd /Volumes/DVR` on macOS.
+- `--debug` shows the full error traceback.
 
 ## Sources
 
@@ -160,7 +311,10 @@ ROTATION and G-FORCE also show their peak value in small grey digits.
 By default (`overlay_style: osd`), the panels look like an analog Betaflight on-screen display.
 The panel background is a dark, blurred, black-and-white mirror of the video edges. A slow dark band moves down the panels, as on an old screen.
 A red light pulses on the camera of the drone in the two ATTITUDE views to show that the camera records.
-Set `overlay_style: current` for the previous flat panels with a 3D drone.
+Set `overlay_style: current` for flat panels with a 3D drone, as in the picture at the top of this page. The settings of the station call this style **Classic**.
+Set `overlay_style: off` to render without telemetry.
+
+### Synchronization
 
 The tool synchronizes the video with the blackbox logs automatically. It uses two signals:
 
@@ -171,8 +325,9 @@ The voltage gives the clock and the motion confirms it. If the tool cannot read 
 If the two signals clearly disagree, the tool stops before the render.
 
 You can put the voltage anywhere on the screen. To read it, the tool needs these conditions:
+
 - The display uses the default Betaflight font and shows the battery symbol, the voltage and the unit, for example `3.61v`.
-- The voltage is below 10 V. Above this value, the display shows only one decimal.
+- The battery has one cell. The tool reads only voltages from 2.00 V to 4.99 V.
 - The voltage display filter in Betaflight has its default value (`vbat_display_lpf_period = 30`).
 
 The sync view shows the position of the voltage and the values that the tool reads.
@@ -181,6 +336,7 @@ The sync messages show which signals gave the clock for each power cycle.
 If the drone restarts during a recording, keep the complete blackbox flash dump in the flight folder.
 The tool uses the order of the logs to detect clock resets. It checks each power cycle against the full video.
 All cycles must match in order. The tool skips a power cycle only if the clock of another cycle proves that it is not in the video:
+
 - Its first arming must be after the end of the video.
 - It does not match, and the drone restarted after it but before the start of the video.
 
@@ -207,7 +363,7 @@ YouTube requires 3 chapters or more. With fewer, the tool adds no chapters.
 The video title comes from `title_template`, for example `Air75II - Flight #{n}`.
 Before each upload, the tool reads the titles in the playlist and in the flight records. It uses the highest number plus 1.
 Thus two computers that publish to the same playlist share the same numbers.
-**Render only** does not read the playlist, so its numbers are provisional.
+The `render` command does not read the playlist, so its numbers are provisional.
 
 The new video goes to position 0 of the playlist. Set the playlist sort order to **Manual** in YouTube Studio.
 
@@ -238,83 +394,37 @@ The tool makes a new thumbnail from the source with the final flight number befo
 If an upload fails before the tool saves it in the record, use `publish` or `run` to retry with the same render. If YouTube received the file before the interruption, the retry can upload a duplicate.
 After the tool saves the upload, `publish` and `run` finish any pending thumbnail upload, playlist addition, or move to `done/`. The tool then deletes the MOV and JPEG files from `output/`.
 
-### Move from the old state file
-
-Older versions used `state.json` and a JSON file for each render. The tool does not start while it finds them in use.
-Close the ground station and run this command one time on each computer:
-
-```sh
-uv run python scripts/migrate_to_flights.py
-```
-
-The script does not move, change or delete videos, logs or rendered files. It puts the replaced files in `migration-backup/`.
-
 ## Configuration
 
 Each key in `config.example.yaml` has a comment that tells its purpose.
 Relative paths in `config.yaml` start from the folder of that file.
 
-## YouTube setup
-
-Do these steps one time, in the [Google Cloud Console](https://console.cloud.google.com).
-
-1. **Create a project.** Go to <https://console.cloud.google.com/projectcreate>. With a personal Gmail account, select **No organization**.
-2. **Enable the API.** In the [API Library](https://console.cloud.google.com/apis/library), enable **YouTube Data API v3**.
-3. **Configure the consent screen.** Open **Google Auth platform › Branding** and click **Get Started**. Enter the app name and your email. Select the **External** audience.
-4. **Add a test user.** In **Audience › Test users**, add the Gmail account of the channel. Keep the status **Testing**.
-5. **Create the OAuth client.** In **Clients › Create Client**, select **Desktop app**. Download the JSON file immediately: Google shows the secret only one time. Save it as `client_secret.json` in the repository folder.
-6. **Authorize.** In Publish, select **Sign in to YouTube**. In the browser, select the channel account. On the **Google hasn't verified this app** screen, continue.
-7. **Select the playlist.** Select **Tools › List playlists**. Copy the playlist ID into `playlist_id` in `config.yaml`.
-
-In **Testing** status, the authorization expires after 7 days. The tool then opens the browser again. Authorize again and the task continues.
-
 ## Troubleshooting
 
 | Problem | Solution |
 | --- | --- |
-| The browser opens during a task. | The 7-day authorization expired. Authorize again. If the error occurs during an upload, start the task again. |
-| `manualSortRequired` | Set the playlist sort order to **Manual**. Start the task again. |
-| A track has no entry in `tracks.yaml`. | Select **Tools › Sync tracks**. |
-| The YouTube quota is exceeded. | Wait for the daily reset. The default upload limit is 100 uploads per day for each API project. See [YouTube API quotas](https://developers.google.com/youtube/data/determine_quota_cost). |
+| The browser opens during a command, or the station asks you to sign in again. | The 7-day authorization expired. Authorize again. If the error occurs during an upload, start the task again. |
+| The tool cannot add the video at the top of the playlist. | Set the playlist sort order to **Manual**. Start the task again. |
+| A track has no entry in `tracks.yaml`. | In the ground station, press **S** and select **Add tracks**. On the command line, use `tracks sync`. |
+| The YouTube quota is exceeded. | Wait for the daily reset. The default upload limit is 100 uploads per day for each API project. See [YouTube API quotas](https://developers.google.com/youtube/v3/determine_quota_cost). |
 | The synchronization fails. | Make sure that the video and the logs come from the same flight session. |
 | The drone or the SD card is not detected. | Close Betaflight Configurator and check the connection. The station checks again automatically. If it still fails, use `--port` or `--sd` on the command line. |
 
-## Command line
+## Maintainer
 
-You can also run the commands below in a terminal with `uv run fpv-ground-station <command>`.
+[Noe Sierra Velasquez (@Rakjlou)](https://github.com/Rakjlou)
 
-| Command | Action |
-| --- | --- |
-| `import --keep` | Import, keep originals |
-| `import` | Import using the erase setting in the configuration. |
-| `import --no-blackbox` | Import the videos without the drone. |
-| `link FOLDER [VIDEO=LOGS ...]` | List or link the logs for a folder. |
-| `archive NAME ...` | Move videos or folders that you will not publish to `archive/`. |
-| `render` | Render missing videos without uploading. |
-| `publish` | Publish finished renders and resume pending steps. |
-| `run --unlisted` | Publish unlisted. Render as needed. |
-| `run` | Publish public. Render as needed. |
-| `tracks sync` | Sync tracks |
-| `auth` | YouTube authorization |
-| `playlists` | List playlists |
-| `tui` | Opens the ground station. |
+## Contributing
 
-Options:
+To ask a question or report a problem, open an [issue](https://github.com/Rakjlou/fpv-ground-station/issues).
+Pull requests are welcome. Before you open one:
 
-- `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--flights DIR` (on `render`, `publish`, `run`, and `archive`) selects a different folder for the flight records. Use it for tests.
-- `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
-- `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
-- `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
-- `--port` and `--sd` (on `import`) set the drone serial port and the SD card folder. Examples: `--port COM4 --sd F:\` on Windows, `--port /dev/cu.usbmodem1 --sd /Volumes/DVR` on macOS.
-- `--debug` shows the full error traceback.
+- Run the tests with `uv run pytest -q`. The media tests need FFmpeg.
+- Write the code, the comments and the documentation in English.
+- Do not add flight videos, blackbox logs or credentials.
 
-Git ignores `config.yaml`, `flights/`, the credentials and the media folders. Do not add them.
+## License
 
-## About this project
+[MIT](LICENSE) © 2026 Noe Sierra Velasquez
 
-This is a personal project. It was tested only with blackbox logs from a BetaFPV Air75 II and videos from an Eachine EV800D DVR.
-Other flight controllers, DVRs and video formats can need changes.
-Contributions are welcome.
-
-License: [MIT](LICENSE). The Barlow font in `src/fpv_ground_station/assets/` has its own license (SIL Open Font License).
+The Barlow font in `src/fpv_ground_station/assets/` has its own license, the [SIL Open Font License 1.1](src/fpv_ground_station/assets/Barlow-OFL.txt) (`OFL-1.1`).
