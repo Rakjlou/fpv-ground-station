@@ -9,12 +9,12 @@ from threading import Barrier, Event, get_ident
 import pytest
 import serial
 
-from fpv_uploader import importer, msp as msp_module
-from fpv_uploader.config import Config, render_description
-from fpv_uploader.errors import FpvError
-from fpv_uploader.media import natural_key
-from fpv_uploader.msp import _crc8_dvb_s2, Msp, MspDisconnected, MspError
-from fpv_uploader.sources import discover, output_name, scan
+from fpv_ground_station import importer, msp as msp_module
+from fpv_ground_station.config import Config, render_description
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.media import natural_key
+from fpv_ground_station.msp import _crc8_dvb_s2, Msp, MspDisconnected, MspError
+from fpv_ground_station.sources import discover, output_name, scan
 
 from test_blackbox import build_log
 
@@ -79,7 +79,7 @@ def test_discover_rejects_inconsistent_flight_folder(tmp_path: Path, videos: int
     with pytest.raises(FpvError, match="Nothing was processed") as exc:
         discover(cfg)
     if videos:
-        assert "fpv-uploader link flight" in str(exc.value)
+        assert "fpv-ground-station link flight" in str(exc.value)
 
 
 def test_scan_returns_usable_sources_alongside_link_folders_and_errors(tmp_path, monkeypatch) -> None:
@@ -225,7 +225,7 @@ def fake_msp(flash: bytes) -> Msp:
 
 
 def test_msp_download_and_erase(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fpv_uploader.msp.time.sleep", lambda _: None)
+    monkeypatch.setattr("fpv_ground_station.msp.time.sleep", lambda _: None)
     flash = bytes(range(256)) * 50
     msp = fake_msp(flash)
     assert msp.identify() == "BTFL 26.6.0"
@@ -238,7 +238,7 @@ def test_msp_download_and_erase(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unplugged_drone_stops_download_and_erase(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("fpv_uploader.msp.time.sleep", lambda _: None)
+    monkeypatch.setattr("fpv_ground_station.msp.time.sleep", lambda _: None)
     msp = fake_msp(b"x" * 10_000)
 
     def gone(_: int) -> bytes:
@@ -259,7 +259,7 @@ def import_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     log, _ = build_log()
     msp = fake_msp(log)
     monkeypatch.setattr(importer, "find_flight_controller", lambda port: (msp, "BTFL 26.6.0"))
-    monkeypatch.setattr("fpv_uploader.msp.time.sleep", lambda _: None)
+    monkeypatch.setattr("fpv_ground_station.msp.time.sleep", lambda _: None)
     monkeypatch.setattr(Path, "is_mount", lambda _: False)
     monkeypatch.setattr(importer.subprocess, "run", lambda *args, **kwargs: pytest.fail("Unexpected diskutil call"))
     return cfg, card, video, msp, log

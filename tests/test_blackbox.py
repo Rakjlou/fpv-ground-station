@@ -3,11 +3,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fpv_uploader.blackbox import BlackboxError, decode_file, decode_log, split_logs
-from fpv_uploader.console import JobObserver
-from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import LOG_GYRO_POINTS, load_cycles, to_flight
-from fpv_uploader.sync_trace import LogProgress
+from fpv_ground_station.blackbox import BlackboxError, decode_file, decode_log, split_logs
+from fpv_ground_station.console import JobObserver
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.flightdata import LOG_GYRO_POINTS, load_cycles, to_flight
+from fpv_ground_station.sync_trace import LogProgress
 
 
 def uvb(value: int) -> bytes:

@@ -1,5 +1,5 @@
 [project]
-name = "fpv-uploader"
+name = "fpv-ground-station"
 version = "0.1.0"
 requires-python = ">=3.12"
 license = "MIT"
@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-fpv-uploader = "fpv_uploader.cli:main"
+fpv-ground-station = "fpv_ground_station.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
@@ -29,4 +29,4 @@ build-backend = "hatchling.build"
 testpaths = ["tests"]
 
 [tool.hatch.build.targets.wheel.force-include]
-"src/fpv_uploader/tui/app.tcss" = "fpv_uploader/tui/app.tcss"
+"src/fpv_ground_station/tui/app.tcss" = "fpv_ground_station/tui/app.tcss"

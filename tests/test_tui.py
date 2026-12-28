@@ -8,14 +8,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from fpv_uploader import cli, importer, link, msp, pipeline, youtube
-from fpv_uploader.config import load_config
-from fpv_uploader.errors import FpvError
-from fpv_uploader.render_sidecar import RenderTrack, save_sidecar
-from fpv_uploader.state import State, VideoRecord, save_state
-from fpv_uploader.sync import SyncError
-from fpv_uploader.tui.app import import_caption
-from fpv_uploader.tui.station import Station
+from fpv_ground_station import cli, importer, link, msp, pipeline, youtube
+from fpv_ground_station.config import load_config
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.render_sidecar import RenderTrack, save_sidecar
+from fpv_ground_station.state import State, VideoRecord, save_state
+from fpv_ground_station.sync import SyncError
+from fpv_ground_station.tui.app import import_caption
+from fpv_ground_station.tui.station import Station
 
 TIMEOUT = 4
 REAL_IMPORTER = {name: getattr(importer, name) for name in ("sync_clip", "commit_import")}
@@ -60,9 +60,9 @@ class Rig:
         monkeypatch.setattr(pipeline, "render_source", self.render)
         monkeypatch.setattr(pipeline, "_write_thumbnail", self.thumbnail)
         monkeypatch.setattr(pipeline, "publish_source", self.publish)
-        monkeypatch.setattr("fpv_uploader.media.resolve_ffprobe", lambda _: Path("stub-ffprobe"))
-        monkeypatch.setattr("fpv_uploader.media.resolve_binaries", lambda _: (Path("stub-ffmpeg"), Path("stub-ffprobe")))
-        monkeypatch.setattr("fpv_uploader.media.video_duration", lambda *_: 75.0)
+        monkeypatch.setattr("fpv_ground_station.media.resolve_ffprobe", lambda _: Path("stub-ffprobe"))
+        monkeypatch.setattr("fpv_ground_station.media.resolve_binaries", lambda _: (Path("stub-ffmpeg"), Path("stub-ffprobe")))
+        monkeypatch.setattr("fpv_ground_station.media.video_duration", lambda *_: 75.0)
         monkeypatch.setattr(youtube, "authorization", lambda _: "ready" if self.auth else "authorization needed")
         monkeypatch.setattr(youtube, "connect", self.connect)
 
@@ -525,7 +525,7 @@ def test_workers_can_run_together_on_different_recordings(rig, monkeypatch):
 
 
 def test_reload_caches_digest_and_reports_bad_folder(rig, monkeypatch):
-    from fpv_uploader.state import file_sha256
+    from fpv_ground_station.state import file_sha256
 
     video = rig.cfg.videos_dir / "PICT9.AVI"
     video.write_bytes(b"first edit")
@@ -541,7 +541,7 @@ def test_reload_caches_digest_and_reports_bad_folder(rig, monkeypatch):
         digests.append(path)
         return file_sha256(path)
 
-    monkeypatch.setattr("fpv_uploader.tui.station.file_sha256", hash_video)
+    monkeypatch.setattr("fpv_ground_station.tui.station.file_sha256", hash_video)
     s = rig.station
     s.start()
     s.tick()
@@ -606,10 +606,10 @@ def test_config_import_default_applies_to_cli_and_station(rig, monkeypatch):
 
 
 def test_cli_opens_the_station(rig, monkeypatch):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     launched = []
-    monkeypatch.setattr(FpvUploaderApp, "run", lambda app: launched.append(app.config_path))
+    monkeypatch.setattr(GroundStationApp, "run", lambda app: launched.append(app.config_path))
     assert cli.main(["tui", "--config", str(rig.config)]) == 0
     assert launched == [rig.config]
 
@@ -628,14 +628,14 @@ async def until_importable(pilot, app, s):
 def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
     from textual.widgets import RichLog
 
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.app import Confirm
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.app import Confirm
 
-    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
             await pilot.press("g")
@@ -663,11 +663,11 @@ def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size):
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.app import Confirm
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.app import Confirm
 
     rig.paths += [rig.clip("PICT2.AVI")]
-    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
     monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
         [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
     applied = []
@@ -676,7 +676,7 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
             await pilot.click("#go", offset=(2, 1))
@@ -700,8 +700,8 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.app import Confirm
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.app import Confirm
 
     entered, release, finished = Event(), Event(), Event()
 
@@ -716,7 +716,7 @@ def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
             await pilot.press("g")
@@ -739,10 +739,10 @@ def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
 def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
     from test_sync_trace import Collect, one_flight
 
-    from fpv_uploader.sync import synchronize
-    from fpv_uploader.sync_trace import FlowSample, RefineTrace, SearchTrace, VerifyTrace
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.scope import SyncReplay, SyncScope
+    from fpv_ground_station.sync import synchronize
+    from fpv_ground_station.sync_trace import FlowSample, RefineTrace, SearchTrace, VerifyTrace
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.scope import SyncReplay, SyncScope
 
     flight, flow = one_flight()
     traced = Collect()
@@ -770,7 +770,7 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
         s.auto_render = False
         s.start_import()
         rig.pump()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await pilot.press("r")
             app.begin_render([s.recordings[0]])
@@ -806,12 +806,12 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
 
 @pytest.mark.parametrize(("size", "accepted"), [((42, 14), True), ((80, 24), False), ((120, 36), True)])
 def test_pilot_replays_the_osd_check(rig, size, accepted):
-    from fpv_uploader.sync import MAX_OSD_ERROR_MS
-    from fpv_uploader.sync_trace import OsdSearch, OsdTrace, VerifyTrace
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.model import Recording, Status
-    from fpv_uploader.tui.scope import OSD_PANEL_MIN_WIDTH, SCENE_SECONDS, SyncReplay, SyncScope
-    from fpv_uploader.tui.widgets import AMBER, OSD_WHITE, RED
+    from fpv_ground_station.sync import MAX_OSD_ERROR_MS
+    from fpv_ground_station.sync_trace import OsdSearch, OsdTrace, VerifyTrace
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.model import Recording, Status
+    from fpv_ground_station.tui.scope import OSD_PANEL_MIN_WIDTH, SCENE_SECONDS, SyncReplay, SyncScope
+    from fpv_ground_station.tui.widgets import AMBER, OSD_WHITE, RED
 
     record = Recording("PICT1.AVI", Status.RENDERED)
     windows = np.array([[10., 20., -.018], [70., 80., .023], [130., 140., -.027]])
@@ -829,7 +829,7 @@ def test_pilot_replays_the_osd_check(rig, size, accepted):
     record.trace.add(osd, rig.time)
 
     async def drive():
-        app = FpvUploaderApp(rig.config, station=rig.station)
+        app = GroundStationApp(rig.config, station=rig.station)
         async with app.run_test(size=size) as pilot:
             replay = SyncReplay(record)
             await app.push_screen(replay)
@@ -868,7 +868,7 @@ def test_pilot_replays_the_osd_check(rig, size, accepted):
 
 
 def test_only_the_latest_traces_stay_in_memory(rig):
-    from fpv_uploader.tui.model import Recording, Status
+    from fpv_ground_station.tui.model import Recording, Status
 
     records = [Recording(str(i), Status.READY) for i in range(7)]
     for record in records:
@@ -878,19 +878,19 @@ def test_only_the_latest_traces_stay_in_memory(rig):
 
 @pytest.mark.parametrize(("size", "animation"), [((54, 22), "full"), ((120, 36), "none")])
 def test_pilot_shows_both_live_preludes_before_optical_flow(rig, size, animation):
-    from fpv_uploader.overlay import FPS
-    from fpv_uploader.sync_trace import FrameTimes, LogProgress
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.model import Job, Recording, Status
-    from fpv_uploader.tui.scope import LOG_SWEEP_SECONDS, SyncReplay, SyncScope
-    from fpv_uploader.tui.widgets import AMBER, OSD_WHITE, RED
+    from fpv_ground_station.overlay import FPS
+    from fpv_ground_station.sync_trace import FrameTimes, LogProgress
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.model import Job, Recording, Status
+    from fpv_ground_station.tui.scope import LOG_SWEEP_SECONDS, SyncReplay, SyncScope
+    from fpv_ground_station.tui.widgets import AMBER, OSD_WHITE, RED
 
     async def drive():
         s = rig.ready()
         record = Recording("PICT1.AVI", Status.RENDERING, render=Job())
         record.render.begin("DECODE LOGS")
         s.recordings = [record]
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         app.stage = 2
         app.animation_level = animation
         async with app.run_test(size=size) as pilot:
@@ -933,11 +933,11 @@ def test_pilot_shows_both_live_preludes_before_optical_flow(rig, size, animation
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.widgets import Rows
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.widgets import Rows
 
     rig.paths += [rig.clip("PICT2.AVI")]
-    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
     monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
         [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
     applied = []
@@ -946,7 +946,7 @@ def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
             await pilot.press("g")
@@ -964,7 +964,7 @@ def test_pilot_one_log_for_two_clips(rig, monkeypatch, size):
 
 
 def test_link_assignments_cycle_through_every_choice():
-    from fpv_uploader.tui.model import ALL_CLIPS, Clip, Links, Log
+    from fpv_ground_station.tui.model import ALL_CLIPS, Clip, Links, Log
 
     links = Links(Path("flight"), [Clip(Path("A.AVI"), 0), Clip(Path("B.AVI"), 0)], [Log(1, 1, 20, "70%")])
     seen = []
@@ -983,8 +983,8 @@ def test_link_assignments_cycle_through_every_choice():
 
 
 def test_trace_thins_pictures_and_keeps_all_motion():
-    from fpv_uploader.sync_trace import FlowSample
-    from fpv_uploader.tui.model import KEPT_PICTURES, SyncTrace
+    from fpv_ground_station.sync_trace import FlowSample
+    from fpv_ground_station.tui.model import KEPT_PICTURES, SyncTrace
 
     trace = SyncTrace()
     for i in range(180):
@@ -1086,11 +1086,11 @@ def test_publish_batch_refreshes_number_and_stops_on_failure(rig, monkeypatch):
 
 
 def test_real_import_icons_and_auto_button(rig):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     async def drive():
         s = rig.ready()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             for width in (80, 184):
                 await pilot.resize_terminal(width, 24)
@@ -1108,7 +1108,7 @@ def test_real_import_icons_and_auto_button(rig):
 
 
 def test_pilot_three_ready_videos_one_click(rig):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     async def drive():
         for i in range(3):
@@ -1116,7 +1116,7 @@ def test_pilot_three_ready_videos_one_click(rig):
         s = rig.ready()
         s.start_render(s.recordings)
         rig.pump()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("p")
             await until(pilot, lambda: "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
@@ -1131,11 +1131,11 @@ def test_pilot_three_ready_videos_one_click(rig):
 def test_settings_are_saved_in_their_stages(rig):
     from textual.widgets import Select
 
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     async def drive():
         s = rig.ready()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.click("#default-erase")
             await until(pilot, lambda: not s.cfg.import_erase)
@@ -1157,7 +1157,7 @@ def test_settings_are_saved_in_their_stages(rig):
 
 
 def test_same_filename_distinguishes_import_times_and_linked_clips():
-    from fpv_uploader.tui.model import Recording, Status
+    from fpv_ground_station.tui.model import Recording, Status
 
     def name(folder):
         return Recording(folder + "/PICT0001.AVI", Status.READY).display_name
@@ -1168,8 +1168,8 @@ def test_same_filename_distinguishes_import_times_and_linked_clips():
 
 
 def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.preview import PreviewFrame, RenderPreview, Telemetry
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.preview import PreviewFrame, RenderPreview, Telemetry
 
     entered, release = Event(), Event()
 
@@ -1186,7 +1186,7 @@ def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
 
     async def drive():
         s = rig.ready()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.press("a")
             try:
@@ -1233,7 +1233,7 @@ def test_template_change_keeps_the_number_of_edited_text(rig):
 
 
 def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     rendering, finish_render = Event(), Event()
 
@@ -1246,7 +1246,7 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
 
     async def drive():
         s = rig.ready()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             try:
                 await pilot.click("#auto")
@@ -1267,7 +1267,7 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
 
 
 def test_failed_import_leaves_auto_available(rig, monkeypatch):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     def fail(cfg, clips, dump, **options):
         raise importer.ImportFailure("Card copy disconnected.")
@@ -1276,7 +1276,7 @@ def test_failed_import_leaves_auto_available(rig, monkeypatch):
 
     async def drive():
         s = rig.ready()
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             app.begin_import(s.plan)
             await until(pilot, lambda: s.import_job.done and not app.follow_import)
@@ -1445,13 +1445,13 @@ def test_sync_error_stays_on_its_device_and_can_retry(rig, monkeypatch):
 
 @pytest.mark.parametrize("cancel", ["escape", "button"])
 def test_cancel_armed_import_keeps_syncing(rig, monkeypatch, cancel):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     entered, release = hold_clip(rig, monkeypatch, rig.paths[0])
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             try:
                 await until(pilot, lambda: entered.is_set() and not app.query_one("#go").disabled)
@@ -1488,14 +1488,14 @@ def test_quit_joins_background_sync_and_removes_cache(rig, monkeypatch):
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 @pytest.mark.parametrize("count", [1, 3])
 def test_import_controls_fit_without_scrolling(rig, monkeypatch, size, count):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     rig.paths.extend(rig.clip(f"PICT{n}.AVI") for n in range(2, count + 1))
     entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             try:
                 await until(pilot, lambda: entered.is_set() and app.query_one("#card-ring").available)
@@ -1516,14 +1516,14 @@ def test_import_controls_fit_without_scrolling(rig, monkeypatch, size, count):
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_ring_click_enter_and_space_share_one_control(rig, monkeypatch, size):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     rig.paths.append(rig.clip("PICT2.AVI"))
     entered, release = hold_clip(rig, monkeypatch, rig.paths[-1])
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         card = importer.Device.CARD
         async with app.run_test(size=size) as pilot:
             try:
@@ -1581,7 +1581,7 @@ def test_removed_card_during_armed_import_drops_only_partial_copy(rig, monkeypat
 
 def test_eject_keeps_staged_copy_and_updates_erase_caption(rig, monkeypatch):
     s = rig.ready()
-    monkeypatch.setattr("fpv_uploader.tui.station.sys.platform", "darwin")
+    monkeypatch.setattr("fpv_ground_station.tui.station.sys.platform", "darwin")
     calls = []
 
     def eject(root, out):
@@ -1647,7 +1647,7 @@ def test_real_importer_moves_and_erases_only_on_confirmation(rig, monkeypatch):
 
 
 def test_paused_card_can_be_ejected_and_keeps_its_copies(rig, monkeypatch):
-    monkeypatch.setattr("fpv_uploader.tui.station.sys.platform", "darwin")
+    monkeypatch.setattr("fpv_ground_station.tui.station.sys.platform", "darwin")
     ejected = []
     monkeypatch.setattr(importer, "release_card", lambda root, out: ejected.append(root) or True)
     entered, release = hold_clip(rig, monkeypatch, rig.paths[0])
@@ -1733,7 +1733,7 @@ def test_failed_flash_erase_never_says_safe_to_unplug(rig, monkeypatch):
 @pytest.mark.parametrize("phase, detail", [
     (importer.Phase.SAFE, "Safe to remove"), (importer.Phase.EJECT_REQUIRED, "Eject it before removing it")])
 def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch, phase, detail):
-    from fpv_uploader.tui import FpvUploaderApp
+    from fpv_ground_station.tui import GroundStationApp
 
     release = Event()
 
@@ -1748,7 +1748,7 @@ def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             await until_importable(pilot, app, s)
             await pilot.press("g")
@@ -1756,7 +1756,7 @@ def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch
                 await until(pilot, lambda: "Erasing" in str(app.painted.get("drone-state")))
                 assert "Imported" in str(app.painted["card-state"]) and app.painted["card-detail"] == detail
                 if phase == importer.Phase.SAFE:  # the ejected card leaves the system during the erase
-                    monkeypatch.setattr("fpv_uploader.tui.station._mount_stamp", lambda root: None)
+                    monkeypatch.setattr("fpv_ground_station.tui.station._mount_stamp", lambda root: None)
                     rig.card = None
                     rig.time += 1
                     await until(pilot, lambda: s.card_root is None)
@@ -1769,17 +1769,17 @@ def test_finished_card_shows_imported_while_the_flash_is_erased(rig, monkeypatch
 
 
 def test_pilot_archive_key_asks_before_moving(rig, monkeypatch):
-    from fpv_uploader.tui import FpvUploaderApp
-    from fpv_uploader.tui.app import Confirm
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.app import Confirm
 
     rig.paths += [rig.clip("PICT2.AVI")]
-    monkeypatch.setattr("fpv_uploader.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
     monkeypatch.setattr(link, "inspect_folder", lambda cfg, folder: (
         [link.VideoInfo(folder / p.name, 75) for p in rig.paths], [link.LogInfo(1, 1, 20, .7)]))
 
     async def drive():
         s = rig.station
-        app = FpvUploaderApp(rig.config, station=s)
+        app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             await until_importable(pilot, app, s)
             await pilot.click("#go", offset=(2, 1))

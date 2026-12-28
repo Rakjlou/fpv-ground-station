@@ -9,14 +9,14 @@ import pytest
 from PIL import Image
 from textual.app import App
 
-from fpv_uploader.console import JobObserver
-from fpv_uploader.overlay import TRAIL
-from fpv_uploader.render import _run_with_frames
-from fpv_uploader.tui import preview
-from fpv_uploader.tui.model import Job, Recording, Status
-from fpv_uploader.tui.preview import PreviewFrame, RenderPreview, Telemetry, compose_preview, snapshot
-from fpv_uploader.tui.station import StationObserver
-from fpv_uploader.trim import Timeline
+from fpv_ground_station.console import JobObserver
+from fpv_ground_station.overlay import TRAIL
+from fpv_ground_station.render import _run_with_frames
+from fpv_ground_station.tui import preview
+from fpv_ground_station.tui.model import Job, Recording, Status
+from fpv_ground_station.tui.preview import PreviewFrame, RenderPreview, Telemetry, compose_preview, snapshot
+from fpv_ground_station.tui.station import StationObserver
+from fpv_ground_station.trim import Timeline
 
 FFMPEG = Path("ffmpeg")
 
@@ -168,7 +168,7 @@ def test_decodes_local_video_sample(ffmpeg_binaries, sample_video):
 
 
 def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
-    from fpv_uploader.render import _run_copy
+    from fpv_ground_station.render import _run_copy
 
     class Preview(JobObserver):
         wants_preview = True

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from fpv_uploader.config import (
+from fpv_ground_station.config import (
     Config, ConfigError, load_config, parse_title_number, render_description, render_title, title_lines, update_config,
 )
 

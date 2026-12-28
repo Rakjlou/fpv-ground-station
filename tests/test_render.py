@@ -6,14 +6,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fpv_uploader.config import Config
-from fpv_uploader.media import count_video_packets, media_duration, probe
-from fpv_uploader.overlay import FPS, H, PANEL, OverlayRenderer
-from fpv_uploader.render import (
+from fpv_ground_station.config import Config
+from fpv_ground_station.media import count_video_packets, media_duration, probe
+from fpv_ground_station.overlay import FPS, H, PANEL, OverlayRenderer
+from fpv_ground_station.render import (
     AMBIENT_FILTER, RenderError, build_command, build_filtergraph, build_overlay_command, render_video,
 )
-from fpv_uploader.tracks import Track
-from fpv_uploader.trim import Timeline
+from fpv_ground_station.tracks import Track
+from fpv_ground_station.trim import Timeline
 
 
 @dataclass

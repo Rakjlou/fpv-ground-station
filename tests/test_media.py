@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from fpv_uploader.config import Config
-from fpv_uploader.errors import FpvError
-from fpv_uploader.media import media_duration, natural_key, probe, resolve_binaries
+from fpv_ground_station.config import Config
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.media import media_duration, natural_key, probe, resolve_binaries
 
 
 def test_natural_key() -> None:

@@ -4,13 +4,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fpv_uploader import link
-from fpv_uploader.blackbox import decode_file, decode_log
-from fpv_uploader.cli import main
-from fpv_uploader.config import Config
-from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import load_cycles
-from fpv_uploader.sources import discover
+from fpv_ground_station import link
+from fpv_ground_station.blackbox import decode_file, decode_log
+from fpv_ground_station.cli import main
+from fpv_ground_station.config import Config
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.flightdata import load_cycles
+from fpv_ground_station.sources import discover
 
 from test_blackbox import HEADER, arming
 from test_sources_import import touch
@@ -61,7 +61,7 @@ def test_link_splits_exact_bytes_in_flash_order_and_discover_accepts_result(
     archive_inode = dump.stat().st_ino
     touch(folder / ".DS_Store")
     touch(folder / ".metadata" / "hidden.txt")
-    with pytest.raises(FpvError, match="fpv-uploader link flight"):
+    with pytest.raises(FpvError, match="fpv-ground-station link flight"):
         discover(cfg)
 
     rename = Path.rename

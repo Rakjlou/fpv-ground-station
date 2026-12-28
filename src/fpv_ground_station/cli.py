@@ -1,4 +1,4 @@
-"""Parse command-line options and dispatch to the uploader's entry points."""
+"""Parse command-line options and dispatch to the ground station's entry points."""
 
 import argparse
 import re
@@ -31,7 +31,7 @@ def _print_playlists(playlists: list[dict[str, str | int]]) -> None:
 
 
 def link_command(folder: str, config: Path | None = None) -> str:
-    args = ["fpv-uploader", "link", folder]
+    args = ["fpv-ground-station", "link", folder]
     if config is not None and config != Path("config.yaml"):
         args.extend(("--config", str(config)))
     return subprocess.list2cmdline(args) if sys.platform == "win32" else shlex.join(args)
@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(prog="fpv-uploader")
+    parser = argparse.ArgumentParser(prog="fpv-ground-station")
     parser.add_argument("--debug", action="store_true", help="Show the full traceback on error.")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -128,9 +128,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "tui":
-            from .tui import FpvUploaderApp
+            from .tui import GroundStationApp
 
-            FpvUploaderApp(args.config).run()
+            GroundStationApp(args.config).run()
             return 0
 
         cfg = load_config(args.config)

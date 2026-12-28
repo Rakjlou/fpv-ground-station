@@ -2,13 +2,13 @@
 import argparse
 from pathlib import Path
 
-from fpv_uploader.config import Config
-from fpv_uploader.errors import FpvError
-from fpv_uploader.flightdata import load_cycles
-from fpv_uploader.media import resolve_binaries
-from fpv_uploader.osd_events import lookup
-from fpv_uploader.sources import discover
-from fpv_uploader.sync import SyncError, compute_flow, synchronize, video_frame_times
+from fpv_ground_station.config import Config
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.flightdata import load_cycles
+from fpv_ground_station.media import resolve_binaries
+from fpv_ground_station.osd_events import lookup
+from fpv_ground_station.sources import discover
+from fpv_ground_station.sync import SyncError, compute_flow, synchronize, video_frame_times
 
 
 def main() -> int:

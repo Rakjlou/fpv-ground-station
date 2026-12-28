@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from fpv_uploader.config import Config
-from fpv_uploader.tracks import Track
+from fpv_ground_station.config import Config
+from fpv_ground_station.tracks import Track
 
 
 @pytest.fixture(scope="session")

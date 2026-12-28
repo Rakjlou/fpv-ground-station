@@ -205,8 +205,8 @@ class StationCommands(Provider):
                 yield Hit(score, matcher.highlight(label), callback)
 
 
-class FpvUploaderApp(App[None]):
-    TITLE = "FPV ground station"
+class GroundStationApp(App[None]):
+    TITLE = "FPV Ground Station"
     CSS_PATH = "app.tcss"
     HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (100, "-wide")]
     COMMANDS = {StationCommands}

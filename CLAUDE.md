@@ -4,33 +4,33 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`fpv-uploader` is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It runs on Windows and macOS. The README is the user documentation, written in Simplified Technical English.
+FPV Ground Station (`fpv-ground-station`) is a Python CLI that takes FPV drone DVR videos (`.AVI`, MJPEG). It replaces their audio with music from `tracks/`, numbers each flight, uploads the video to YouTube and puts it at the top of a playlist. When a video comes with Betaflight blackbox logs, the tool syncs the video to the gyro and renders telemetry panels around it. It runs on Windows and macOS. The README is the user documentation, written in Simplified Technical English.
 
 ## Commands
 
 ```sh
-uv sync                                   # install deps (Python ≥ 3.12, uv-managed)
-uv run pytest -q                          # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
+uv sync                                         # install deps (Python ≥ 3.12, uv-managed)
+uv run pytest -q                                # full suite (ffmpeg/ffprobe on PATH, otherwise media tests skip)
 uv run pytest tests/test_pipeline.py::test_name   # single test
-uv run fpv-uploader render --state /tmp/state-test.json   # render to output/ without YouTube/state/moves
-uv run fpv-uploader publish               # publish finished renders and resume pending steps
-uv run fpv-uploader run                   # render as needed and publish
-uv run fpv-uploader import --keep         # import a flight without erasing SD card or drone flash
-uv run fpv-uploader import --no-blackbox  # import DVR videos without opening the drone
-uv run fpv-uploader link FOLDER           # list videos and number the usable blackbox logs
-uv run fpv-uploader link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
-uv run fpv-uploader archive flight_x      # move a recording that will never be published to archive/
-uv run fpv-uploader tracks sync           # add new files in tracks/ to tracks.yaml
-uv run fpv-uploader auth                  # authorize YouTube access
-uv run fpv-uploader playlists             # list YouTube playlists
-uv run fpv-uploader tui                   # open the ground station
-uv run fpv-uploader --debug <cmd>         # full traceback instead of the one-line FpvError message
-.venv/bin/python scripts/tui_screenshots.py  # capture the ground station views in docs/
+uv run fpv-ground-station render --state /tmp/state-test.json  # render to output/ without YouTube/state/moves
+uv run fpv-ground-station publish               # publish finished renders and resume pending steps
+uv run fpv-ground-station run                   # render as needed and publish
+uv run fpv-ground-station import --keep         # import a flight without erasing SD card or drone flash
+uv run fpv-ground-station import --no-blackbox  # import DVR videos without opening the drone
+uv run fpv-ground-station link FOLDER           # list videos and number the usable blackbox logs
+uv run fpv-ground-station link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
+uv run fpv-ground-station archive flight_x      # move a recording that will never be published to archive/
+uv run fpv-ground-station tracks sync           # add new files in tracks/ to tracks.yaml
+uv run fpv-ground-station auth                  # authorize YouTube access
+uv run fpv-ground-station playlists             # list YouTube playlists
+uv run fpv-ground-station tui                   # open the ground station
+uv run fpv-ground-station --debug <cmd>         # full traceback instead of the one-line FpvError message
+.venv/bin/python scripts/tui_screenshots.py     # capture the ground station views in docs/
 ```
 
 Every subcommand takes `--config` (default `config.yaml`, created from `config.example.yaml`). Relative paths in the config resolve against the config file's directory. A relative `--state` path resolves against the current directory. There is no linter configured.
 
-The launchers at the root (`fpv-uploader.cmd`/`.ps1` for Windows, `fpv-uploader.command` for macOS) open the TUI. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
+The launchers at the root (`fpv-ground-station.cmd`/`.ps1` for Windows, `fpv-ground-station.command` for macOS) open the TUI. `.gitattributes` forces CRLF on `.cmd`/`.ps1`; every other file uses LF.
 
 ## Architecture
 
@@ -110,17 +110,7 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 
 ## Working method
 
-**Claude (Opus) supervises, and Codex writes the sizeable code changes.** Hand Codex a change when it is well scoped and big enough to repay the brief and the review: a feature, a refactor across modules, a new test file. Claude makes a change directly when it can finish it in a handful of tool calls, including small fixes found while reviewing a Codex diff, then runs the tests. For delegated work, Claude writes one precise brief, then reads the diff, runs the tests and checks the result against the real use case. A large correction goes back to Codex with a precise brief. Claude does not accept a change it has not reviewed.
-
-To call Codex, write the brief to a file in the scratchpad, then run it non-interactively from the repo root:
-
-```sh
-codex exec -m gpt-6.2-sol -s workspace-write -C <repo> -o <scratchpad>/codex-out.md - < <scratchpad>/brief.md
-```
-
-The brief states the exact scope, the files to touch, what not to touch, and "do not commit". `-o` saves Codex's final summary to a file.
-
-**On Windows, Codex cannot run the test suite in its sandbox; Claude runs it.** The `workspace-write` sandbox blocks pytest's `tmp_path` (PermissionError, even with `--add-dir` for `%TEMP%` and the uv cache). Only `danger-full-access` would work, and we do not use it. So the brief says "do not run the full test suite", and Claude runs `uv run pytest -q` after every Codex change. Codex may still try a single test file; if it fails on permissions, it must stop and say so instead of looking for a workaround.
+**Claude writes all the code, and the owner reviews it in pull requests.** Work on a branch, run the tests, read your own diff, then open a pull request that says what changed and how it was checked.
 
 **Verify before using.** Check every external API, ffmpeg option or library call against its official docs (or `ffmpeg -h`, or by introspecting the installed package) before using it. Record the non-obvious reason in a comment next to the code, as in `render.py` and `youtube.py`.
 
@@ -129,21 +119,7 @@ The brief states the exact scope, the files to touch, what not to touch, and "do
 - **KISS:** the smallest design that works. No plugins, no abstractions "for later", no new dependency unless it pays for itself.
 - **Literate programming:** the code explains *why*. Each module opens with a docstring that tells its approach, as `sync.py` does. Thresholds are named constants with their unit and meaning.
 
-**`/simplify` is mandatory before committing** after any session that changed a substantial amount of code. It is not needed for doc-only changes or small tweaks. `/simplify` applies its fixes on its own. Claude reviews those fixes like any Codex diff.
-
-### Codex models: Sol 6.1 vs Sol 6.2
-
-Pick the model per task. Status as of December 2026, so recheck it when a new version comes out.
-
-| | GPT-6.2 Sol (`gpt-6.2-sol`) | GPT-6.1 Sol |
-| --- | --- | --- |
-| Official positioning | "Efficient and versatile model for everyday work", built for multistep agentic workflows. OpenAI says it nearly matches 6.2 Astra on merge-ready changes at about 1/5 of the cost. API price: $2 / $10 per MTok. | The previous generation. OpenAI published no direct comparison with 6.2 Sol. |
-| Reported strengths | Finds issues across the whole project in one pass. Uses fewer tokens than 6.1: 1.2× to 2.5× fewer depending on the task, on one community benchmark run (DigBench, high effort). Faster without `/fast`. | Questions its own assumptions: when it hits a perceived blocker, it looks for a workaround and gets to a working solution. |
-| Reported weaknesses | Stops on a perceived "hard blocker" and asks for more information. Some users report overengineering and loops at the highest effort settings, and slowness at very high effort. | Uses more tokens and needs more attempts to find issues across a project. |
-
-**Default choice: Sol 6.2** for well-scoped implementation, refactoring and test work, which is most tasks here. **Use Sol 6.1** for exploratory work where the hard part is getting past an assumption: undocumented formats (blackbox decoding, MSP), hardware, platform quirks, or a 6.2 run that stopped on a blocker. Because of 6.2's reported tendency to overengineer, the brief should restate KISS and the exact scope.
-
-The weaknesses and the 6.1 strength above come from user anecdotes, not controlled tests. The official claims are only positioning, cost and benchmark scores. Sources: [OpenAI announcement (forum)](https://community.openai.com/t/gpt-6-2-astra-and-sol-are-now-available/1417531), [6.1 vs 6.2 comparison thread](https://community.openai.com/t/comparing-6-1-and-6-2-on-assumptions-blockers-and-problem-solving/1419489).
+**`/simplify` is mandatory before committing** after any session that changed a substantial amount of code. It is not needed for doc-only changes or small tweaks. `/simplify` applies its fixes on its own. Review them before committing.
 
 ## Conventions
 
