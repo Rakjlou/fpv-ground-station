@@ -1157,7 +1157,7 @@ def test_pilot_recap_before_three_uploads(rig, monkeypatch):
         rig.pump()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
-            await until(pilot, lambda: "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
+            await until(pilot, lambda: app.import_open and "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
             rig.time += 1
             await pilot.click("#go", offset=(2, 1))
             await until(pilot, lambda: "3 PUBLIC" in app.query_one("#go").label.plain)
