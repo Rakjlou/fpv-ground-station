@@ -12,6 +12,7 @@ from math import cos, tau
 from textwrap import wrap
 
 import numpy as np
+from PIL import Image
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -25,7 +26,7 @@ from ..console import format_clock
 from ..overlay import FPS
 from ..sync_trace import FrameTimes, RefineTrace, SearchTrace, VerifyTrace, VoltageTrace
 from .model import LogPrelude
-from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE
+from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE, stacked, thumbnail
 
 AXES = ("ROLL", "PITCH", "YAW")
 # Keyed like TITLES: optical flow has no item.
@@ -40,6 +41,7 @@ VOLTAGE_ROWS = 3               # terminal rows of the voltage plot under the ima
 VOLTAGE_MIN_HEIGHT = 9         # rows of the optical flow scene that leave room for that plot
 VOLTAGE_PANEL_MAX_WIDTH = 48   # terminal cells for the pictures beside the voltage plot
 VOLTAGE_PANEL_MIN_WIDTH = 18   # below this, the digits cannot be recognized
+VOLTAGE_STACK_MIN_HEIGHT = 15  # rows of the voltage scene that leave a third for the pictures above the plot
 VOLTAGE_STEPS = 60             # steps of the voltage scene
 VOLTAGE_SEARCH_PART = 1 / 3    # part of these steps that shows the search for the position
 CROP_ASPECT = 52 / 156 / 2     # terminal rows per cell of width for a picture of the text
@@ -149,14 +151,19 @@ def half_rows(values, palette):
     return rows
 
 
+def stretch(gray):
+    """Raise the contrast of a gray image, to values from 0 to 1."""
+    low, high = np.percentile(gray, (2, 98))
+    return np.clip((gray - low) / max(high - low, 1), 0, 1)
+
+
 def gray_pixels(gray, width, height):
     """Scale a gray image to two pixels per terminal row with a shared contrast stretch."""
     source_h, source_w = gray.shape
     y = (np.arange(height * 2) + .5) / (height * 2)
     x = (np.arange(width) + .5) / width
-    low, high = np.percentile(gray, (2, 98))
-    scaled = gray[(y * source_h).astype(int)[:, None], (x * source_w).astype(int)]
-    return np.rint(np.clip((scaled - low) / max(high - low, 1), 0, 1) * (len(GRAY_PALETTE) - 1))
+    scaled = stretch(gray)[(y * source_h).astype(int)[:, None], (x * source_w).astype(int)]
+    return np.rint(scaled * (len(GRAY_PALETTE) - 1))
 
 
 def frame_pixels(sample, width, height):
@@ -534,7 +541,8 @@ class SyncScope(Static):
         sample = self.trace.samples[index]
         source_h, source_w = sample.frame.shape
         aspect = 2 * source_w / source_h
-        image_w = min(int(width * .55), round(height * aspect))
+        above = stacked(width, height)
+        image_w = min(width if above else int(width * .55), round((height // 2 if above else height) * aspect))
         image_h = min(height, max(1, round(image_w / aspect)))
         pixels = frame_pixels(sample, image_w, image_h).tolist()
         image = [
@@ -545,18 +553,25 @@ class SyncScope(Static):
         labels = legend(("Video inliers", AMBER), ("Rejected", MUTED))
         motion = (f"dx {sample.dx:+.1f} px  dy {sample.dy:+.1f} px  roll {sample.roll:+.1f}°"
                   if np.isfinite(sample.dx) else "No affine motion")
-        detail = f"   Video {sample.time:.2f} s   {motion}"
-        if len(labels) + len(detail) <= width:
-            labels.append(detail)
+        detail = f"Video {sample.time:.2f} s   {motion}"
+        if not above and len(labels) + len(detail) + 3 <= width:
+            labels.append("   " + detail)
         times = self.trace.times
         # Up to the sampled pair, whose motion is missing when it had none.
         end = np.searchsorted(times, sample.times[-1:].max(initial=sample.time), side="right")
         stride = max(1, -(-end // CURVE_POINTS))
-        voltage_h = VOLTAGE_ROWS if sample.voltage is not None and height >= VOLTAGE_MIN_HEIGHT else 0
-        curves = axis_plot(height - voltage_h, width - image_w - 2, times[:end:stride] / max(sample.time, 1e-9),
+        curves_h = height - image_h - 1 if above else height
+        curves_w = width if above else width - image_w - 2
+        voltage_h = 0
+        if sample.voltage is not None and height >= VOLTAGE_MIN_HEIGHT:
+            voltage_h = curves_h // 4 if above else VOLTAGE_ROWS  # as high as each axis
+        curves = axis_plot(curves_h - voltage_h, curves_w, times[:end:stride] / max(sample.time, 1e-9),
                            normalise(self.trace.rates[:, :end:stride]))
         if voltage_h:
-            curves += self.voltage_strip(sample, width - image_w - 2, voltage_h)
+            curves += self.voltage_strip(sample, curves_w, voltage_h)
+        if above:
+            margin = Segment(" " * ((width - image_w) // 2), Style.null())
+            return [labels, *([margin, *row] for row in image), Text(detail[:width], MUTED, end=""), *curves]
         top = (height - image_h) // 2
         style = Style.null()
         blank = [Segment(" " * image_w, style)]
@@ -798,7 +813,12 @@ class SyncScope(Static):
         reveal = step / VOLTAGE_STEPS
         start, end = voltage_span(t)
         until = start + reveal * (end - start) if reveal < 1 else np.inf
-        panel_w = self.voltage_panel_width(width, height - 3) if width >= PANEL_MIN_WIDTH else 0
+        pictures, panel_w = [], 0
+        if stacked(width, height) and height >= VOLTAGE_STACK_MIN_HEIGHT:
+            pictures = self.voltage_stack(view, min(until, end), reveal, width, height // 3)
+            height -= len(pictures)
+        elif width >= PANEL_MIN_WIDTH:
+            panel_w = self.voltage_panel_width(width, height - 3)
         gap = 2 if panel_w else 0
         label_w = 8
         w, h = width - panel_w - gap - label_w, height - 4
@@ -838,7 +858,7 @@ class SyncScope(Static):
 
         labels = {0: f"{high:.2f} v", h - 1: f"{low:.2f} v", h: "10 s"}
         side = self.voltage_pictures(view, min(until, end), reveal, panel_w, h + 1)
-        rows = [header]
+        rows = [*pictures, header]
         for i, (row, picture) in enumerate(zip((*plot, styled(marks, colors)), side)):
             rows.append(picture.append(" " * gap).append(f"{labels.get(i, ''):>{label_w - 1}} ", MUTED).append_text(row))
         first, last = (format_clock(round(time)) for time in (start, end))
@@ -852,6 +872,18 @@ class SyncScope(Static):
             summary += " · too short to be certain alone, the motion must confirm"
         rows.append(Text(summary, end=""))
         return rows
+
+    def voltage_stack(self, view, until, reveal, width, height):
+        """Put the picture of the video and the text read in it above the plot, with a blank row below them."""
+        rows = height - 1
+        video_w = min(round(rows / self.video_aspect()), (width - 2) // 2)
+        crop_w = min(round((rows - 1) / CROP_ASPECT), width - video_w - 2)  # one row is for the label
+        margin = " " * ((width - video_w - 2 - crop_w) // 2)
+        columns = []
+        for draw, w in ((self.voltage_video, video_w), (self.voltage_crop, crop_w)):
+            column = draw(view, until, reveal, w)[:rows]
+            columns.append(column + [Text(" " * w, end="")] * (rows - len(column)))
+        return [Text.assemble(margin, left, "  ", right, end="") for left, right in zip(*columns)] + [Text("", end="")]
 
     def voltage_panel_width(self, width, rows):
         """Cells for the pictures on the side. Both fit above each other, or they take turns on a low terminal."""
@@ -869,38 +901,41 @@ class SyncScope(Static):
         if not width:
             return [Text("", end="") for _ in range(height)]
         found = reveal >= VOLTAGE_SEARCH_PART
-        crop_h = max(1, round(width * CROP_ASPECT))
-        video_h = max(1, round(width * self.video_aspect()))
-        both = video_h + crop_h + 2 <= height
-        rows = []
-        if self.trace.samples and (both or not found):
-            sample = min(self.trace.samples, key=lambda sample: abs(sample.time - until))
-            pixels = gray_pixels(sample.frame, width, video_h).astype(np.uint8)
-            box = view.box
-            if not found:
-                # The places that looked most like the text, then the text itself.
-                turn = int(reveal / VOLTAGE_SEARCH_PART * (len(view.tried) + 1))
-                if turn < len(view.tried):
-                    left, top = view.tried[turn]
-                    box = left, top, left + view.box[2] - view.box[0], top + view.box[3] - view.box[1]
-            draw_box(pixels, box)
-            rows = half_rows(pixels, FLOW_PALETTE)
-            if both:
-                rows.append(Text(" " * width, end=""))
-        if both or found:
-            read = [crop for crop in view.crops if crop.time <= until] or view.crops[:1]
-            if found and read:
-                crop = read[-1]
-                # Average blocks of 3×3 pixels, or most of the thin strokes would fall between the terminal pixels.
-                source_h, source_w = (size // 3 * 3 for size in crop.image.shape)
-                blocks = crop.image[:source_h, :source_w].reshape(source_h // 3, 3, source_w // 3, 3)
-                rows += half_rows(gray_pixels(blocks.mean(axis=(1, 3)), width, crop_h).astype(np.uint8), GRAY_PALETTE)
-                label = f"{crop.volts:.2f}v at {format_clock(round(crop.time))}", AMBER
-            else:
-                rows += half_rows(corners(width, crop_h * 2), (SURFACE, MUTED))
-                label = "Searching", MUTED
-            rows.append(Text(label[0][:width].ljust(width), label[1], end=""))
+        video, crop = (draw(view, until, reveal, width) for draw in (self.voltage_video, self.voltage_crop))
+        both = len(video) + len(crop) + 1 <= height
+        if both and video:
+            rows = [*video, Text(" " * width, end=""), *crop]
+        else:
+            rows = crop if found or both else video
         return rows[:height] + [Text(" " * width, end="") for _ in range(height - len(rows))]
+
+    def voltage_video(self, view, until, reveal, width):
+        if not self.trace.samples:
+            return []
+        sample = min(self.trace.samples, key=lambda sample: abs(sample.time - until))
+        pixels = gray_pixels(sample.frame, width, max(1, round(width * self.video_aspect()))).astype(np.uint8)
+        box = view.box
+        if reveal < VOLTAGE_SEARCH_PART:
+            # The places that looked most like the text, then the text itself.
+            turn = int(reveal / VOLTAGE_SEARCH_PART * (len(view.tried) + 1))
+            if turn < len(view.tried):
+                left, top = view.tried[turn]
+                box = left, top, left + view.box[2] - view.box[0], top + view.box[3] - view.box[1]
+        draw_box(pixels, box)
+        return half_rows(pixels, FLOW_PALETTE)
+
+    def voltage_crop(self, view, until, reveal, width):
+        height = max(1, round(width * CROP_ASPECT))
+        read = [crop for crop in view.crops if crop.time <= until] or view.crops[:1]
+        if reveal >= VOLTAGE_SEARCH_PART and read:
+            crop = read[-1]
+            gray = Image.fromarray((stretch(crop.image) * 255).astype(np.uint8))
+            rows = list(thumbnail(gray, width, height).split("\n"))
+            rows = [row.append(" " * (width - len(row))) for row in rows]
+            label, color = f"{crop.volts:.2f}v at {format_clock(round(crop.time))}", AMBER
+        else:
+            rows, label, color = half_rows(corners(width, height * 2), (SURFACE, MUTED)), "Searching", MUTED
+        return [*rows, Text(label[:width].ljust(width), color, end="")]
 
 
 class SyncReplay(ModalScreen[None]):

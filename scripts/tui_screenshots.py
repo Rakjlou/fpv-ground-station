@@ -1,4 +1,4 @@
-"""Capture ten review screens from an in-memory station."""
+"""Capture the review screens from an in-memory station."""
 
 import argparse
 import asyncio
@@ -15,7 +15,7 @@ from fpv_ground_station.importer import Device as ImportDevice, Phase, StagedFil
 from fpv_ground_station.osd_voltage import VOLTAGE_LATENCY_S, draw_text
 from fpv_ground_station.pipeline import PublishPreview
 from fpv_ground_station.sources import Source
-from fpv_ground_station.state import RenderTrack, SavedRender
+from fpv_ground_station.state import RenderTrack, SavedRender, Upload
 from fpv_ground_station.sync import MS_PER_SECOND, SAMPLE_SIZE, TRACKED_BAND, ClockModel, synchronize
 from fpv_ground_station.sync_trace import FlowSample, FrameTimes, LogProgress, VoltageCrop, VoltageSample, VoltageTrace
 from fpv_ground_station.trim import Timeline
@@ -124,8 +124,40 @@ class ScreenshotStation(Station):
                           ("PICT0006.AVI", 976_000_000, 720, True),
                       )]
 
+        self.recordings = self.demo_flights()
+
+    def demo_flights(self):
+        """Flights at the other steps, to fill the list around the one under review."""
+        def flight(stamp, status, seconds, **values):
+            folder = self.cfg.videos_dir / f"flight_{stamp}"
+            item = None if status == Status.PUBLISHED else Source(folder / "PICT0001.AVI", folder, [folder / "blackbox.bbl"])
+            return Recording(f"{folder.name}/PICT0001.AVI", status, Clip(folder / "PICT0001.AVI", 356_000_000, seconds),
+                             item, **values)
+
+        def uploaded(number, day, privacy="public"):
+            return Upload(number, f"Air75II - Flight #{number}", f"demo{number}", "entry", [], f"2026-12-{day}T18:00:00",
+                          privacy=privacy)
+
+        failed = Job()
+        for phase, result in (("DECODE LOGS", "4 flight(s), 120 s armed"), ("FRAME TIMES", "11,130 frames"),
+                              ("OPTICAL FLOW", ""), ("SYNC LOCK", "")):
+            failed.begin(phase)
+            failed.step.result = result
+        failed.done, failed.error = True, "The video and the blackbox logs do not match."
+        return [
+            flight("2026-12-23_110512", Status.FAILED, 371, render=failed, sync_failed=True),
+            flight("2026-12-24_113320", Status.READY, 190),
+            flight("2026-12-22_151204", Status.PUBLISHED, 244, upload=uploaded(89, 22)),
+            flight("2026-12-22_143951", Status.PUBLISHED, 412, upload=uploaded(88, 22)),
+            flight("2026-12-16_130619", Status.PUBLISHED, 290, upload=uploaded(87, 16, "unlisted")),
+        ]
+
     def start(self):
         pass
+
+    def picture(self, path, seconds):
+        with Image.open(DOCS / "overlay.jpg") as source:
+            return source.crop((160, 0, 1120, 720)).convert("RGB")
 
     def prepare_publish(self, *args, **kwargs):
         pass
@@ -150,7 +182,9 @@ class ScreenshotStation(Station):
 
     def show_links(self):
         folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
-        self.links = Links(folder, self.clips[:2], [
+        clips = self.clips[:2]
+        self.recordings = [*self.demo_flights(), Recording(folder.name, Status.LINK, folder=folder)]
+        self.links = Links(folder, clips, [
             Log(1, 1, 32, "68%", {"PICT0007.AVI"}), Log(2, 1, 44, "90%", {"PICT0007.AVI", "PICT0008.AVI"}),
             Log(3, 2, 28, "81%"), Log(4, 2, 55, "100%"),
         ])
@@ -195,7 +229,8 @@ class ScreenshotStation(Station):
         folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
         item = Source(folder / self.clips[0].name, folder, [folder / "blackbox.bbl"])
         record = Recording(item.relative, status, self.clips[0], item)
-        self.recordings = [record]
+        self.recordings = [*self.demo_flights(), record]
+        self.clips = []
         return record
 
     def show_render(self, finished=False):
@@ -234,13 +269,11 @@ class ScreenshotStation(Station):
 
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
-    for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
-                        ("render", 2), ("scope-logs", 2), ("scope-frames", 2),
-                        ("scope", 2), ("scope-voltage", 2), ("publish", 3), ("auto", 1)):
+    for name in ("import", "import-running", "link", "render", "scope-logs", "scope-frames", "scope", "scope-voltage",
+                 "flight", "publish", "failed", "auto"):
         station = ScreenshotStation()
         app = GroundStationApp(station.config_path, station=station)
         app.animation_level = "none"
-        app.stage = stage
         if name == "import":
             station.show_synced_import()
         elif name == "auto":
@@ -251,17 +284,25 @@ async def main(folder):
             station.show_import_progress()
         elif name == "link":
             station.show_links()
-            app.linking = True
+            app.panel = "link"
         elif name == "scope":
             station.show_scope(synthetic_trace())
         elif name == "scope-voltage":
             station.show_scope(voltage_trace(), scene=VoltageTrace)
         elif name in ("scope-logs", "scope-frames"):
             station.show_prelude(name)
-        elif name in ("render", "publish"):
-            station.show_render(finished=name == "publish")
+        elif name in ("render", "flight", "publish"):
+            station.show_render(finished=name != "render")
         async with app.run_test(size=(120, 36)) as pilot:
-            await pilot.pause()
+            await pilot.pause(.2)
+            if name not in ("import", "import-running", "link"):
+                app.fold_import()
+            app.focus_name = app.todo[-1 if name == "failed" else 0].name
+            if name == "publish":
+                app.open_review()
+            for _ in range(3):
+                await app.redraw()
+                await pilot.pause()
             app.save_screenshot(f"tui-{name}.svg", str(folder))
 
 

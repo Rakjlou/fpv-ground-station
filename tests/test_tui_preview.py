@@ -121,7 +121,7 @@ def test_render_loop_offers_every_written_frame():
     assert offered == [(Path(sys.executable), Path("a.avi"), k / 30) for k in range(3)]
 
 
-@pytest.mark.parametrize(("width", "height"), [(76, 9), (110, 16), (180, 26)])
+@pytest.mark.parametrize(("width", "height"), [(76, 9), (110, 16), (180, 26), (56, 24), (94, 32)])
 def test_layout_fits_and_keeps_both_columns(width, height):
     telemetry = Telemetry(0.5, -1, 0, 1, 99.9, 16.8, -120, -180, 90, 2000, 12.3, 2000, 12.3, (55000,) * 4)
     frame = PreviewFrame(Image.new("RGB", preview.PICTURE_SIZE, "red"), 3600, 1800, telemetry)
@@ -129,8 +129,9 @@ def test_layout_fits_and_keeps_both_columns(width, height):
     assert len(lines) == height
     assert all(line.cell_len <= width for line in lines)
     text = "\n".join(line.plain for line in lines)
-    for label in ("THR", "RSSI", "-120 dBm", "out 30:00", "ROLL", "RL  55", "▀"):
+    for label in ("THR", "RSSI", "-120 dBm", "out 30:00", "ROLL", "RL  55"):
         assert label in text
+    assert any("on #ff0000" in str(span.style) for line in lines for span in line.spans)
 
 
 def test_widget_paints_only_new_frames():

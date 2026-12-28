@@ -13,10 +13,12 @@ from rich.text import Text
 from textual.widgets import Static
 
 from ..console import format_clock
-from .widgets import AMBER, BLUE, GREEN, MUTED, gauge, thumbnail
+from .widgets import AMBER, BLUE, GREEN, MUTED, gauge, stacked, thumbnail
 
 PICTURE_SIZE = (320, 240)  # The overlay shows the video at 4:3, whatever its stored pixel shape.
 BAR = 10
+DATA_ROWS = 8         # lines of the longest data column, without the blank ones
+MIN_PICTURE_ROWS = 7  # below this, the data does not go under the picture
 
 
 @dataclass(frozen=True)
@@ -159,19 +161,31 @@ def _panels(frame, height):
 
 
 def compose_preview(frame: PreviewFrame, width: int, height: int) -> Text:
-    """Lay out the picture between the data columns, within width x height cells."""
+    """Lay out the picture between the data columns, or above them in a tall panel, within width x height cells."""
     side, gap = (22, 1) if width < 110 else (28, 3)
-    panels = frame.telemetry is not None and width >= 2 * (side + gap) + 16
-    room = width - 2 * (side + gap) if panels else width
+    has_data = frame.telemetry is not None
+    under = (has_data and stacked(width, height) and width >= 2 * side + gap
+             and height >= DATA_ROWS + MIN_PICTURE_ROWS)
+    beside = has_data and not under and width >= 2 * (side + gap) + 16
+    room = width - 2 * (side + gap) if beside else width
+    picture_h = height - DATA_ROWS - 1 if under else height
     if frame.image is None:
         picture = [Text("No picture".center(min(room, 30)), MUTED)]
     else:
-        picture = list(thumbnail(frame.image, room, height).split("\n"))
+        picture = list(thumbnail(frame.image, room, picture_h).split("\n"))
     picture_w = max(line.cell_len for line in picture)
-    columns = [(picture, picture_w)]
-    if panels:
+    if beside:
         left, right = _panels(frame, height)
-        columns = [(left, side), *columns, (right, side)]
+        return _columns([(left, side), (picture, picture_w), (right, side)], gap, width, height)
+    result = _columns([(picture, picture_w)], 0, width, picture_h if under else height)
+    if under:
+        left, right = _panels(frame, DATA_ROWS)
+        result.append("\n\n").append_text(_columns([(left, side), (right, side)], gap, width, DATA_ROWS))
+    return result
+
+
+def _columns(columns, gap, width, height):
+    """Put columns of lines side by side, each one centered in the height."""
     used = sum(w for _, w in columns) + gap * (len(columns) - 1)
     margin = " " * max(0, (width - used) // 2)
     tops = [max(0, (height - len(lines)) // 2) for lines, _ in columns]

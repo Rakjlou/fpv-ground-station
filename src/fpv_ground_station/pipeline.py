@@ -449,6 +449,7 @@ def publish_source(
             playlist_item_id=None,
             tracks=[track.file for track in saved.tracks],
             uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            privacy=privacy,
         )
         state.update(digest, source=item.relative, upload=upload)
         if completed is not None:

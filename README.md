@@ -35,78 +35,90 @@ Before the first video, do these steps one time:
 - macOS: double-click `fpv-ground-station.command`.
 - Terminal: run `uv run fpv-ground-station tui`.
 
-Use the mouse or press **I**, **R** or **P** to go to Import, Render or Publish.
-Press **G** to run the action shown at the bottom of the screen. Press **L** to see job messages.
-Press **?** for more keys and **Ctrl+Q** to quit.
+The ground station has one screen. The list on the left has three parts:
+
+- **IMPORT**: the SD card and the drone. This part is folded when you do not use it.
+- **TO DO**: the flights that are not published, the most recent first. Each flight keeps its line from the import to YouTube.
+- **PUBLISHED**: the flights on YouTube.
+
+The panel on the right shows the selected flight. Use the arrow keys or the mouse to select a flight.
+Press **G** to do the next step of the selected flight. The button at the bottom of the screen shows this step.
+Press **Space**, or click the box, to tick or clear a flight. If you ticked other flights at the same step, **G** includes them.
+The line below the button shows the last job message. Press **L** to see all messages.
+Press **S** for the settings, **?** for more keys and **Ctrl+Q** to quit.
 
 ### Import
 
 Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
-The station copies and verifies each device in the background. The rings show progress.
-Click a ring, or focus it and press **Enter** or **Space**, to pause, resume or retry that device.
-Wait for **Paused** before disconnecting a paused device. On macOS, click **Eject** to release the card
-when it is idle. The drone can be unplugged when it is synced. Verified copies remain available
-for import after unplugging. Inserting a card starts a fresh sync.
+**IMPORT** opens automatically. It folds when you select a flight. You can also click its title.
 
-The station selects new clips. If there are several, click a row or press **Space** on the table
-to toggle it. Use **Ctrl+A** to toggle all. The **Blackbox** option includes the verified
-drone log in the import.
+The station immediately copies each device and verifies the copy. This does not erase anything.
+Click the line of a device, or select it and press **Enter**, to pause, resume or retry the copy.
+The top of the screen shows a warning when you must not unplug the drone or remove the SD card.
+On macOS, click **Eject** to release the card. You can import a verified copy after you unplug the device.
 
-The main button shows the clips and what will be erased. **Erase after import** sets the saved default.
-Press the main button to confirm. If sync is still in progress, the station waits for the selected copies to
-verify before moving them into the library. Press **Escape** or click **Cancel import** to cancel that
-confirmation while sync continues. Originals can only be erased from connected devices.
-The drone keeps its flash if you leave new clips out. The station starts rendering automatically unless
-you clear **Render on import** in Render.
+The station selects the new clips. The panel on the right shows them. Press **Space** or click a clip to change the selection.
+Press **Ctrl+A** to select or clear all clips.
+
+1. Read the line above **Erase originals**. It shows what the import erases.
+2. Clear **Erase originals** to keep the originals. The station saves this setting.
+3. Press **I**, or click **Import**.
+
+You can start the import before the end of the copies. A new line in **TO DO** shows the progress.
+The station erases originals only after it verified all copies, and only on connected devices.
+The drone keeps its flash if you leave new clips out. Before the erasure starts, press **Escape** to cancel the import.
+The render starts automatically unless you clear **Render on import** in the settings.
 
 ### Auto
 
 **Auto is off on launch. Turning it on authorizes verified erasure and public YouTube uploads
-for this session.** Choose the account and playlist in Publish and enable telemetry in Render first.
+for this session.** First, choose the account and the playlist and enable telemetry in the settings.
 Click **Auto** or press **A**. When both devices are connected, the card holds exactly one new video,
 and the drone has blackbox data, Auto confirms the import. It waits for verification, erases the originals
 using its own erase setting, synchronizes, renders and publishes that flight. It then waits for the next flight.
-Other queued videos stay untouched.
+The other flights stay untouched.
 
 Turning Auto off prevents the next upload. An upload in progress continues until you stop it with **Escape**.
 An error turns Auto off so you can inspect the log and retry manually.
 
 ### Link and render
 
-If a folder contains several clips and a blackbox dump, open **Link logs**. Select a log or a
+If a folder contains several clips and a blackbox dump, press **K** to link the logs. Select a log or a
 power-cycle row and press the number of the clip. Click or press **Space** to cycle through clips.
 If one flight is split into two clips, press **B** to give its log to all clips.
 Use **X** to unassign logs and **U** to undo. Confirm the names of clips that will have no logs.
 
-Set the default telemetry style (OSD, Classic or Off) and idle trimming in Render.
-Only unfinished recordings appear here. Flight dates and times come from the import folder.
-When several clips share the same timestamp, the suffix identifies the clip.
+The settings contain the telemetry style (OSD, Classic or Off) and the idle trimming.
+When several flights have the same date and time in the list, a suffix identifies each one.
 
-The station follows sync automatically, then shows video samples between two columns of live
-telemetry. The picture comes from the source at the corresponding time after cuts. Video-only
-stream copies show the picture without telemetry. Press **V** to replay a recent sync. Press **Escape** to stop a render.
+During a render, the panel shows each step of the synchronization, then the video with its live
+telemetry. The picture comes from the source at the corresponding time after cuts. A video without logs
+shows the picture only. Press **V** to use the full width of the screen. In a narrow terminal, the telemetry
+needs the full width. After the render, press **V** to replay the synchronization. Press **Escape** to stop a render.
 
-### Archive a recording
-
-If you cannot render or do not want to publish a recording, select it in Render (or a rendered
-recording in Publish) and press **D**, or use **Archive** under a failed recording. Confirm to move
-its source (or the full folder) to `archive/`. The rendered files of the recording are deleted from
-`output/`. The recording no longer appears in the queues. The tool cannot archive a recording that
-has an upload. On the command line, use `archive` with a video or folder name.
-To process an archived recording again, move it back to `videos/`.
+If the synchronization fails, the panel shows the step that failed and what you can do: link other logs, replay the
+synchronization, render without telemetry (**N**) or archive the flight.
 
 ### Publish
 
-Sign in and select a playlist in Publish. Select a row to check its thumbnail, title, description
-and visibility. **Render again** regenerates a recording before upload.
+Sign in and select a playlist in the settings. Select a rendered flight to check its thumbnail, title, description
+and visibility. Press **R** to render it again.
 
-**G** or the publish button sends **all ready videos** in sequence with their individual visibility
-settings, including public videos. Check the count and visibility before pressing it.
+1. Press **G**. The panel shows each video that the station will send, with its title and visibility. Nothing is sent yet.
+2. Press **Space** to leave out the selected flight, or **Escape** to go back.
+3. Press **G** or **Enter** to send the videos. The default visibility is public.
+
 The station refreshes the flight number for each upload. If an edited flight number changes,
 review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
-including thumbnails and playlist additions. After publication, **O** opens the latest upload.
+including thumbnails and playlist additions. Press **O** to open the video of a published flight.
 
-Published flights disappear from both queues. The original files still move to `done/`.
+### Archive a recording
+
+If you cannot render or do not want to publish a flight, select it and press **D**. Confirm to move
+its source (or the full folder) to `archive/`. The rendered files of the flight are deleted from
+`output/`. The flight leaves the list. The tool cannot archive a flight that
+has an upload. On the command line, use `archive` with a video or folder name.
+To process an archived flight again, move it back to `videos/`.
 
 ## Sources
 
