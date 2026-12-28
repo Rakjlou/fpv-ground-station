@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from test_flight_sync import Collect, make_flight, make_flow, unexpected_osd
+from test_flight_sync import Collect, make_flight, make_flow
 
 from fpv_ground_station import sync
 from fpv_ground_station.console import JobObserver
@@ -30,13 +30,13 @@ def one_flight(seed=42):
 def test_the_clock_is_identical_and_the_traces_describe_it() -> None:
     flight, flow = one_flight()
     observer = Collect()
-    _, traced = synchronize(flow, [[flight]], observer, osd=unexpected_osd)
+    _, traced = synchronize(flow, [[flight]], observer)
     _, plain = synchronize(flow, [[flight]], Refuse())
     assert (traced.offset, traced.drift) == (plain.offset, plain.drift)
 
     search, refine, verify = observer.items
     assert [type(item) for item in observer.items] == [SearchTrace, RefineTrace, VerifyTrace]
-    assert verify.plan == "A" and verify.reason is None
+    assert verify.reason is None
     assert search.winner[0] == pytest.approx(traced.offset, abs=0.1)
     assert search.ratio >= search.min_ratio and abs(search.rival[0] - search.winner[0]) > 0.5
     assert search.heat.max() == pytest.approx(max(search.winner[2], search.heat.max()))
@@ -56,11 +56,10 @@ def test_a_failure_keeps_the_items_sent_before_it() -> None:
     flow[:, :2] += 0.6 * (flow[:, :2] > 90)  # a time jump that only the verification sees
     observer = Collect()
     with pytest.raises(SyncError, match="Inconsistent"):
-        synchronize(flow, [[flight]], observer, osd=unexpected_osd)
+        synchronize(flow, [[flight]], observer)
     assert [type(item) for item in observer.items[:3]] == [SearchTrace, RefineTrace, VerifyTrace]
     verify = observer.items[2]
-    assert verify.plan == "A" and verify.sd is None and len(verify.windows) > 3
-    assert any("plan C did not apply:" in message for message in observer.messages)
+    assert verify.sd is None and len(verify.windows) > 3
     assert all(isinstance(item, VerifyTrace) and item.reason for item in observer.items[2:])
 
 
@@ -94,7 +93,7 @@ def test_an_unmatched_cycle_stays_on_screen_unless_a_later_cycle_rules_it_out() 
 
 def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries, sample_video) -> None:
     ffmpeg, ffprobe = ffmpeg_binaries
-    pts, _ = video_frame_times(ffprobe, sample_video)
+    pts = video_frame_times(ffprobe, sample_video)
     observer = Collect()
     traced = compute_flow(ffmpeg, sample_video, pts, observer, voltage=VoltageReader())
     np.testing.assert_array_equal(traced, compute_flow(ffmpeg, sample_video, pts, Refuse(), voltage=VoltageReader()))
@@ -109,14 +108,13 @@ def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries,
 
 def test_frame_time_batches_preserve_decoded_timestamps(ffmpeg_binaries, sample_video, monkeypatch) -> None:
     _, ffprobe = ffmpeg_binaries
-    plain, origin = video_frame_times(ffprobe, sample_video)
+    plain = video_frame_times(ffprobe, sample_video)
     duration = video_duration(ffprobe, sample_video)
     observer = Collect()
     progress = Mock()
     observer.progress = progress
     monkeypatch.setattr(sync, "monotonic", count(step=sync.FRAME_TIMES_INTERVAL_S / 100).__next__)
-    traced, traced_origin = video_frame_times(ffprobe, sample_video, observer, duration=duration)
-    assert traced_origin == origin
+    traced = video_frame_times(ffprobe, sample_video, observer, duration=duration)
     np.testing.assert_array_equal(traced, plain)
     start, *batches = observer.items
     assert not len(start.times) and len(batches) > 1

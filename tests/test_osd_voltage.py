@@ -5,20 +5,19 @@ import numpy as np
 import pytest
 from test_flight_sync import Collect
 
-from fpv_ground_station.osd_events import NTSC_HEIGHT_PX, PAL_HEIGHT_PX
 from fpv_ground_station.osd_voltage import (
-    BATCH_FRAMES, CELL_LEFTS, CELL_TOP, FRAME_H, FRAME_W, SIGHTINGS, VoltageReader, draw_text, find_text,
+    BATCH_FRAMES, CELL_LEFTS, CELL_TOP, FRAME_H, FRAME_W, NTSC_H, SIGHTINGS, VoltageReader, draw_text, find_text,
 )
 from fpv_ground_station.sync import compute_flow, video_frame_times
 
 
-def pictures(rng, count, height=PAL_HEIGHT_PX):
+def pictures(rng, count, height=FRAME_H):
     """Repeat a few scenes, which are slow to draw."""
     scenes = [picture(rng, height) for _ in range(7)]
     return (scenes[i % len(scenes)].copy() for i in range(count))
 
 
-def picture(rng, height=PAL_HEIGHT_PX) -> np.ndarray:
+def picture(rng, height=FRAME_H) -> np.ndarray:
     """A scene with broad shapes and noise. NTSC pictures leave the bottom of the buffer empty."""
     image = np.zeros((FRAME_H, FRAME_W), np.uint8)
     y, x = np.mgrid[:height, :FRAME_W]
@@ -28,7 +27,7 @@ def picture(rng, height=PAL_HEIGHT_PX) -> np.ndarray:
 
 
 @pytest.mark.parametrize(("height", "left", "top"), [
-    (PAL_HEIGHT_PX, 24, 512), (NTSC_HEIGHT_PX, 504, 432), (PAL_HEIGHT_PX, 300, 0),
+    (FRAME_H, 24, 512), (NTSC_H, 504, 432), (FRAME_H, 300, 0),
 ])
 def test_reader_finds_the_text_anywhere_and_reads_every_digit(height, left, top) -> None:
     rng = np.random.default_rng(3)
@@ -45,7 +44,8 @@ def test_reader_finds_the_text_anywhere_and_reads_every_digit(height, left, top)
     assert reader.position == (left, top)
     result = reader.readings()
     assert result.box == pytest.approx((left / 720, top / height, (left + 144) / 720, (top + 40) / height))
-    assert len(result.times) == 60
+    assert len(result.times) == 60 and result.tried
+    assert all(abs(x * 720 - left) >= 144 or abs(y * height - top) >= 40 for x, y in result.tried)
     assert [shown[time] for time in result.times] == result.volts.tolist()
     assert all(crop.volts == shown[crop.time] and crop.image.shape == (52, 156) for crop in result.crops)
 
@@ -86,7 +86,7 @@ def test_the_flow_pass_hands_over_full_pictures(tmp_path, ffmpeg_binaries, size)
                            "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
     width, height = map(int, size.split("x"))
     expected = np.frombuffer(gray, np.uint8).reshape(-1, height, width)
-    pts, _ = video_frame_times(ffprobe, video)
+    pts = video_frame_times(ffprobe, video)
     fed = []
 
     class Reader(VoltageReader):

@@ -6,7 +6,6 @@ from fpv_ground_station.config import Config
 from fpv_ground_station.errors import FpvError
 from fpv_ground_station.flightdata import load_cycles
 from fpv_ground_station.media import resolve_binaries
-from fpv_ground_station.osd_events import lookup
 from fpv_ground_station.osd_voltage import VoltageReader
 from fpv_ground_station.sources import discover
 from fpv_ground_station.sync import SyncError, compute_flow, synchronize, video_frame_times
@@ -27,33 +26,33 @@ def main() -> int:
     if args.mismatches and len(sessions) < 2:
         parser.error("Comparing sessions requires at least two flight folders.")
 
-    # Reuse the motion, the voltages and the frame times for every comparison. The OSD lookup decodes short spans on demand.
+    # Reuse the motion, the voltages and the frame times for every comparison.
     recordings = {}
     for source in sessions:
         print(f"Reading {source.video}", flush=True)
-        pts, origin = video_frame_times(ffprobe, source.video)
+        pts = video_frame_times(ffprobe, source.video)
         reader = VoltageReader()
         flow = compute_flow(ffmpeg, source.video, pts, voltage=reader)
-        recordings[source.video] = flow, lookup(ffmpeg, source.video, pts, origin), reader.readings()
+        recordings[source.video] = flow, reader.readings()
 
     matched = rejected = comparisons = 0
     for source in sessions:
         print(f"Checking {source.video}", flush=True)
         cycles = load_cycles(source.logs)
-        flow, osd, voltage = recordings[source.video]
+        flow, voltage = recordings[source.video]
         try:
-            synchronize(flow, cycles, osd=osd, voltage=voltage)
+            synchronize(flow, cycles, voltage=voltage)
         except SyncError as exc:
             print(f"  FAILED to match {source.video} to its logs. {exc}")
         else:
             matched += 1
         if args.mismatches:
-            for video, (flow, osd, voltage) in recordings.items():
+            for video, (flow, voltage) in recordings.items():
                 if video == source.video:
                     continue
                 comparisons += 1
                 try:
-                    synchronize(flow, cycles, osd=osd, voltage=voltage)
+                    synchronize(flow, cycles, voltage=voltage)
                 except SyncError:
                     rejected += 1
                 else:

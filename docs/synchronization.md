@@ -111,10 +111,11 @@ On the December 16 flight, all 24 injected jumps failed verification (75, 150,
 300, 600, 900 and 1200 ms at 50%, 75%, 85% and 90% of the video). Removing a
 random 25% of motion pairs kept the match in all five trials.
 
-## Battery voltage as a fallback
+## Battery voltage and motion together
 
 The goggles OSD draws the battery voltage on the video, and the drone logs it.
-When the motion plans fail, plan D matches the two without using the motion.
+The voltage gives the clock and the image motion confirms it. The two signals
+are independent, so they do not meet by chance.
 
 Betaflight logs the raw voltage and shows it through a low-pass filter with a
 cutoff of 1/3 Hz. The log therefore goes through the same filter first. On five
@@ -125,35 +126,61 @@ source (0.497 s). The picture then lags the log by a constant 22 ms.
    locates the text. Four sightings at the same place, with readable digits, fix it.
 2. **Reading.** Each digit must beat the second best by a margin. In doubt, the
    frame is left out. About 25% to 65% of the frames were read per flight.
-3. **Search.** Try all offsets and drift rates. A reading within 15 mV of the log
-   adds to the score and a farther one subtracts from it. The best position must
+3. **Voltage search.** Try all offsets and drift rates. A reading within 15 mV of the
+   log adds to the score and a farther one subtracts from it. The best position must
    score twice as high as any other more than 1 s away.
-4. **Verification.** Place each 10 s window on its own within ±1 s and fit one
+4. **Voltage windows.** Place each 10 s window on its own within ±1 s and fit one
    clock, curved if the overlap reaches 120 s. At least 80% of the windows must lie
    within 50 ms of it, with no run of three misses and none at either end. A window
    that fits nowhere is a miss. A window with a flat voltage does not count.
+5. **Motion.** Run the global search and the refinement above without the voltage.
+   Compare the median distance between both clocks over the overlap.
 
-| Flight (720×576 or 720×480) | Windows | Residual SD | Largest difference from the motion clock |
+| Voltage | Motion | Result |
+| --- | --- | --- |
+| Verified by its windows | Within 100 ms | Accepted |
+| Verified by its windows | Clear peak elsewhere | Rejected |
+| Verified by its windows | No clear peak | Accepted |
+| Position only, overlap up to 30 s | Within 100 ms | Accepted, without drift |
+| Anything else | Passes its own window check | Accepted, from the motion alone |
+
+An earlier version had two more plans for long flights with an uneven drift: a
+curved motion clock, and a check against the ARMED and STATS screens. The voltage
+covers these flights, so both are gone. A flight with an uneven drift and no
+readable voltage is now rejected.
+
+| Flight (720×576 or 720×480) | Windows | Residual SD | Median distance to the motion clock |
 | --- | ---: | ---: | ---: |
-| December 13 | 17 | 6 ms | 7 ms |
-| December 16 | 38 | 7 ms | 3 ms |
-| December 27, 16:47 | 46 | 13 ms | 16 ms |
-| December 27, 17:03 | 20 | 11 ms | 10 ms |
-| December 27, 17:18 | 29 | 19 ms | 15 ms |
+| December 13 | 17 | 6 ms | 3 ms |
+| December 16 | 38 | 7 ms | 1 ms |
+| December 27, 16:47 | 46 | 13 ms | 52 ms (the motion clock cannot bend) |
+| December 27, 17:03 | 20 | 11 ms | 2 ms |
+| December 27, 17:18 | 29 | 19 ms | 13 ms |
 
-The motion clock of the December 27, 16:47 flight comes from another computer. Its plan
-C rejected this flight during these checks, and plan D accepted it.
+The motion alone rejects the December 27 flights of 16:47 and 17:18.
 
-A replay with `scripts/check_sync.py --mismatches` matched all five videos with
-their own logs and rejected all 20 mismatched pairs.
+Parts of these recordings were also synchronized as if they were short videos,
+against all the logs of their flight:
+
+| Video | Right logs, accepted | Largest error | Wrong logs, accepted |
+| --- | ---: | ---: | ---: |
+| Full recording | 5/5 | 20 ms | 0/20 |
+| 20 s | 14/16 | 54 ms | 0/16 |
+| 10 s | 30/39 | 44 ms | 0/39 |
+| 6 s | 28/40 | 37 ms | 0/40 |
+| One arming of 10 to 30 s and its log only | 3/5 | 24 ms | 0/27 for both arming rows |
+| One arming under 10 s and its log only | 2/8 | 12 ms | |
+
+The errors are measured against the earlier accepted clocks, which are not an
+independent reference. The six armings under 10 s that failed had no
+readable voltage.
 
 Inserting a time jump of 0.6, 1.2 or 3 s at three places of each flight made all 45
 modified recordings fail. A jump of 150 ms failed in 12 of 15. The other three
-were on one flight, where the fitted clock absorbed the jump and every kept
-window still agreed within 38 ms. Two short armings on the ground stayed ambiguous.
+were on one flight, where the fitted clock absorbed the jump.
 
-The motion clock is not an independent reference, and all five flights come from
-one drone with a single-cell battery. The stencils follow the default font.
+All five flights come from one drone with a single-cell battery. The stencils
+follow the default font.
 
 ## Earlier replay results
 

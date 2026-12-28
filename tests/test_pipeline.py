@@ -666,7 +666,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     if step == "OPTICAL FLOW":
         def frame_times(_ffprobe, _video, observer, *, duration):
             observer.progress(round(duration * 1000), round(duration * 1000))
-            return list(range(30)), 0.0
+            return list(range(30))
 
         monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)]])
         monkeypatch.setattr(sync, "video_frame_times", frame_times)

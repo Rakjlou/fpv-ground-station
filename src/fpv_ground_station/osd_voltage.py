@@ -19,11 +19,11 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-from .osd_events import FRAME_WIDTH_PX, NTSC_HEIGHT_PX, PAL_HEIGHT_PX
 from .sync_trace import VoltageCrop, VoltageSample
 
 # px, size of the pictures passed to the reader. NTSC pictures end with empty lines.
-FRAME_W, FRAME_H = FRAME_WIDTH_PX, PAL_HEIGHT_PX
+FRAME_W, FRAME_H = 720, 576
+NTSC_H = 480
 STENCIL_PATH = Path(__file__).with_name("assets") / "osd_voltage.npz"
 BATCH_FRAMES = 30                   # frames read together, and distance between two searches for the position
 MIN_TEXT_CORRELATION = 0.6          # at the text. The rest of the picture stays below 0.46 on the reference flights
@@ -40,7 +40,8 @@ CENTIVOLTS = np.array([100, 10, 1])
 VOLTAGE_LATENCY_S = 0.022           # the picture shows a voltage this much older than the log, on five real flights
 VOLTAGE_HALF_STEP = 0.005           # V, the OSD cuts the voltage to 0.01 V instead of rounding it
 CROP_MARGIN_PX = 6                  # around the text in the crops kept for display
-EXAMPLES = 6                        # crops kept in the final readings
+EXAMPLES = 60                       # crops kept in the final readings, one for each step of the replay
+TRIED_PLACES = 8                    # other places kept to show the search
 
 
 class _Stencils(NamedTuple):
@@ -74,13 +75,33 @@ def draw_text(image: np.ndarray, volts: str, left: int, top: int) -> None:
         cell[edges[int(digit)]], cell[digits[int(digit)]] = 10, 240
 
 
-def find_text(image: np.ndarray) -> tuple[int, int] | None:
-    """Left and top of the voltage text in a gray picture, or None when it is not clearly there."""
+def _text_scores(image: np.ndarray) -> np.ndarray:
+    """Correlation of the voltage text with a gray picture, by top and left of the text."""
     stencils = _stencils()
     scores = cv2.matchTemplate(image, stencils.text, cv2.TM_CCOEFF_NORMED, mask=stencils.mask)
     scores[~np.isfinite(scores)] = 0  # a flat area has no correlation
-    _, best, _, place = cv2.minMaxLoc(scores)
+    return scores
+
+
+def find_text(image: np.ndarray) -> tuple[int, int] | None:
+    """Left and top of the voltage text in a gray picture, or None when it is not clearly there."""
+    _, best, _, place = cv2.minMaxLoc(_text_scores(image))
     return place if best >= MIN_TEXT_CORRELATION else None
+
+
+def _other_places(image: np.ndarray, place: tuple[int, int]) -> list[tuple[int, int]]:
+    """The places that look most like the text after `place`, without overlap, the least likely first."""
+    scores = _text_scores(image)
+    height, width = _stencils().text.shape
+    places = []
+    for _ in range(TRIED_PLACES):
+        left, top = place
+        scores[max(0, top - height):top + height, max(0, left - width):left + width] = -1
+        _, best, _, place = cv2.minMaxLoc(scores)
+        if best <= 0:
+            break
+        places.append(place)
+    return places[::-1]
 
 
 def read_digits(texts: np.ndarray) -> np.ndarray:
@@ -115,6 +136,7 @@ class VoltageReader:
     def __init__(self):
         self.position = None        # left and top of the text (px), once it is certain
         self._picture_h = FRAME_H   # px, without the empty lines
+        self._tried = []            # places that looked like the text in the picture that settled the position
         self._sightings = []
         self._pending = []          # (time, text with its margin) of the frames of the current batch
         self._frames = 0
@@ -148,7 +170,8 @@ class VoltageReader:
         near = places[(np.abs(places - place) <= SAME_PLACE_PX).all(axis=1)]
         if len(near) >= SIGHTINGS:
             self.position = tuple(int(value) for value in np.median(near, axis=0))
-            self._picture_h = FRAME_H if np.ptp(image[NTSC_HEIGHT_PX:]) else NTSC_HEIGHT_PX
+            self._picture_h = FRAME_H if np.ptp(image[NTSC_H:]) else NTSC_H
+            self._tried = _other_places(image, self.position)
 
     def _read(self) -> None:
         if not self._pending:
@@ -183,4 +206,5 @@ class VoltageReader:
         height, width = _stencils().text.shape
         box = left / FRAME_W, top / self._picture_h, (left + width) / FRAME_W, (top + height) / self._picture_h
         return VoltageSample(box, tuple(crops), np.array(self._times[first:], dtype=float),
-                             np.array(self._volts[first:], dtype=float))
+                             np.array(self._volts[first:], dtype=float),
+                             tuple((x / FRAME_W, y / self._picture_h) for x, y in self._tried))
