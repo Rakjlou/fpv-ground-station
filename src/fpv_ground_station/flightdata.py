@@ -15,6 +15,9 @@ from .sync_trace import LogProgress
 
 GYRO_FIELDS = ("gyroADC[0]", "gyroADC[1]", "gyroADC[2]")
 REQUIRED_FIELDS = ("time", *GYRO_FIELDS)
+# Betaflight logs the raw voltage but shows it through a low-pass filter: vbatDisplayLpfPeriod = 30 (its default) gives
+# a cutoff of 1/3 Hz in GET_BATTERY_LPF_FREQUENCY, applied at 50 Hz. The setting is not in the blackbox headers.
+OSD_VOLTAGE_TAU_S = 0.497
 LOG_GYRO_POINTS = 2000  # gyro samples per log retained for the live scope
 
 
@@ -34,6 +37,7 @@ class Flight:
     volts: np.ndarray | None          # (n,) voltage (V), smoothed
     dbm: np.ndarray | None            # (n,) dBm
     ended_cleanly: bool = True
+    osd_volts: np.ndarray | None = None  # (n,) voltage (V) with the filter of the goggles OSD
 
     @property
     def start(self) -> float:
@@ -173,12 +177,15 @@ def to_flight(log: FlightLog) -> Flight:
         gforce = np.sqrt(sum((col(f"accSmooth[{k}]") / acc_1g) ** 2 for k in range(3)))
 
     amps = ema(col("amperageLatest") / 100, t, 0.15) if has("amperageLatest") else None
-    volts = ema(col("vbatLatest") / 100, t, 0.15) if has("vbatLatest") else None
+    volts = osd_volts = None
+    if has("vbatLatest"):
+        raw = col("vbatLatest") / 100
+        volts, osd_volts = ema(raw, t, 0.15), ema(raw, t, OSD_VOLTAGE_TAU_S)
     # CRSF RSSI uses rssi = scaleRange(dBm, -130, 0, 0, 1023)
     dbm = col("rssi") * 130 / 1023 - 130 if has("rssi") else None
 
     return Flight(t=t, gyro=gyro, sticks=sticks, quat=quat, motor=motor, rpm=rpm, rate=rate, gforce=gforce,
-                  amps=amps, volts=volts, dbm=dbm, ended_cleanly=log.ended_cleanly)
+                  amps=amps, volts=volts, dbm=dbm, ended_cleanly=log.ended_cleanly, osd_volts=osd_volts)
 
 
 def _log_key(log: FlightLog) -> str:

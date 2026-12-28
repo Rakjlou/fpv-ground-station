@@ -172,6 +172,8 @@ class SyncTrace:
     later: list = field(default_factory=list)    # (arrival time, item) of the scenes after optical flow
     times: np.ndarray = field(default_factory=lambda: np.empty(0))       # motion of all flow samples
     rates: np.ndarray = field(default_factory=lambda: np.empty((3, 0)))
+    volt_times: np.ndarray = field(default_factory=lambda: np.empty(0))  # readings of the OSD in all flow samples
+    volts: np.ndarray = field(default_factory=lambda: np.empty(0))
     prelude: LogPrelude | FrameTimes | None = None  # only the current scene before flow
 
     def __bool__(self):
@@ -201,6 +203,9 @@ class SyncTrace:
             self.samples.append(item)
             self.times = np.concatenate((self.times, item.times))
             self.rates = np.concatenate((self.rates, item.rates), axis=1)
+            if item.voltage is not None:
+                self.volt_times = np.concatenate((self.volt_times, item.voltage.times))
+                self.volts = np.concatenate((self.volts, item.voltage.volts))
             return
         if not self.later:
             self.thin()

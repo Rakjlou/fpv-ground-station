@@ -52,7 +52,7 @@ Use the stub station in
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
 `sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
 `tui/scope.py` draws log decoding, frame timestamps and optical flow live, then the other scenes in slow motion, paced by
-their arrival times. The last five traces stay on their recordings, in memory only.
+their arrival times. The replay (**V**) puts optical flow after the voltage. The last five traces stay on their recordings, in memory only.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
 - `sources.scan` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`). It returns usable sources, notes, folders ready for linking, and errors by path. The CLI uses `sources.discover` to require all folders to be usable before processing.
@@ -81,7 +81,8 @@ and the listed sources' sidecars.
 - `overlay_osd.py` draws the analog OSD panels from the telemetry prepared by `overlay.py`: pixel glyphs, a pulsing red REC light on the camera of the two attitude views, analog damage and a rolling dark band, all seeded by the frame index.
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It removes duplicates and uses flash order to group armings by power cycle. Each cycle must independently match the full video in chronological order.
-- `sync.py` computes OpenCV optical flow on the video and correlates it with the gyro to find a clock model `t_fc = (1+drift)·t_video + offset`. It runs a global FFT search, refines the clock, then checks 10 s windows (plan A). If that check fails, it tries one slowly changing drift (`ClockModel.curve`) under stricter limits (plan B). If both plans fail and the straight clock has enough window evidence, plan C fits one bounded curve to the original window shifts and checks it against ARMED and STATS screen transitions detected by `osd_events.py`. The thresholds are module constants. Any doubtful sync raises `SyncError` and prevents the render.
+- `sync.py` finds a clock model `t_fc = (1+drift)·t_video + offset` with two independent signals. The battery voltage read on the goggles OSD gives the clock: a search over offsets and drifts, then a fit on 10 s windows that can curve (`ClockModel.curve`), then a check. The OpenCV optical flow correlated with the gyro (global FFT search, then refinement) confirms it. A short flight needs both. A clear disagreement rejects the sync. Without a usable voltage, the motion clock must pass its own check on 10 s windows. The thresholds are module constants. Any doubtful sync raises `SyncError` and prevents the render.
+- `osd_voltage.py` finds the voltage text of the goggles OSD anywhere in the picture and reads it on each frame. `compute_flow` hands it the full-size pictures of its own ffmpeg pass. The OSD shows a filtered voltage and the log holds the raw one, so `flightdata.py` applies the same filter (`Flight.osd_volts`).
 - `trim.py` uses synced throttle and motor RPM to cut idle footage by default. Its timeline maps source frames to the output for video, panels, chapters, and thumbnails.
 - `chapters.py` builds the YouTube chapters (one per flight of at least 10 s, and at least 3 chapters in total). They are inserted at `{chapters}` in the description template, or appended at the end.
 

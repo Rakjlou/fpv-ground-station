@@ -651,7 +651,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     child = Mock()
     child.stdin = BytesIO()
     child.stderr = BytesIO()
-    child.stdout = BytesIO(bytes(30 * sync.FLOW_W * sync.FLOW_H))
+    child.stdout = BytesIO(bytes(30 * sync.FRAME_W * (sync.FLOW_H + sync.FRAME_H)))
     child.wait.side_effect = lambda: child.kill.assert_called_once()
 
     def popen(command, **kwargs):
@@ -666,7 +666,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     if step == "OPTICAL FLOW":
         def frame_times(_ffprobe, _video, observer, *, duration):
             observer.progress(round(duration * 1000), round(duration * 1000))
-            return list(range(30)), 0.0
+            return list(range(30))
 
         monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)]])
         monkeypatch.setattr(sync, "video_frame_times", frame_times)

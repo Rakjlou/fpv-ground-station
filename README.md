@@ -150,10 +150,21 @@ The panel background is a dark, blurred, black-and-white mirror of the video edg
 A red light pulses on the camera of the drone in the two ATTITUDE views to show that the camera records.
 Set `overlay_style: current` for the previous flat panels with a 3D drone.
 
-The tool synchronizes the video with the blackbox logs automatically. It compares the image motion with the gyro data.
-It first checks a clock with constant drift (plan A), then one with slowly changing drift if necessary (plan B).
-If both checks fail, it can use the goggles' ARMED and STATS screens to check a curved clock (plan C).
-The sync messages show which plan succeeded for each power cycle.
+The tool synchronizes the video with the blackbox logs automatically. It uses two signals:
+
+1. **Battery voltage.** The tool finds the voltage on the goggles' on-screen display, reads it and compares it with the log.
+2. **Image motion.** The tool compares the motion of the image with the gyro data.
+
+The voltage gives the clock and the motion confirms it. If the tool cannot read the voltage, it uses the motion alone, with stricter checks.
+If the two signals clearly disagree, the tool stops before the render.
+
+You can put the voltage anywhere on the screen. To read it, the tool needs these conditions:
+- The display uses the default Betaflight font and shows the battery symbol, the voltage and the unit, for example `3.61v`.
+- The voltage is below 10 V. Above this value, the display shows only one decimal.
+- The voltage display filter in Betaflight has its default value (`vbat_display_lpf_period = 30`).
+
+The sync view shows the position of the voltage and the values that the tool reads.
+The sync messages show which signals gave the clock for each power cycle.
 
 If the drone restarts during a recording, keep the complete blackbox flash dump in the flight folder.
 The tool uses the order of the logs to detect clock resets. It checks each power cycle against the full video.

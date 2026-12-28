@@ -1,14 +1,16 @@
-"""Automatically synchronize video with blackbox logs.
+"""Synchronize the video with the gyro.
 
-Compare image motion (optical flow between consecutive frames) with readings from the drone's gyroscope.
-Yaw corresponds to horizontal translation, pitch to vertical translation, and roll to image rotation.
-Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correlation.
+Two signals exist on both sides, and each one can find the clock model t_fc = (1 + drift) * t_video + offset alone:
+the battery voltage, which the goggles OSD shows on the video, and the motion, which the gyro measures and the camera
+sees. They fail for different reasons, so a clock on which both agree is certain, even when neither is on its own.
 
-1. Search all possible offsets globally with no initial guess, using FFT-based Pearson correlation.
-2. Refine both ends of the clock model together using exact frame intervals.
-3. Check the fitted clock against local peaks in sliding 10-second windows within each log.
-4. If that check fails, allow the drift rate to change slowly over a long flight, and check again under stricter limits.
-5. If both clocks fail verification, fit one curve to the original window shifts and verify it with goggles OSD events.
+1. Voltage. Slide the readings of the video over the logged voltage at every offset and drift. Then place each 10-second
+   window on its own, fit one clock to them (curved when the drift changes slowly in a long flight), and check it.
+2. Motion. Measure image motion with optical flow (roll, pitch and yaw). Without using the voltage, search all offsets
+   and drifts with a cross-correlation, then refine both ends of the best clock.
+3. Decide. The clock comes from the voltage and the motion confirms it. A short flight has too few windows to check, so
+   it needs this confirmation. A clear motion that points elsewhere rejects the sync.
+4. Without a usable voltage, the motion clock must pass its own check on 10-second windows.
 If no clock passes, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
@@ -26,8 +28,10 @@ from .console import JobObserver
 from .errors import FpvError
 from .flightdata import Flight
 from .media import ffprobe_command, ffprobe_error, process_stdout
-from .osd_events import OsdLookup
-from .sync_trace import FlowSample, FrameTimes, OsdSearch, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from .osd_voltage import FRAME_H, FRAME_W, VOLTAGE_HALF_STEP, VOLTAGE_LATENCY_S, VoltageReader
+from .sync_trace import (
+    FlowSample, FrameTimes, RefineTrace, SearchTrace, VerifyTrace, VoltageSample, VoltageTrace,
+)
 from .trim import may_keep
 
 FLOW_W, FLOW_H = 360, 288
@@ -54,24 +58,30 @@ MAX_RESIDUAL_STD = 0.020       # s
 MAX_RESIDUAL = 0.050           # s
 MAX_BIAS = 0.015               # s
 MIN_AGREEING = 0.8             # minimum fraction of windows within MAX_RESIDUAL of the model
-# A drift rate that changes during the flight bends the clock. A long real flight bent by 46 ms and left the windows
-# 20.4 ms apart around a straight clock, but 8 ms around a curved one. A curve can also hide a time jump, so it must
-# fit better than a straight clock. With the general limits, it accepted many simulated jumps of 50 to 100 ms.
-MAX_BOW = 0.050                # s, largest distance between a curved clock and its chord
-MIN_CURVE_OVERLAP_S = 120.0    # s, a slow change is not credible in less, and the curve would extrapolate badly
-MAX_CURVE_RESIDUAL_STD = 0.010  # s
-MIN_CURVE_VERIFIED_SPAN = 0.9  # fraction of the overlap that agreeing windows must span
-MIN_OSD_WINDOWS = 6            # original motion windows used for the OSD-verified curve
-MIN_OSD_WINDOW_SPAN = 0.90     # fraction of the overlap that those windows must span
-MAX_OSD_WINDOW_ERROR_MS = 35   # maximum residual of any original motion window after the fit
-MAX_OSD_WINDOW_SD_MS = 16      # population standard deviation of those residuals
-MIN_STATS_EDGES = 4            # disarms with a detected STATS onset
-MIN_STATS_SPAN = 0.75          # fraction of the overlap between the first and last detected disarm
-MAX_OSD_ERROR_MS = 1000 / 15   # two nominal video frames at 30 fps
+VOLTAGE_SETTLING_S = 2.0         # s, the filter of the OSD started before the log, so skip four time constants
+VOLTAGE_GRID_S = 0.01            # s, step of the resampled log
+VOLTAGE_SEARCH_STEP_S = 0.1      # s, a fifth of the filter time constant
+VOLTAGE_SEARCH_READINGS = 1500   # readings used at most by the global search
+VOLTAGE_TOLERANCE = 0.015        # V, a reading this close to the log counts for the position, a farther one against it
+MIN_VOLTAGE_RATIO = 2.0          # best position over the best one more than 1 s away
+VOLTAGE_DRIFTS = DRIFTS[::2]     # s/s, the windows correct the 0.25 s that the nearest one can leave after 8 minutes
+VOLTAGE_SHIFTS = np.arange(-1000, 1001, 5) / 1000  # s, corrections to the searched clock
+MIN_WINDOW_READINGS = 60         # 2 s of readable frames in a 10 s window
+MAX_VOLTAGE_ERROR = 0.010        # V, mean error of a matching window
+VOLTAGE_PEAK_S = 0.150           # s, half width of the best match of a window
+MIN_VOLTAGE_CONTRAST = 1.5       # error outside of that match over the error inside
+MIN_VOLTAGE_CURVE_WINDOWS = 6    # placed windows needed to fit a curve
+MIN_CURVE_OVERLAP_S = 120.0      # s, a slow change of drift is not credible in less, and the curve would extrapolate badly
+MAX_VOLTAGE_BOW = 0.100          # s, largest distance between a curved clock and its chord. A real flight reached 80 ms
+MAX_VOLTAGE_RESIDUAL_STD = 0.025  # s, a flight with uneven drift reaches 20 ms, and the OSD refreshes every 83 ms
+MAX_SHORT_OVERLAP_S = 30.0       # s, a clock without drift stays within 30 ms at both ends for the drifts seen (2 ms/s)
+MAX_DISAGREEMENT_S = 0.1         # s, between the voltage clock and the motion clock. Wrong logs never came this close
 SAMPLE_FRAMES = 30             # one traced frame pair in this many
 SAMPLE_SIZE = (120, 96)        # px, width and height of a traced frame
 TRACE_COLUMNS = 400            # offset columns of the traced search, more than a terminal can show
-OSD_TRACE_SAMPLES = 256        # samples of the fitted correction over the overlap
+VOLTAGE_FIT_PASSES = 10          # reweighted fits, enough to converge
+VOLTAGE_FIT_FLOOR_S = 0.015      # s, residuals below this share one weight, or a window on the curve would rule the fit
+VOLTAGE_TRACE_SAMPLES = 2000     # samples of the logged voltage over the video
 
 
 class SyncError(FpvError):
@@ -129,7 +139,7 @@ def _flow_sample(frame, p0, p1, status, inliers, rows: list) -> FlowSample:
 
 def video_frame_times(ffprobe: Path, video: Path, observer: JobObserver | None = None, *,
                       duration: float = 0.0) -> tuple[np.ndarray, float]:
-    """Return decoded frame timestamps relative to the first frame, and the absolute origin, both in seconds.
+    """Return decoded frame timestamps in seconds, relative to the first frame.
 
     Empty AVI packets account for about 15% missing frames.
     The timestamps of frames that are present are reliable and can be used directly for synchronization.
@@ -179,27 +189,35 @@ def video_frame_times(ffprobe: Path, video: Path, observer: JobObserver | None =
     if len(pts) < 2 or not np.isfinite(pts).all() or np.any(np.diff(pts) <= 0):
         raise SyncError(f"Cannot read frame timestamps for {video}.")
     # The panels, chapter times and reported start offset all use the first frame as time zero.
-    origin_s = float(pts[0])
     observer.check()
     report()
     # Empty packets can leave the last decoded timestamp short of the container duration.
     observer.progress(total, total)
-    return pts - origin_s, origin_s
+    return pts - pts[0]
 
 
 def compute_flow(
-    ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver()
+    ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver(),
+    *, voltage: VoltageReader,
 ) -> np.ndarray:
-    """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°)."""
+    """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°).
+
+    The same pass hands every picture to the `voltage` reader at full size.
+    """
     observer.check()
-    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0", "-fps_mode", "passthrough",
-               "-vf", f"scale={FLOW_W}:{FLOW_H},format=gray", "-f", "rawvideo", "-"]
+    # One pipe carries both pictures: the small one, padded to the same width, above the full-size one.
+    # Cropping and padding give a fixed size whatever the video standard, without reading its header first.
+    small = f"scale={FLOW_W}:{FLOW_H},format=gray,pad={FRAME_W}:{FLOW_H}"
+    full = f"format=gray,crop=min(iw\\,{FRAME_W}):min(ih\\,{FRAME_H}):0:0,pad={FRAME_W}:{FRAME_H}"
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video),
+               "-filter_complex", f"[0:v:0]split[a][b];[a]{small}[small];[b]{full}[full];[small][full]vstack[out]",
+               "-map", "[out]", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
     mask = np.full((FLOW_H, FLOW_W), 255, np.uint8)
     top, bottom = (int(FLOW_H * edge) for edge in TRACKED_BAND)
     mask[bottom:, :] = 0
     mask[:top, :] = 0
     centre = np.array([FLOW_W / 2, FLOW_H / 2])
-    size = FLOW_W * FLOW_H
+    size = FRAME_W * (FLOW_H + FRAME_H)
     rows = []
     prev = None
     index = 0
@@ -210,7 +228,10 @@ def compute_flow(
                 buf = stdout.read(size)
                 if len(buf) < size:
                     break
-                img = np.frombuffer(buf, np.uint8).reshape(FLOW_H, FLOW_W)
+                both = np.frombuffer(buf, np.uint8).reshape(-1, FRAME_W)
+                img = both[:FLOW_H, :FLOW_W].copy()  # contiguous, and frees the large buffer
+                if index < len(pts):
+                    voltage.feed(float(pts[index]), both[FLOW_H:])
                 if prev is not None and index < len(pts):
                     dx = dy = ang = np.nan
                     p1 = st = inliers = None
@@ -227,7 +248,8 @@ def compute_flow(
                                 ang = float(np.degrees(np.arctan2(m[1, 0], m[0, 0])))
                     rows.append((pts[index - 1], pts[index], dx, dy, ang))
                     if observer.wants_sync and (index - 1) % SAMPLE_FRAMES == 0:
-                        observer.sync(_flow_sample(prev, p0, p1, st, inliers, rows[traced:]))
+                        sample = _flow_sample(prev, p0, p1, st, inliers, rows[traced:])
+                        observer.sync(replace(sample, voltage=voltage.sample()))
                         traced = len(rows)
                 prev = img
                 index += 1
@@ -356,7 +378,7 @@ def _bin_mean(times, values, start, nbins):
     return mean, (c > 0).astype(float)
 
 
-def _global_search(t0, t1, img, flights: list[Flight], trace=None, cycle=(1, 1)):
+def _global_search(t0, t1, img, flights: list[Flight], trace=None, cycle=(1, 1), min_overlap: float = MIN_OVERLAP_S):
     fc_start, fc_end = flights[0].start, flights[-1].end
     ny = int(np.ceil((fc_end - fc_start) / BIN)) + 1
     t = np.concatenate([f.t for f in flights])
@@ -365,7 +387,7 @@ def _global_search(t0, t1, img, flights: list[Flight], trace=None, cycle=(1, 1))
         mean, mask = _bin_mean(t, np.concatenate([f.gyro[:, k] for f in flights]), fc_start, ny)
         gyro.append(mean * mask)
     spectra = _Spectra(gyro, mask)
-    n_min = MIN_OVERLAP_S / BIN * 0.5
+    n_min = min_overlap / BIN * 0.5
     results = []  # (score[lag], overlapping bins[lag], offsets, drift)
     for drift in DRIFTS:
         centre = (t0 + t1) / 2 * (1 + drift)
@@ -457,41 +479,6 @@ def _refine(logs: _Logs, t0, t1, img, seed: ClockModel, history: list | None = N
     if best < 0:
         raise SyncError("Too few correlated frame pairs to refine synchronization.")
     return clock(left, right)
-
-
-def _curve_clock(seed: ClockModel, start: float, end: float, left: float, middle: float, right: float) -> ClockModel:
-    """Apply corrections in ms at the start, midpoint and end of the overlap."""
-    length = end - start
-    curve = (left - 2 * middle + right) * 2 / 1000 / length ** 2
-    change = (right - left) / 1000 / length - curve * (start + end)
-    return ClockModel(seed.drift + change, seed.offset + left / 1000 - change * start - curve * start ** 2, curve)
-
-
-def _curve_within_bounds(clock: ClockModel, start: float, end: float, bow: float) -> bool:
-    return not (abs(bow) > MAX_BOW or max(abs(clock.drift_at(v)) for v in (start, end)) > MAX_DRIFT)
-
-
-def _refine_curve(logs: _Logs, t0, t1, img, seed: ClockModel) -> ClockModel | None:
-    """Search for corrections in ms at the start, middle and end of the overlap, or None without a credible curve."""
-    start, end = logs.overlap(seed, t0[0], t1[-1])
-    length = end - start
-    if length < MIN_CURVE_OVERLAP_S:
-        return None
-
-    @cache
-    def score(point):
-        return _clock_score(logs, t0, t1, img, _curve_clock(seed, start, end, *point))
-
-    best = (0, 0, 0)
-    for step in (20, 8, 4, 2, 1):
-        for _ in range(6):
-            around = (tuple(x + i * step for x, i in zip(best, move)) for move in product((-1, 0, 1), repeat=3))
-            top = max(around, key=score)
-            if score(top) <= score(best):
-                break
-            best = top
-    curved = _curve_clock(seed, start, end, *best)
-    return curved if _curve_within_bounds(curved, start, end, curved.curve * length ** 2 / 4) else None
 
 
 def _windows(logs: _Logs, t0, t1, clock: ClockModel):
@@ -637,213 +624,292 @@ def _window_residuals(logs: _Logs, t0, t1, img, clock: ClockModel, min_span: flo
 
 
 def _verify(
-    logs: _Logs, flow, t0, t1, img, clock: ClockModel,
-    trace: Callable[[object], None] | None, cycle: tuple[int, int], plan: str,
-    max_std: float = MAX_RESIDUAL_STD, min_coverage: float = MIN_VERIFIED_SPAN,
-) -> tuple[SyncError | None, str, np.ndarray | None]:
-    """Return the rejection reason, summary, and window evidence before outlier removal."""
+    logs: _Logs, flow, t0, t1, img, clock: ClockModel, out: Callable[[str], None],
+    trace: Callable[[object], None] | None, cycle: tuple[int, int],
+) -> None:
+    """Check a motion clock on 10-second windows. Raise SyncError when they do not confirm it."""
     # Frame pairs rejected for poor flow are still part of the video we will render.
     # A cluster of sharp windows at one end cannot verify drift across the whole overlap.
     start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
     report = [] if trace else None
-    error = sd = agreeing = windows = None
-    summary = ""
+    sd = agreeing = reason = None
     try:
-        windows = _window_residuals(
+        starts, ends, residuals = _window_residuals(
             logs, t0, t1, img, clock, MIN_VERIFIED_SPAN * (end - start), report)
-        starts, ends, residuals = windows
         bias, std, worst, outliers = _check_residuals(residuals)
         kept = np.abs(residuals) <= MAX_RESIDUAL
-        if ends[kept].max() - starts[kept].min() < min_coverage * (end - start):
+        if ends[kept].max() - starts[kept].min() < MIN_VERIFIED_SPAN * (end - start):
             raise SyncError("Could not verify clock drift. Matching windows cover too little of the flight.")
-        if std > max_std:
-            raise SyncError(f"Inconsistent synchronization (standard deviation {std * 1e3:.0f} ms).")
         sd, agreeing = std, len(residuals) - outliers
-        summary = (
-            f"    {agreeing} matching 10-second window(s)" + (f" ({outliers} outlier(s) dropped)" if outliers else "")
+        out(f"    {agreeing} matching 10-second window(s)" + (f" ({outliers} outlier(s) dropped)" if outliers else "")
             + f", mean residual {bias * 1e3:+.1f} ms, standard deviation {std * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
     except SyncError as exc:
-        error = exc
-    if report is not None:
-        trace(VerifyTrace(
-            *cycle, plan, np.array([window[:3] for window in report]).reshape(len(report), 3),
-            WINDOW_SHIFTS.copy(),
-            np.array([window[3] for window in report], np.float32).reshape(len(report), len(WINDOW_SHIFTS)),
-            MAX_RESIDUAL, float(t1[-1]), sd, agreeing, str(error) if error else None,
-        ))
-    return error, summary, windows
+        reason = str(exc)
+        raise
+    finally:
+        if report is not None:
+            trace(VerifyTrace(
+                *cycle, np.array([window[:3] for window in report]).reshape(len(report), 3),
+                WINDOW_SHIFTS.copy(),
+                np.array([window[3] for window in report], np.float32).reshape(len(report), len(WINDOW_SHIFTS)),
+                MAX_RESIDUAL, float(t1[-1]), sd, agreeing, reason,
+            ))
 
 
-def _fit_osd_curve(
-    clock: ClockModel, windows: np.ndarray, start: float, end: float,
-) -> tuple[ClockModel, float]:
-    """Fit one bounded quadratic to the frozen local shifts and return its motion SD in ms."""
+# ------------------------------------------------------------------------------------------------ battery voltage
+class _VoltageLog:
+    """The voltage on the OSD at any time of a power cycle, resampled from its logs on one regular grid."""
+
+    def __init__(self, flights: list[Flight]):
+        self.start = flights[0].start
+        self.t = np.arange(self.start, flights[-1].end, VOLTAGE_GRID_S)
+        self.volts = np.full(len(self.t), np.nan)
+        for f in flights:
+            inside = (self.t >= f.start + VOLTAGE_SETTLING_S) & (self.t <= f.end)
+            self.volts[inside] = np.interp(self.t[inside], f.t, f.osd_volts) - VOLTAGE_HALF_STEP
+
+    def index(self, fc: np.ndarray) -> np.ndarray:
+        """Grid point of the value that the OSD shows at a log time."""
+        return np.rint((fc - VOLTAGE_LATENCY_S - self.start) / VOLTAGE_GRID_S).astype(int)
+
+    def at(self, fc: np.ndarray) -> np.ndarray:
+        """Voltage at the nearest grid point, or NaN outside the logs."""
+        index = self.index(fc)
+        covered = (index >= 0) & (index < len(self.t))
+        return np.where(covered, self.volts[np.clip(index, 0, len(self.t) - 1)], np.nan)
+
+
+def _voltage_search(log: _VoltageLog, times: np.ndarray, volts: np.ndarray) -> tuple[ClockModel, float]:
+    """Try every offset and drift. Return the best clock and its score over that of the runner-up.
+
+    Readings that agree with the log add to the score and the others subtract from it, so a long match beats a short
+    one on a flat stretch, and readings outside the logs do not count.
+    """
+    stride = -(-len(times) // VOLTAGE_SEARCH_READINGS)
+    times, volts = times[::stride], volts[::stride]
+    middle = float(np.median(times))
+    # Offsets at the middle of the readings, so that every drift rate compares the same positions there.
+    centers = np.arange(log.t[0] - (times[-1] - middle), log.t[-1] + middle - times[0], VOLTAGE_SEARCH_STEP_S)
+    scores = np.zeros((len(VOLTAGE_DRIFTS), len(centers)))
+    # One step of the search is a whole number of grid points, so each reading meets a regular slice of the log.
+    step = round(VOLTAGE_SEARCH_STEP_S / VOLTAGE_GRID_S)
+    for row, drift in zip(scores, VOLTAGE_DRIFTS):
+        for first, value in zip(log.index(centers[0] + (times - middle) * (1 + drift)), volts):
+            skipped = max(0, -(first // step))  # centers that put this reading before the logs
+            logged = log.volts[first + skipped * step::step][:len(centers) - skipped]
+            row[skipped:skipped + len(logged)] += np.nan_to_num(
+                1 - np.minimum(np.abs(logged - value) / VOLTAGE_TOLERANCE, 2))
+    best, column = np.unravel_index(scores.argmax(), scores.shape)
+    rival = scores[:, np.abs(centers - centers[column]) > 1].max(initial=0)
+    winner, drift = scores[best, column], float(VOLTAGE_DRIFTS[best])
+    ratio = float(winner / rival) if rival > 0 else np.inf if winner > 0 else 0.0
+    return ClockModel(drift, float(centers[column] - middle * (1 + drift))), ratio
+
+
+def _place(log: _VoltageLog, fc: np.ndarray, volts: np.ndarray) -> float:
+    """Best shift (s) of a few seconds of readings around the log times `fc`.
+
+    NaN means that the voltage is too flat to tell. Infinity means that no shift fits: the readings are certain, so
+    they contradict the clock.
+    """
+    error = np.abs(log.at(fc + VOLTAGE_SHIFTS[:, None]) - volts)
+    # A shift can move readings out of the log. Compare shifts that keep most of them.
+    count = np.isfinite(error).sum(axis=1)
+    error = np.nansum(np.minimum(error, 4 * VOLTAGE_TOLERANCE), axis=1) / np.maximum(count, 1)
+    error[count < 0.5 * len(fc)] = np.inf
+    best = int(error.argmin())
+    if error[best] > MAX_VOLTAGE_ERROR:
+        return np.inf
+    elsewhere = error[np.abs(VOLTAGE_SHIFTS - VOLTAGE_SHIFTS[best]) > VOLTAGE_PEAK_S].min()
+    return np.nan if elsewhere < MIN_VOLTAGE_CONTRAST * error[best] else float(VOLTAGE_SHIFTS[best])
+
+
+def _voltage_windows(log: _VoltageLog, flights: list[Flight], times, volts, clock: ClockModel) -> np.ndarray:
+    """Place each 10-second window on its own. Rows hold its start, end and shift (s), see `_place`."""
+    rows = []
+    fc = clock.to_fc(times)
+    for f in flights:
+        start, end = f.start + VOLTAGE_SETTLING_S, f.end
+        while start + WINDOW * 0.6 <= end:
+            inside = (fc >= start) & (fc <= min(start + WINDOW, end))
+            start += WINDOW_STEP
+            if inside.sum() >= MIN_WINDOW_READINGS:
+                rows.append((times[inside][0], times[inside][-1], _place(log, fc[inside], volts[inside])))
+    return np.array(rows, dtype=float).reshape(-1, 3)
+
+
+def _short_voltage_clock(log: _VoltageLog, times, volts, clock: ClockModel, start: float, end: float) -> ClockModel:
+    """Place all the readings of a short flight at once. They say nothing about the drift, so assume none."""
+    middle = (start + end) / 2
+    level = ClockModel(0.0, clock.to_fc(middle) - middle)
+    covered = np.isfinite(log.at(level.to_fc(times)))
+    if covered.sum() < MIN_WINDOW_READINGS:
+        raise SyncError("the voltage is readable on too few frames of this short flight.")
+    shift = _place(log, level.to_fc(times[covered]), volts[covered])
+    if not np.isfinite(shift):
+        raise SyncError("the voltage of this short flight does not single out one position.")
+    return replace(level, offset=level.offset + shift)
+
+
+def _fit_voltage_clock(clock: ClockModel, windows: np.ndarray, start: float, end: float) -> ClockModel:
+    """Correct the searched clock with the shifts of the sharp windows. A long overlap can curve."""
     starts, ends, shifts = windows
-    length = end - start
-    if length < MIN_CURVE_OVERLAP_S:
-        raise SyncError(f"the overlap is shorter than {MIN_CURVE_OVERLAP_S:g} s.")
-    if len(shifts) < MIN_OSD_WINDOWS:
-        raise SyncError(f"fewer than {MIN_OSD_WINDOWS} motion windows were measured.")
-    if ends[-1] - starts[0] < MIN_OSD_WINDOW_SPAN * length:
-        raise SyncError(f"motion windows span less than {MIN_OSD_WINDOW_SPAN:.0%} of the overlap.")
-
-    middle, half_span = (start + end) / 2, length / 2
-    x = ((starts + ends) / 2 - middle) / half_span
-    shifts_ms = shifts * 1000
-    bow_ms, slope_ms, offset_ms = np.polyfit(x, shifts_ms, 2)
-    # In [-1, 1], the quadratic coefficient is the chord's value minus the curve's value at the midpoint.
-    # If the constraint binds, refit the linear terms so the rest of the curve can still follow the motion.
-    if abs(bow_ms) > MAX_BOW * 1000:
-        bow_ms = float(np.clip(bow_ms, -MAX_BOW * 1000, MAX_BOW * 1000))
-        slope_ms, offset_ms = np.polyfit(x, shifts_ms - bow_ms * x ** 2, 1)
-
-    coefficients = (bow_ms, slope_ms, offset_ms)
-    candidate = _curve_clock(clock, start, end, *np.polyval(coefficients, [-1, 0, 1]))
-    # Check the clamped bow directly so rounding during conversion cannot push it over the limit.
-    if not _curve_within_bounds(candidate, start, end, bow_ms / 1000):
-        raise SyncError("the curve requires too much drift.")
-    residuals_ms = shifts_ms - np.polyval(coefficients, x)
-    sd_ms = float(residuals_ms.std())
-    if np.abs(residuals_ms).max() > MAX_OSD_WINDOW_ERROR_MS or sd_ms > MAX_OSD_WINDOW_SD_MS:
-        raise SyncError("the curve does not fit all the motion windows within the limits.")
-    return candidate, sd_ms
+    middles = (starts + ends) / 2
+    degree = 2 if end - start >= MIN_CURVE_OVERLAP_S and len(shifts) >= MIN_VOLTAGE_CURVE_WINDOWS else 1
+    weights = np.ones(len(shifts))
+    for _ in range(VOLTAGE_FIT_PASSES):
+        # Least absolute residuals: one bad window must not bend the clock that then judges it.
+        fit = np.polyfit(middles, shifts, degree, w=np.sqrt(weights))
+        weights = 1 / np.maximum(np.abs(shifts - np.polyval(fit, middles)), VOLTAGE_FIT_FLOOR_S)
+    curve, slope, offset = np.r_[np.zeros(2 - degree), fit]
+    fitted = ClockModel(clock.drift + float(slope), clock.offset + float(offset), float(curve))
+    bow = fitted.curve * ((end - start) / 2) ** 2
+    if abs(bow) > MAX_VOLTAGE_BOW or max(abs(fitted.drift_at(v)) for v in (start, end)) > MAX_DRIFT:
+        raise SyncError("the clock requires too much drift or curvature.")
+    return fitted
 
 
-def _verify_osd(
-    flights: list[Flight], clock: ClockModel, candidate: ClockModel, start: float, end: float, osd: OsdLookup,
-    report: list[OsdSearch] | None = None,
-) -> str:
-    """Validate the motion fit at the straight clock's predictions, recording each search if requested."""
-    overlapping = [f for f in flights if clock.to_video(f.end) > start and clock.to_video(f.start) < end]
-    stats_times = []
-    armed_count = 0
-    first_armed = last_stats = False
-    worst_ms = 0.0
-    worst_label = ""
-    missing_first_armed = "no ARMED edge on the first overlapping arming."
-    for flight in overlapping:
-        for armed, time in ((True, flight.start), (False, flight.end)):
-            # An incomplete log end can be a power loss or a truncated dump, with no disarm to verify.
-            if not armed and not flight.ended_cleanly:
-                continue
-            predicted = clock.to_video(time)
-            edge = osd(predicted, armed)
-            kind = "ARMED" if armed else "STATS"
-            if edge is None:
-                if report is not None:
-                    report.append(OsdSearch(predicted, kind, np.nan, None))
-                elif armed and flight is overlapping[0]:
-                    raise SyncError(missing_first_armed)
-                continue
-            error_ms = 1000 * (edge.event - candidate.to_video(time))
-            if report is not None:
-                report.append(OsdSearch(predicted, kind, error_ms, edge.thumbnail))
-            error_ms = abs(error_ms)
-            if error_ms > worst_ms:
-                worst_ms = error_ms
-                worst_label = kind
-            if armed:
-                armed_count += 1
-                first_armed |= flight is overlapping[0]
-            else:
-                stats_times.append(predicted)
-                last_stats |= flight is overlapping[-1]
-
-    if not first_armed:
-        raise SyncError(missing_first_armed)
-    if not last_stats:
-        raise SyncError("no STATS edge on the last overlapping arming.")
-    if len(stats_times) < MIN_STATS_EDGES:
-        raise SyncError(f"fewer than {MIN_STATS_EDGES} STATS edges were found.")
-    # Measure coverage at the same straight clock used to define the overlap and search all events.
-    if stats_times[-1] - stats_times[0] < MIN_STATS_SPAN * (end - start):
-        raise SyncError(f"STATS edges span less than {MIN_STATS_SPAN:.0%} of the overlap.")
-    if worst_ms > MAX_OSD_ERROR_MS:
-        raise SyncError(f"a detected {worst_label} edge differs from the curve by {worst_ms:.1f} ms.")
-    return f"{len(stats_times)} STATS and {armed_count} ARMED edge(s), worst OSD error {worst_ms:.1f} ms"
+def _check_voltage_windows(windows: np.ndarray, length: float) -> tuple[float, float, int]:
+    """Return the standard deviation and the maximum of the residuals (s), and the number of windows dropped."""
+    residuals = np.abs(windows[:, 2])
+    agreeing = residuals <= MAX_RESIDUAL
+    if agreeing.sum() < MIN_WINDOWS or agreeing.mean() < MIN_AGREEING:
+        raise SyncError(f"only {agreeing.sum()} of {len(windows)} 10-second window(s) agree.")
+    # A time jump leaves a run of windows that do not fit, even when most of the flight does.
+    if np.convolve(~agreeing, np.ones(MIN_WINDOWS), "valid").max() == MIN_WINDOWS:
+        raise SyncError("consecutive windows do not follow the logged voltage.")
+    # A jump near one end leaves too few windows for a run.
+    if not (agreeing[0] and agreeing[-1]):
+        raise SyncError("the first or last window does not follow the logged voltage.")
+    kept = windows[agreeing]
+    if kept[:, 1].max() - kept[:, 0].min() < MIN_VERIFIED_SPAN * length:
+        raise SyncError("matching windows cover too little of the flight.")
+    sd = float(kept[:, 2].std())
+    if sd > MAX_VOLTAGE_RESIDUAL_STD:
+        raise SyncError(f"the windows disagree (standard deviation {sd * 1e3:.0f} ms).")
+    return sd, float(residuals[agreeing].max()), int((~agreeing).sum())
 
 
-def _plan_c(
-    flow: np.ndarray, logs: _Logs, clock: ClockModel, windows: np.ndarray | None, osd: OsdLookup,
-    out: Callable[[str], None], trace: Callable[[object], None] | None, cycle: tuple[int, int],
-) -> ClockModel | None:
-    if windows is None:
-        out("    plan C did not apply: the straight clock has no usable window evidence.")
-        return None
+def _voltage_clock(
+    flow: np.ndarray, logs: _Logs, view: VoltageSample | None, out: Callable[[str], None],
+    trace: Callable[[object], None] | None, cycle: tuple[int, int],
+) -> tuple[ClockModel | None, bool]:
+    """Find the clock with the battery voltage. Return it, and whether its windows verify it without the motion."""
+    flights = logs.flights
+    if view is None or len(view.times) < MIN_WINDOW_READINGS:
+        out("    Voltage: not readable in the video.")
+        return None, False
+    if any(f.osd_volts is None for f in flights):
+        out("    Voltage: not in the logs.")
+        return None, False
 
-    start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+    log = _VoltageLog(flights)
+    clock, ratio = _voltage_search(log, view.times, view.volts)
+    windows = np.empty((0, 3))
+    reason = sd = None
     try:
-        candidate, sd_ms = _fit_osd_curve(clock, windows, start, end)
-    except SyncError as exc:
-        out(f"    plan C did not apply: {exc}")
-        return None
-
-    searches = [] if trace else None
-    reason = None
-    try:
-        osd_summary = _verify_osd(logs.flights, clock, candidate, start, end, osd, searches)
+        if ratio < MIN_VOLTAGE_RATIO:
+            raise SyncError(f"ambiguous. The best position scored only {ratio:.2f} times as high as the "
+                            f"runner-up (minimum {MIN_VOLTAGE_RATIO:g}).")
+        start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+        windows = _voltage_windows(log, flights, view.times, view.volts, clock)
+        sharp = windows[np.isfinite(windows[:, 2])].T
+        if sharp.shape[1] >= MIN_WINDOWS:
+            fitted = _fit_voltage_clock(clock, sharp, start, end)
+        elif end - start <= MAX_SHORT_OVERLAP_S:
+            fitted = _short_voltage_clock(log, view.times, view.volts, clock, start, end)
+        else:
+            raise SyncError(f"found {sharp.shape[1]} usable 10-second window(s), with {MIN_WINDOWS} required.")
+        middles = windows[:, :2].mean(axis=1)
+        windows[:, 2] -= fitted.to_fc(middles) - clock.to_fc(middles)
+        clock = fitted
+        if sharp.shape[1] >= MIN_WINDOWS:
+            judged = windows[~np.isnan(windows[:, 2])]
+            sd, worst, outliers = _check_voltage_windows(judged, end - start)
     except SyncError as exc:
         reason = str(exc)
-        out(f"    plan C did not apply: {exc}")
-    if searches is not None:
-        times = np.linspace(start, end, OSD_TRACE_SAMPLES)
-        trace(OsdTrace(
-            *cycle, windows.T.copy(), times, (candidate.to_fc(times) - clock.to_fc(times)) * 1000,
-            tuple(sorted(searches, key=lambda row: row.predicted)), MAX_OSD_ERROR_MS, float(flow[-1, 1]), reason,
-        ))
+    if trace is not None:
+        times = np.linspace(0, float(flow[-1, 1]), VOLTAGE_TRACE_SAMPLES)
+        trace(VoltageTrace(*cycle, view, times, log.at(clock.to_fc(times)), windows, ratio, MIN_VOLTAGE_RATIO,
+                           MAX_RESIDUAL, float(flow[-1, 1]), sd, reason))
     if reason is not None:
-        return None
-    out(f"    plan C: OSD-verified curved clock, offset {candidate.offset:+.3f} s, drift from "
-        f"{candidate.drift_at(start) * 1e3:+.2f} to {candidate.drift_at(end) * 1e3:+.2f} ms/s")
-    out(f"    {osd_summary}, motion SD {sd_ms:.1f} ms")
-    return candidate
+        out(f"    Voltage: {reason}")
+        return None, False
+    out(f"    Voltage: offset {clock.offset:+.3f} s, drift from "
+        f"{clock.drift_at(start) * 1e3:+.2f} to {clock.drift_at(end) * 1e3:+.2f} ms/s")
+    if sd is None:
+        out("    Too short to verify with the voltage alone")
+    else:
+        out(f"    {len(judged) - outliers} matching 10-second window(s)"
+            + (f" ({outliers} outlier(s) dropped)" if outliers else "")
+            + f", standard deviation {sd * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
+    return clock, sd is not None
 
 
 def find_clock(
     flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print,
-    trace: Callable[[object], None] | None = None, cycle: tuple[int, int] = (1, 1), osd: OsdLookup | None = None,
+    trace: Callable[[object], None] | None = None, cycle: tuple[int, int] = (1, 1),
+    voltage: VoltageSample | None = None,
 ) -> ClockModel:
-    """Find a clock for one power cycle, with an optional OSD check after both motion plans fail.
+    """Find a clock for one power cycle from the voltage and the motion.
 
     `trace` receives the sync_trace items of power cycle `cycle` (number, count) as they are computed.
     """
-    t0, t1, img = _image_rates(flow)
-    seed, ratio = _global_search(t0, t1, img, flights, trace, cycle)
-    out(f"    Global search: offset {seed.offset:+.2f} s, drift {seed.drift * 1e3:+.1f} ms/s, "
-        f"peak score {ratio:.2f}x the runner-up")
-    if ratio < MIN_PEAK_RATIO:
-        raise SyncError(
+    logs = _Logs(flights)
+    placed, verified = _voltage_clock(flow, logs, voltage, out, trace, cycle)
+    min_overlap = MIN_OVERLAP_S
+    if placed:
+        # The motion does not have to be certain on its own, so it can answer for a shorter flight. Half of its overlap
+        # leaves room for missing frames.
+        start, end = logs.overlap(placed, flow[0, 0], flow[-1, 1])
+        min_overlap = min(min_overlap, (end - start) / 2)
+    try:
+        t0, t1, img = _image_rates(flow)
+        seed, ratio = _global_search(t0, t1, img, flights, trace, cycle, min_overlap)
+        out(f"    Motion: offset {seed.offset:+.2f} s, drift {seed.drift * 1e3:+.1f} ms/s, "
+            f"peak score {ratio:.2f}x the runner-up")
+        ambiguous = ratio < MIN_PEAK_RATIO and SyncError(
             f"Ambiguous synchronization. The best alignment scored only {ratio:.2f} times as high as the runner-up "
             f"(minimum {MIN_PEAK_RATIO}). There may be too little movement in the flight.")
-
-    logs = _Logs(flights)
-    history = [] if trace else None
-    clock = _refine(logs, t0, t1, img, seed, history)
-    if trace and (window := _trace_window(logs, t0, t1, img, clock, history, cycle)):
-        trace(window)
+        if ambiguous and not placed:
+            raise ambiguous
+        history = [] if trace else None
+        clock = _refine(logs, t0, t1, img, seed, history)
+    except SyncError as exc:
+        if not verified:
+            raise
+        out(f"    {exc} The voltage alone gives the clock.")
+        return placed
     out(f"    Refined offset: {clock.offset:+.3f} s, drift: {clock.drift * 1e3:+.2f} ms/s")
 
-    plan = "A"
-    error, summary, windows = _verify(logs, flow, t0, t1, img, clock, trace, cycle, plan)
-    if error and (curved := _refine_curve(logs, t0, t1, img, clock)):
-        curved_plan = "B"
-        curve_error, curve_summary, _ = _verify(
-            logs, flow, t0, t1, img, curved, trace, cycle, curved_plan, MAX_CURVE_RESIDUAL_STD, MIN_CURVE_VERIFIED_SPAN)
-        if not curve_error:
-            out(f"    A constant drift does not fit. Curved clock: {curved.offset:+.3f} s, drift from "
-                f"{curved.drift_at(t0[0]) * 1e3:+.2f} to {curved.drift_at(t1[-1]) * 1e3:+.2f} ms/s")
-            clock, error, summary, plan = curved, None, curve_summary, curved_plan
-    if not error:
-        out(f"    plan {plan}: {summary.strip()}")
-        return clock
-
-    if osd is not None and (clock := _plan_c(flow, logs, clock, windows, osd, out, trace, cycle)):
-        return clock
-    raise error
+    verdict = error = None
+    if placed:
+        between = np.linspace(start, end, 100)
+        apart = float(np.median(clock.to_fc(between) - placed.to_fc(between)))
+        if abs(apart) <= MAX_DISAGREEMENT_S:
+            verdict = f"voltage and motion agree within {max(1, round(abs(apart) * 1e3))} ms"
+        elif verified and not ambiguous:
+            error = SyncError(f"The voltage and the motion disagree by {abs(apart):.1f} s. "
+                              "The video and blackbox logs do not appear to match.")
+        elif verified:
+            verdict = "voltage alone, the motion is not clear"
+        else:
+            error = ambiguous  # an unverified voltage that the motion does not confirm says nothing
+    if trace and (window := _trace_window(logs, t0, t1, img, clock, history, cycle)):
+        trace(replace(window, verdict=verdict))
+    if error:
+        raise error
+    if verdict:
+        out(f"    Clock found: {verdict}")
+        return placed
+    _verify(logs, flow, t0, t1, img, clock, out, trace, cycle)
+    out("    Clock found: motion alone")
+    return clock
 
 
 def synchronize(
-    flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver(), osd: OsdLookup | None = None,
+    flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver(),
+    voltage: VoltageSample | None = None,
 ) -> tuple[list[Flight], ClockModel]:
     """Return all armings on one timeline for both the overlay and chapters.
 
@@ -856,7 +922,7 @@ def synchronize(
     trace = observer.sync if observer.wants_sync else None
     if len(cycles) == 1:
         flights = cycles[0]
-        clock = find_clock(flow, flights, observer.message, trace, osd=osd)
+        clock = find_clock(flow, flights, observer.message, trace, voltage=voltage)
         start_note = "after" if clock.offset > 0 else "before"
         observer.message(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
             f"mean clock drift {clock.drift_at((flow[0, 0] + flow[-1, 1]) / 2) * 1e3:+.2f} ms/s")
@@ -880,7 +946,7 @@ def synchronize(
         observer.message(f"    {label} ({len(cycle)} arming(s))")
         try:
             clock = find_clock(flow, cycle, observer.message, held.append if trace and failure else trace,
-                               (i, len(cycles)), osd)
+                               (i, len(cycles)), voltage)
         except SyncError as exc:
             error = SyncError(f"{label}: {exc}")
             if not may_keep(cycle):

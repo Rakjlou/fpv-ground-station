@@ -23,19 +23,27 @@ from textual.widgets import Static
 
 from ..console import format_clock
 from ..overlay import FPS
-from ..sync_trace import FrameTimes, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from ..sync_trace import FrameTimes, RefineTrace, SearchTrace, VerifyTrace, VoltageTrace
 from .model import LogPrelude
 from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE
 
 AXES = ("ROLL", "PITCH", "YAW")
 # Keyed like TITLES: optical flow has no item.
-SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8, OsdTrace: 3.5}
-VERDICT_SCENES = (VerifyTrace, OsdTrace)
+SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8, VoltageTrace: 7}
+VERDICT_SCENES = (VerifyTrace, VoltageTrace)
 MIN_WIDTH, MIN_HEIGHT = 32, 7  # cells, below which the scope stays empty
 LOCK_SECONDS = 1               # hold the verdict at the end of a verification scene
 LANDING_HOLD_SECONDS = .24     # two repaint intervals between the last landing and the verdict
-OSD_PANEL_MIN_WIDTH = 68       # terminal cells needed for both the crop and a readable plot
-OSD_PANEL_MAX_WIDTH = 30       # terminal cells for the crop
+PANEL_MIN_WIDTH = 68           # terminal cells needed for both the pictures and a readable plot
+AXIS_LABEL_W = 6               # terminal cells, shared by the plots on one time axis
+VOLTAGE_ROWS = 3               # terminal rows of the voltage plot under the image motion
+VOLTAGE_MIN_HEIGHT = 9         # rows of the optical flow scene that leave room for that plot
+VOLTAGE_PANEL_MAX_WIDTH = 48   # terminal cells for the pictures beside the voltage plot
+VOLTAGE_PANEL_MIN_WIDTH = 18   # below this, the digits cannot be recognized
+VOLTAGE_STEPS = 60             # steps of the voltage scene
+VOLTAGE_SEARCH_PART = 1 / 3    # part of these steps that shows the search for the position
+CROP_ASPECT = 52 / 156 / 2     # terminal rows per cell of width for a picture of the text
+VOLTAGE_MARGIN = .02           # V, above and below the plotted voltages
 REFINE_HOLD = .20              # fraction of its scene during which the refined clock stays still
 SEARCH_SCAN_STEPS = 12         # steps of the scan line across one drift rate
 LIVE_FLOW_SECONDS = .25          # s between live repaints: more often slows the optical flow it shows
@@ -55,7 +63,7 @@ TITLES = {
     SearchTrace: ("GLOBAL SEARCH", "Trying every offset at {} drift rates"),
     RefineTrace: ("REFINE", "Sliding the video onto the gyro"),
     VerifyTrace: ("VERIFY", "Checking each 10-second window on its own"),
-    OsdTrace: ("OSD CHECK · plan C", "Matching STATS and ARMED screens to a curved clock"),
+    VoltageTrace: ("VOLTAGE", "Matching the voltage on screen to the log"),
 }
 DEEP_AMBER = "#5A3A00"
 OUTLIER = "#AC706B"
@@ -65,6 +73,7 @@ BRAILLE_BITS = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), np.uint8)
 BRAILLE = np.array([chr(0x2800 + dots) if dots else " " for dots in range(256)])
 GRAY_PALETTE = tuple(f"#{i:02x}{i:02x}{i:02x}" for i in range(0, 256, 8))
 FLOW_PALETTE = (*GRAY_PALETTE, DEEP_AMBER, MUTED, AMBER)
+AMBER_PIXEL = len(FLOW_PALETTE) - 1
 
 
 def palette(stops, positions, count):
@@ -180,12 +189,45 @@ def frame_pixels(sample, width, height):
     return image
 
 
+def draw_box(image, box):
+    """Outline a box, given as fractions of the picture, in palette indices."""
+    height, width = image.shape
+    left, top, right, bottom = box
+    x0, x1 = np.clip(np.rint(np.array((left, right)) * width), 0, width - 1).astype(int)
+    y0, y1 = np.clip(np.rint(np.array((top, bottom)) * height), 0, height - 1).astype(int)
+    image[[y0, y1], x0:x1 + 1] = image[y0:y1 + 1, [x0, x1]] = AMBER_PIXEL
+
+
+def corners(width, height):
+    """Mark the corners of a picture that is still to come."""
+    image = np.zeros((height, width), np.uint8)
+    arm = max(1, height // 4)
+    image[:, [0, -1]] = image[[0, -1]] = 1
+    image[arm:-arm] = image[:, arm:-arm] = 0
+    return image
+
+
+def voltage_span(t):
+    """Video times at the ends of the plot. Without a clock no logged voltage is known, so show the full video."""
+    logged = t.times[np.isfinite(t.volts)]
+    return (float(logged[0]), float(logged[-1])) if len(logged) else (0.0, t.video_end)
+
+
+def voltage_scale(*series):
+    """Lowest and highest voltage of a plot, with room above and below."""
+    values = np.concatenate(series)
+    values = values[np.isfinite(values)]
+    if not len(values):
+        return 0.0, 1.0
+    return float(values.min()) - VOLTAGE_MARGIN, float(values.max()) + VOLTAGE_MARGIN
+
+
 def legend(*labels):
     return Text("  ·  ", end="").join(Text(name, color, end="") for name, color in labels)
 
 
-def lock_banner(width, plan):
-    return Text(f"SYNC LOCK · plan {plan}".center(width), f"bold {GREEN} on #19362A", end="")
+def lock_banner(width, text):
+    return Text(text.center(width), f"bold {GREEN} on #19362A", end="")
 
 
 def moments(values, present):
@@ -206,7 +248,7 @@ def axis_rows(height):
     return np.diff(np.linspace(0, height, 4, dtype=int))
 
 
-def axis_plot(height, width, x, primary, *, label_w=6, other_x=None, secondary=None, correlation=None,
+def axis_plot(height, width, x, primary, *, label_w=AXIS_LABEL_W, other_x=None, secondary=None, correlation=None,
               span=None, color=AMBER, other=BLUE, overlap=OSD_WHITE, baseline=False):
     """Draw the three gyro axes, with an optional secondary curve and zero line."""
     rows = []
@@ -341,14 +383,19 @@ class SyncScope(Static):
             seconds = SCENE_SECONDS[type(item)]
             lock_at = seconds - LOCK_SECONDS
             reveal = min(1, p * seconds / (lock_at - LANDING_HOLD_SECONDS))
-            count = len(item.searches) if isinstance(item, OsdTrace) else len(item.windows)
-            landed = int(reveal * count)
+            landed = int(reveal * len(item.windows))
+            if voltage := isinstance(item, VoltageTrace):
+                # Each window lands when the plot passes its end.
+                step = int(reveal * VOLTAGE_STEPS)
+                start, end = voltage_span(item)
+                until = start + step / VOLTAGE_STEPS * (end - start) if step < VOLTAGE_STEPS else np.inf
+                landed = int(np.count_nonzero(item.windows[:, 1] <= until))
             verdict = p * seconds >= lock_at
-            lock = verdict and item.reason is None and not error
+            lock = verdict and item.reason is None and item.sd is not None and not error
             failure_reason = (item.reason or error) if verdict else ""
             flash_from = min(landed, self.landed) if animation and not verdict else landed
             self.landed = landed
-            position = landed, flash_from, lock
+            position = (step, landed, flash_from, lock) if voltage else (landed, flash_from, lock)
         key = width, height, id(item), position, note, failure_reason
         if key == self.last:
             return
@@ -359,10 +406,6 @@ class SyncScope(Static):
             caption = caption.format(min(item.latest.index + 1, item.latest.count), item.latest.count)
         elif isinstance(item, SearchTrace):
             caption = caption.format(len(item.drifts))
-        elif isinstance(item, VerifyTrace):
-            name += f" · plan {item.plan}"
-            if item.plan == "B":
-                name += " · curved clock"
         title = Text(name, "bold", end="")
         if getattr(item, "cycles", 1) > 1:
             title.append(f"  ·  Power cycle {item.cycle}/{item.cycles}", AMBER)
@@ -389,8 +432,10 @@ class SyncScope(Static):
             body = self.search(item, width, height - 1, *position)
         elif isinstance(item, RefineTrace):
             body = self.refine(item, width, height - 2, position / 100)
-        elif isinstance(item, OsdTrace):
-            body = self.osd_check(item, width, height - 1, *position)
+            if item.verdict and not error and position >= round((1 - REFINE_HOLD) * 100):
+                body[0] = lock_banner(width, f"SYNC LOCK · {item.verdict}")
+        elif isinstance(item, VoltageTrace):
+            body = self.voltage(item, width, height - 1, *position)
         else:
             body = self.verify(item, width, height - 1, *position)
         # The plots already use terminal coordinates. Give Textual rows directly to skip text layout.
@@ -507,8 +552,11 @@ class SyncScope(Static):
         # Up to the sampled pair, whose motion is missing when it had none.
         end = np.searchsorted(times, sample.times[-1:].max(initial=sample.time), side="right")
         stride = max(1, -(-end // CURVE_POINTS))
-        curves = axis_plot(height, width - image_w - 2, times[:end:stride] / max(sample.time, 1e-9),
+        voltage_h = VOLTAGE_ROWS if sample.voltage is not None and height >= VOLTAGE_MIN_HEIGHT else 0
+        curves = axis_plot(height - voltage_h, width - image_w - 2, times[:end:stride] / max(sample.time, 1e-9),
                            normalise(self.trace.rates[:, :end:stride]))
+        if voltage_h:
+            curves += self.voltage_strip(sample, width - image_w - 2, voltage_h)
         top = (height - image_h) // 2
         style = Style.null()
         blank = [Segment(" " * image_w, style)]
@@ -519,6 +567,19 @@ class SyncScope(Static):
              *Segment.apply_style(curve.render(console), console.get_style(curve.style))]
             for row, curve in zip(image, curves)
         )]
+
+    def voltage_strip(self, sample, width, height):
+        """Plot the voltages read so far on the OSD, under the motion and on the same time axis."""
+        count = np.searchsorted(self.trace.volt_times, sample.time, side="right")
+        times, volts = self.trace.volt_times[:count], self.trace.volts[:count]
+        low, high = voltage_scale(volts)
+        columns, rows = (width - AXIS_LABEL_W) * 2, height * 4
+        dots = np.zeros((rows, columns), bool)
+        dots[np.rint((high - volts) / (high - low) * (rows - 1)).astype(int),
+             np.rint(times / max(sample.time, 1e-9) * (columns - 1)).astype(int)] = True
+        labels = ["VOLT", f"{volts[-1]:.2f}v" if count else "—", *[""] * height]
+        return [Text(f"{label:<{AXIS_LABEL_W}}", "bold" if i == 0 else MUTED, end="").append_text(row)
+                for i, (label, row) in enumerate(zip(labels, braille(dots, color=BLUE)))]
 
     def search(self, t, width, height, scored, edge, done):
         drifts, edges = t.drifts, t.edges
@@ -608,7 +669,7 @@ class SyncScope(Static):
     def shift_scores(self, t):
         """The verification's scores around the clock for the window shown in the refinement, if it got there."""
         for _, item in self.trace.later:
-            if isinstance(item, VerifyTrace) and item.plan == "A" and item.cycle == t.cycle and len(item.windows):
+            if isinstance(item, VerifyTrace) and item.cycle == t.cycle and len(item.windows):
                 i = int(np.argmin(np.abs(item.windows[:, 0] - t.start)))
                 if np.isfinite(item.scores[i]).any():
                     return item.shifts, item.scores[i]
@@ -683,7 +744,7 @@ class SyncScope(Static):
         if label_w < len(no_peak):
             header.append("  ·  ╵ " + no_peak, MUTED)
         if lock:
-            header = lock_banner(width, t.plan)
+            header = lock_banner(width, "SYNC LOCK · motion alone")
         w, h = width - label_w, height - 3
 
         def residual_y(ms):
@@ -728,93 +789,118 @@ class SyncScope(Static):
         rows.append(Text(summary, end=""))
         return rows
 
-    def osd_check(self, t, width, height, landed, flash_from, lock):
-        searches = t.searches
-        shown = searches[:landed]
-        panel_w = min(OSD_PANEL_MAX_WIDTH, width // 4) if width >= OSD_PANEL_MIN_WIDTH else 0
+    def voltage(self, t, width, height, step, landed, flash_from, lock):
+        """Lay the voltages read in the picture over the logged voltage, with the verdict of each window below.
+
+        The pictures on the side follow the plot: the video at that time, then the text read in it.
+        """
+        view, windows = t.view, t.windows
+        reveal = step / VOLTAGE_STEPS
+        start, end = voltage_span(t)
+        until = start + reveal * (end - start) if reveal < 1 else np.inf
+        panel_w = self.voltage_panel_width(width, height - 3) if width >= PANEL_MIN_WIDTH else 0
         gap = 2 if panel_w else 0
         label_w = 8
         w, h = width - panel_w - gap - label_w, height - 4
-        header = legend(("◆ STATS", AMBER), ("▲ ARMED", AMBER), ("╵ no screen found", MUTED))
         if lock:
-            header = lock_banner(width, "C")
-        elif len(header) > width:
-            header = Text("◆ STATS ▲ ARMED ", AMBER, end="").append("╵no screen found", MUTED)
+            header = lock_banner(width, "VOLTAGE LOCK")
+        else:
+            names = ("Read on screen", AMBER), ("Logged", BLUE), ("Overlap", OSD_WHITE), ("× outlier", OUTLIER)
+            header = legend(*names)
+            if len(header) > width:
+                header = legend(*names[:2])
 
-        starts, ends, shifts = t.windows.T
-        motion_ms = shifts * 1000
-        times = np.array([search.predicted for search in searches])
-        errors = np.array([search.error_ms for search in searches])
-        edges_ms = np.interp(times, t.times, t.correction_ms) + errors
-        measured = np.isfinite(errors)
-        # Fix the scale for the whole replay so later edges do not move earlier ones.
-        span = max(np.abs(t.correction_ms).max() + t.tolerance_ms, np.abs(motion_ms).max(initial=0),
-                   np.abs(edges_ms[measured]).max(initial=0))
+        logged = t.volts[np.isfinite(t.volts)]
+        low, high = voltage_scale(logged if len(logged) else view.volts)
 
         def x(times):
-            return np.rint(np.clip(times / t.video_end, 0, 1) * (w * 2 - 1)).astype(int)
+            return (times - start) / max(end - start, 1e-9) * (w * 2 - 1)
 
-        def y(ms):
-            return np.rint(np.clip((span - ms) / (2 * span), 0, 1) * (h * 4 - 1)).astype(int)
+        def y(volts):
+            return (high - volts) / (high - low) * (h * 4 - 1)
 
-        curve = raster(x(t.times), y(t.correction_ms), w * 2, h * 4)
-        motion = np.zeros_like(curve)
-        motion[y(motion_ms), x((starts + ends) / 2)] = True
-        # Keep motion dots and the fitted line visible when they fall in the same braille cell.
-        motion_cells = bits(motion)
-        cells = BRAILLE[bits(curve) | motion_cells].tolist() + [[" "] * w]
-        column_times = np.linspace(0, t.video_end, w)
-        center = np.interp(column_times, t.times, t.correction_ms)
-        upper = y(center + t.tolerance_ms) // 4
-        lower = y(center - t.tolerance_ms) // 4
-        in_overlap = (column_times >= t.times[0]) & (column_times <= t.times[-1])
-        row_numbers = np.arange(h + 1)[:, None]
-        backgrounds = np.where(in_overlap & (row_numbers >= upper) & (row_numbers <= lower), TOLERANCE_BG, SURFACE)
-        foregrounds = np.where(np.pad(motion_cells, ((0, 1), (0, 0))), MUTED, BLUE)
-        colors = [[half_style(fg, bg) for fg, bg in zip(foreground, background)]
-                  for foreground, background in zip(foregrounds, backgrounds)]
-        for i, col in enumerate(x(times[:landed]) // 2):
-            search = shown[i]
-            row = y(edges_ms[i]) // 4 if measured[i] else h
-            mark = ("◆" if search.kind == "STATS" else "▲") if measured[i] else "╵"
-            color = MUTED
-            if measured[i]:
-                color = OSD_WHITE if i >= flash_from else AMBER if abs(errors[i]) <= t.tolerance_ms else RED
-            cells[row][col] = mark
-            colors[row][col] = half_style(color, backgrounds[row, col])
+        shown = ((view.times >= start) & (view.times <= min(end, until)) & (view.volts >= low) & (view.volts <= high))
+        readings = np.zeros((h * 4, w * 2), bool)
+        readings[np.rint(y(view.volts[shown])).astype(int), np.rint(x(view.times[shown])).astype(int)] = True
+        inside = (t.times >= start) & (t.times <= end)
+        plot = braille(readings, raster(x(t.times[inside]), y(t.volts[inside]), w * 2, h * 4))
 
-        thumbs = [Text(" " * panel_w, end="") for _ in range(h + 1)]
-        latest = next((search for search in reversed(shown) if np.isfinite(search.error_ms)), None)
-        if panel_w and latest is not None and latest.thumbnail is not None:
-            source_h, source_w = latest.thumbnail.shape
-            aspect = 2 * source_w / source_h
-            image_w = min(panel_w, round(h * aspect))
-            image_h = min(h, max(1, round(image_w / aspect)))
-            pixels = gray_pixels(latest.thumbnail, image_w, image_h).astype(np.uint8)
-            top = (h - image_h) // 2
-            padding = Text(" " * (panel_w - image_w), end="")
-            for i, row in enumerate(half_rows(pixels, GRAY_PALETTE), top):
-                thumbs[i] = row.append_text(padding)
-            thumbs[h] = Text(latest.kind.ljust(panel_w), MUTED, end="")
+        marks, colors = [" "] * w, [MUTED] * w
+        for i, (begin, stop, residual) in enumerate(windows[:landed]):
+            column = int(np.clip(x((begin + stop) / 2) // 2, 0, w - 1))
+            if np.isnan(residual):
+                if marks[column] == " ":
+                    marks[column] = "╵"
+            elif marks[column] != "×":  # an outlier stays visible under a neighbor that agrees
+                agrees = abs(residual) <= t.limit
+                marks[column] = "●" if agrees else "×"
+                colors[column] = OSD_WHITE if i >= flash_from else AMBER if agrees else OUTLIER
 
-        labels = {int(y(0) // 4): "0", 0: f"+{span:.0f} ms"}
-        if h > 1:
-            labels[h - 1] = f"−{span:.0f} ms"
+        labels = {0: f"{high:.2f} v", h - 1: f"{low:.2f} v", h: "10 s"}
+        side = self.voltage_pictures(view, min(until, end), reveal, panel_w, h + 1)
         rows = [header]
-        for i, (row, ink, thumb) in enumerate(zip(cells, colors, thumbs)):
-            label = f"{labels.get(i, ''):>{label_w - 1}} "
-            rows.append(thumb.append(" " * gap).append(label, MUTED).append_text(styled(row, ink)))
-        ticks = "0:00" + format_clock(round(t.video_end)).rjust(w - len("0:00"))
-        rows.append(Text(" " * (panel_w + gap + label_w) + ticks, MUTED, end=""))
-        if landed < len(searches):
-            summary = f"{landed} / {len(searches)} searches"
-        else:
-            stats = sum(found and search.kind == "STATS" for search, found in zip(searches, measured))
-            armed = sum(found and search.kind == "ARMED" for search, found in zip(searches, measured))
-            worst = f"{np.abs(errors[measured]).max():.1f} ms" if measured.any() else "—"
-            summary = f"{stats} STATS · {armed} ARMED · worst {worst}"
+        for i, (row, picture) in enumerate(zip((*plot, styled(marks, colors)), side)):
+            rows.append(picture.append(" " * gap).append(f"{labels.get(i, ''):>{label_w - 1}} ", MUTED).append_text(row))
+        first, last = (format_clock(round(time)) for time in (start, end))
+        rows.append(Text(" " * (panel_w + gap + label_w) + first + last.rjust(w - len(first)), MUTED, end=""))
+        summary = f"{np.count_nonzero(view.times <= until)} frames read"
+        if reveal < 1:
+            summary += f" · {landed} / {len(windows)} windows checked"
+        elif t.sd is not None:
+            summary += f" · {np.count_nonzero(np.abs(windows[:, 2]) <= t.limit)} windows agree · sd {t.sd * 1000:.1f} ms"
+        elif t.reason is None:
+            summary += " · too short to be certain alone, the motion must confirm"
         rows.append(Text(summary, end=""))
         return rows
+
+    def voltage_panel_width(self, width, rows):
+        """Cells for the pictures on the side. Both fit above each other, or they take turns on a low terminal."""
+        both = int((rows - 3) / (self.video_aspect() + CROP_ASPECT))  # with a gap, a label and the rounding
+        width = min(VOLTAGE_PANEL_MAX_WIDTH, width // 3)
+        return min(width, both) if both >= VOLTAGE_PANEL_MIN_WIDTH else min(width, int((rows - 1) / self.video_aspect()))
+
+    def video_aspect(self):
+        """Terminal rows per cell of width for a picture of the video."""
+        source_h, source_w = self.trace.samples[0].frame.shape if self.trace.samples else (3, 4)
+        return source_h / source_w / 2
+
+    def voltage_pictures(self, view, until, reveal, width, height):
+        """Search the text in the picture of the video, then follow what is read there."""
+        if not width:
+            return [Text("", end="") for _ in range(height)]
+        found = reveal >= VOLTAGE_SEARCH_PART
+        crop_h = max(1, round(width * CROP_ASPECT))
+        video_h = max(1, round(width * self.video_aspect()))
+        both = video_h + crop_h + 2 <= height
+        rows = []
+        if self.trace.samples and (both or not found):
+            sample = min(self.trace.samples, key=lambda sample: abs(sample.time - until))
+            pixels = gray_pixels(sample.frame, width, video_h).astype(np.uint8)
+            box = view.box
+            if not found:
+                # The places that looked most like the text, then the text itself.
+                turn = int(reveal / VOLTAGE_SEARCH_PART * (len(view.tried) + 1))
+                if turn < len(view.tried):
+                    left, top = view.tried[turn]
+                    box = left, top, left + view.box[2] - view.box[0], top + view.box[3] - view.box[1]
+            draw_box(pixels, box)
+            rows = half_rows(pixels, FLOW_PALETTE)
+            if both:
+                rows.append(Text(" " * width, end=""))
+        if both or found:
+            read = [crop for crop in view.crops if crop.time <= until] or view.crops[:1]
+            if found and read:
+                crop = read[-1]
+                # Average blocks of 3×3 pixels, or most of the thin strokes would fall between the terminal pixels.
+                source_h, source_w = (size // 3 * 3 for size in crop.image.shape)
+                blocks = crop.image[:source_h, :source_w].reshape(source_h // 3, 3, source_w // 3, 3)
+                rows += half_rows(gray_pixels(blocks.mean(axis=(1, 3)), width, crop_h).astype(np.uint8), GRAY_PALETTE)
+                label = f"{crop.volts:.2f}v at {format_clock(round(crop.time))}", AMBER
+            else:
+                rows += half_rows(corners(width, crop_h * 2), (SURFACE, MUTED))
+                label = "Searching", MUTED
+            rows.append(Text(label[0][:width].ljust(width), label[1], end=""))
+        return rows[:height] + [Text(" " * width, end="") for _ in range(height - len(rows))]
 
 
 class SyncReplay(ModalScreen[None]):
@@ -844,7 +930,15 @@ class SyncReplay(ModalScreen[None]):
         self.call_after_refresh(self.paint)
 
     def scenes(self):
-        return [None] * bool(self.trace.samples) + [item for _, item in self.trace.later]
+        """All scenes, with optical flow (None) next to the motion scenes that use it.
+
+        Live, optical flow comes first, because the same pass over the video also reads the voltage.
+        """
+        scenes = [item for _, item in self.trace.later]
+        if self.trace.samples:
+            # Without a motion scene, the voltage scene stays last because it holds the verdict.
+            scenes.insert(len(scenes) > 1 and isinstance(scenes[0], VoltageTrace), None)
+        return scenes
 
     def tick(self):
         now = self.app.station.clock()
