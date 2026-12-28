@@ -1,7 +1,7 @@
 """Exercise the station against a temporary library and replace device and YouTube boundaries."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from threading import Event
 
@@ -865,6 +865,25 @@ def test_pilot_shows_where_and_what_the_voltage_reads(rig, size, accepted):
                 assert reason in final and "×" in final
 
     asyncio.run(drive())
+
+
+def test_replay_puts_optical_flow_between_the_voltage_and_the_motion_search():
+    from fpv_ground_station.sync_trace import SearchTrace, VoltageTrace
+    from fpv_ground_station.tui.model import Recording, Status
+    from fpv_ground_station.tui.scope import SyncReplay
+
+    voltage = VoltageTrace(1, 1, None, None, None, None, 9., 2., .05, 60., .012, None)
+    search = SearchTrace(1, 1, *[None] * (len(fields(SearchTrace)) - 2))
+
+    def order(*later):
+        record = Recording("PICT1.AVI", Status.RENDERED)
+        record.trace.samples = [object()]
+        record.trace.later = [(0, item) for item in later]
+        return SyncReplay(record).scenes()
+
+    assert order(voltage, search, voltage) == [voltage, None, search, voltage]
+    assert order(search) == [None, search]
+    assert order(voltage) == [None, voltage]  # the verdict stays last
 
 
 def test_only_the_latest_traces_stay_in_memory(rig):

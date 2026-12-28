@@ -186,8 +186,6 @@ def frame_pixels(sample, width, height):
             cols, rows = np.rint(np.linspace(a, b, length, endpoint=False)).astype(int).T
             image[rows, cols] = colors
     image[end[:, 1], end[:, 0]] = colors + np.where(inlier[order], 2, 1)
-    if sample.voltage is not None:
-        draw_box(image, sample.voltage.box)
     return image
 
 
@@ -932,7 +930,15 @@ class SyncReplay(ModalScreen[None]):
         self.call_after_refresh(self.paint)
 
     def scenes(self):
-        return [None] * bool(self.trace.samples) + [item for _, item in self.trace.later]
+        """All scenes, with optical flow (None) next to the motion scenes that use it.
+
+        Live, optical flow comes first, because the same pass over the video also reads the voltage.
+        """
+        scenes = [item for _, item in self.trace.later]
+        if self.trace.samples:
+            # Without a motion scene, the voltage scene stays last because it holds the verdict.
+            scenes.insert(len(scenes) > 1 and isinstance(scenes[0], VoltageTrace), None)
+        return scenes
 
     def tick(self):
         now = self.app.station.clock()
