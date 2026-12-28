@@ -1,6 +1,7 @@
 [project]
 name = "fpv-ground-station"
 version = "0.1.0"
+description = "FPV DVR to YouTube: drone import, Betaflight blackbox telemetry overlay, music and playlist upload."
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
