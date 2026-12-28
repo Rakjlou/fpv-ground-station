@@ -1,5 +1,6 @@
 import asyncio
 import sys
+import time
 from pathlib import Path
 from queue import SimpleQueue
 from types import SimpleNamespace
@@ -110,8 +111,6 @@ def test_render_loop_offers_every_written_frame():
     offered = []
 
     class Observer(JobObserver):
-        wants_preview = True
-
         def preview(self, ffmpeg, source, seconds, frames=None):
             offered.append((ffmpeg, source, seconds))
 
@@ -172,10 +171,12 @@ def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
     from fpv_ground_station.render import _run_copy
 
     class Preview(JobObserver):
-        wants_preview = True
-
         def __init__(self):
             self.times = []
+            self.reports = []
+
+        def progress(self, done, total):
+            self.reports.append((done, total))
 
         def preview(self, binary, source, seconds, frames=None):
             assert binary == ffmpeg
@@ -187,4 +188,24 @@ def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
     command = [str(ffmpeg), "-nostdin", "-re", "-i", str(sample_video), "-t", "1.5",
                "-an", "-c:v", "copy", "-f", "null", "-"]
     _run_copy(command, sample_video, 1.5, observer)
-    assert observer.times[0] == 0 and observer.times[-1] > 0
+    assert observer.times[0] == 0
+    assert observer.times[1:] == [done / 1_000_000 for done, _ in observer.reports]
+    assert {total for _, total in observer.reports} == {1_500_000}
+    # The source plays in real time, so a report must arrive before the last one.
+    assert len(observer.reports) > 1
+
+
+def test_stream_copy_cancellation_stops_ffmpeg(ffmpeg_binaries, sample_video):
+    from fpv_ground_station.render import _run_copy
+
+    class StopOnProgress(JobObserver):
+        def progress(self, done, total):
+            raise RuntimeError("Cancelled")
+
+    ffmpeg, _ = ffmpeg_binaries
+    command = [str(ffmpeg), "-nostdin", "-re", "-stream_loop", "-1", "-i", str(sample_video), "-t", "60",
+               "-an", "-c:v", "copy", "-f", "null", "-"]
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="Cancelled"):
+        _run_copy(command, sample_video, 60, StopOnProgress())
+    assert time.monotonic() - start < 30

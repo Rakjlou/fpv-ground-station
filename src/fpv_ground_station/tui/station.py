@@ -1492,7 +1492,7 @@ class StationObserver(JobObserver):
 
     def __init__(self, station, job, record=None):
         self.station, self.job, self.record = station, job, record
-        self.wants_sync = self.wants_preview = record is not None
+        self.wants_sync = record is not None
         self._preview_at = float("-inf")
         self._sampler = None
 
