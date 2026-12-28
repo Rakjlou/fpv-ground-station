@@ -22,6 +22,11 @@ TITLE_LINE_CHARS = 10
 TITLE_MAX_LINES = 2
 
 
+# Starting without the old uploads would publish them again.
+MIGRATION_NEEDED = ("The saved uploads use the old state file. Run `uv run python scripts/migrate_to_flights.py` "
+                    "to move them to flight records.")
+
+
 class ConfigError(FpvError):
     """Configuration or template error."""
 
@@ -35,7 +40,7 @@ class Config:
     output_dir: Path = Path("output")
     done_dir: Path = Path("done")
     archive_dir: Path = Path("archive")  # recordings set aside without publishing
-    state_file: Path = Path("state.json")
+    flights_dir: Path = Path("flights")  # one record per flight
 
     start_index: int = 25  # First flight number when the playlist and local state have no numbered videos.
     title_template: str = "Air75II - Flight #{n}"
@@ -188,7 +193,11 @@ def _read_config(path: Path) -> str:
 
 
 def load_config(path: Path) -> Config:
-    return _load_yaml(path, _read_config(path))
+    text = _read_config(path)
+    # Remove this check together with the migration script. A configuration without the old key used state.json.
+    if re.search(r"(?m)^state_file[ \t]*:", text) or (path.parent / "state.json").exists():
+        raise ConfigError(MIGRATION_NEEDED)
+    return _load_yaml(path, text)
 
 
 _LINE_BREAK = r"\r\n|[\r\n\x85\u2028\u2029]"

@@ -12,8 +12,7 @@ from PIL import Image
 from fpv_ground_station import cli, importer, link, msp, pipeline, youtube
 from fpv_ground_station.config import load_config
 from fpv_ground_station.errors import FpvError
-from fpv_ground_station.render_sidecar import RenderTrack, save_sidecar
-from fpv_ground_station.state import State, VideoRecord, save_state
+from fpv_ground_station.state import RenderTrack, SavedRender, State, Upload, logs_digest, render_settings
 from fpv_ground_station.sync import SyncError
 from fpv_ground_station.tui.app import import_caption
 from fpv_ground_station.tui.station import Station
@@ -129,7 +128,7 @@ class Rig:
             status(importer.Device.DRONE, importer.Phase.SAFE)
         return importer.ImportResult(folder, dump is not None and len(clips) > 1)
 
-    def render(self, cfg, item, digest, *, observer, thumbnail_index=None, **options):
+    def render(self, cfg, item, digest, *, state, observer, thumbnail_index=None, **options):
         self.renders.append((cfg, item))
         observer.stage("FRAMES" if item.logs else "COPY")
         if item.logs:
@@ -138,15 +137,16 @@ class Rig:
         output = pipeline.render_path(cfg, item.output_name)
         output.parent.mkdir(exist_ok=True)
         output.write_bytes(b"verified MOV")
-        sidecar = save_sidecar(output, cfg, digest, tracks=[RenderTrack("stub", "Test Track", "Test Artist")],
-                               audio_cursor=0, chapters="", output_duration=75, timeline=None)
+        saved = SavedRender(logs_digest(item.logs), [RenderTrack("stub", "Test Track", "Test Artist")], "", 75, None,
+                            output.stat().st_size, render_settings(cfg))
+        state.update(digest, source=item.relative, render=saved)
         if thumbnail_index is not None:
             observer.stage("THUMBNAIL")
-            self.thumbnail(cfg, item, output, thumbnail_index, sidecar, None)
-        return sidecar
+            self.thumbnail(cfg, item, output, thumbnail_index, saved, None)
+        return saved
 
     @staticmethod
-    def thumbnail(cfg, source, rendered, index, sidecar, binaries):
+    def thumbnail(cfg, source, rendered, index, saved, binaries):
         Image.new("RGB", (16, 9), "#608858").save(pipeline.thumbnail_path(rendered))
 
     def connect(self, cfg, *, interactive=False):
@@ -165,30 +165,29 @@ class Rig:
         assert playlist == "flights"
         return self.titles
 
-    def publish(self, cfg, item, digest, *, state, state_path, privacy, preview, sidecar, observer, **kw):
-        if record := state.videos.get(digest):
+    def publish(self, cfg, item, digest, *, state, privacy, preview, observer, **kw):
+        if record := state.uploads.get(digest):
             self.resumes.append(record.pending)
         else:
-            index = pipeline.preview_publish(cfg, sidecar, self.titles, state).index
+            index = pipeline.preview_publish(cfg, state.flights[digest].render, self.titles, state).index
             if index != preview.index:
                 raise pipeline.StalePublishPreview(f"Flight number changed from {preview.index} to {index}.")
             observer.stage("UPLOAD")
             self.uploads.append((privacy, preview))
             observer.progress(12, 12)
-            record = VideoRecord(item.relative, index, preview.title, "uploaded", None, [], "")
-            state.videos[digest] = record
-            save_state(state_path, state)
+            record = Upload(index, preview.title, "uploaded", None, [], "")
+            state.update(digest, upload=record)
         observer.stage("THUMBNAIL")
         record.thumbnail_set = True
         observer.stage("PLAYLIST")
         record.playlist_item_id = "entry"
-        save_state(state_path, state)
+        state.update(digest, upload=record)
         item.video.unlink()
         if item.folder and item.logs:
             for log in item.logs:
                 log.unlink()
             item.folder.rmdir()
-        for suffix in (".mov", ".jpg", ".json"):
+        for suffix in (".mov", ".jpg"):
             pipeline.render_path(cfg, item.output_name).with_suffix(suffix).unlink(missing_ok=True)
         return record
 
@@ -445,7 +444,7 @@ def test_archive_failed_render_keeps_card_video_known(rig, monkeypatch):
 def test_archive_refuses_saved_uploads(rig):
     r = rig.rendered()
     s = rig.station
-    r.record = VideoRecord(r.source.relative, 25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")
+    r.upload = Upload(25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")
     assert not s.can_archive(r)
 
 
@@ -453,10 +452,9 @@ def test_resume_after_restart_without_second_upload(rig, monkeypatch):
     r = rig.rendered()
     s = rig.station
 
-    def fail(cfg, item, digest, *, state, state_path, preview, **kwargs):
+    def fail(cfg, item, digest, *, state, preview, **kwargs):
         rig.uploads.append(("public", preview))
-        state.videos[digest] = VideoRecord(item.relative, preview.index, preview.title, "uploaded", None, [], "")
-        save_state(state_path, state)
+        state.update(digest, upload=Upload(preview.index, preview.title, "uploaded", None, [], ""))
         raise FpvError("Thumbnail rejected.")
 
     monkeypatch.setattr(pipeline, "publish_source", fail)
@@ -1014,9 +1012,9 @@ def test_trace_thins_pictures_and_keeps_all_motion():
 
 
 def test_old_uploads_without_a_thumbnail_are_published(rig):
-    records = {"old": VideoRecord("old/PICT1.AVI", 25, "Flight #25", "a", "entry", [], ""),
-               "cut": VideoRecord("cut/PICT1.AVI", 26, "Flight #26", "b", None, [], "")}
-    save_state(rig.cfg.state_file, State(audio_cursor=0, videos=records))
+    state = State(rig.cfg.flights_dir)
+    state.update("a" * 64, source="old/PICT1.AVI", upload=Upload(25, "Flight #25", "a", "entry", [], ""))
+    state.update("b" * 64, source="cut/PICT1.AVI", upload=Upload(26, "Flight #26", "b", None, [], ""))
     rig.station.start()
     rig.pump()
     assert {r.name: r.status for r in rig.station.recordings} == {
@@ -1815,3 +1813,24 @@ def test_pilot_archive_key_asks_before_moving(rig, monkeypatch):
             assert not folder.exists() and (rig.cfg.archive_dir / folder.name).is_dir()
 
     asyncio.run(drive())
+
+
+@pytest.mark.parametrize("synced", [False, True])
+def test_render_with_the_saved_clock_keeps_the_sync_replay(rig, monkeypatch, synced):
+    from fpv_ground_station.sync_trace import LogProgress
+
+    r = rig.rendered()
+    r.trace.add(object(), 0)
+    replay, render = r.trace, rig.render
+
+    def render_source(*args, observer, **options):
+        observer.sync(LogProgress(1, 1, "blackbox.bbl", None, 60))
+        if synced:
+            observer.sync(object())
+        return render(*args, observer=observer, **options)
+
+    monkeypatch.setattr(pipeline, "render_source", render_source)
+    rig.station.start_render([r])
+    rig.pump()
+    assert r.status == "Rendered" and r.trace.has_replay
+    assert (r.trace is replay) is not synced

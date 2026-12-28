@@ -193,7 +193,7 @@ YouTube requires 3 chapters or more. With fewer, the tool adds no chapters.
 ## Flight numbers and playlist
 
 The video title comes from `title_template`, for example `Air75II - Flight #{n}`.
-Before each upload, the tool reads the titles in the playlist and in the local state file. It uses the highest number plus 1.
+Before each upload, the tool reads the titles in the playlist and in the flight records. It uses the highest number plus 1.
 Thus two computers that publish to the same playlist share the same numbers.
 **Render only** does not read the playlist, so its numbers are provisional.
 
@@ -212,14 +212,30 @@ YouTube can require a [verified channel](https://www.youtube.com/verify) for cus
 
 ## Resume after an interruption
 
-After a render passes its checks, the tool saves a JSON file next to the MOV in `output/`. Keep both files to reuse the render. `publish` uploads ready renders. `run` reuses ready renders and renders the other sources. If the source or render settings change, run `render` again or use `run`.
+The tool keeps one record for each flight in `flights/`: the result of the sync, the last render, and the upload steps.
+The name of the record is the SHA-256 hash of the video, so you can rename or move the folder of a flight.
+Keep `flights/`: without it, the tool can upload a video again.
+
+The tool saves the sync before it draws the panels. If you change the panel style or the idle trimming, the new render does not analyze the video again. It analyzes the video again if the blackbox logs change, or with `render --force`.
+
+After a render passes its checks, the tool adds it to the record. Keep the MOV in `output/` to reuse the render. `publish` uploads ready renders. `run` reuses ready renders and renders the other sources. If the source or render settings change, run `render` again or use `run`.
 
 The terminal shows an upload progress bar with bytes sent, transfer speed, and estimated time remaining. Redirected output shows percentage updates.
 
 The tool makes a new thumbnail from the source with the final flight number before each upload.
-The state file (`state.json`) records each source by its SHA-256 hash.
-If an upload fails before the tool saves it in the state file, use `publish` or `run` to retry with the same render. If YouTube received the file before the interruption, the retry can upload a duplicate.
-After the tool saves the upload, `publish` and `run` finish any pending thumbnail upload, playlist addition, or move to `done/`. The tool then deletes the MOV, JPEG, and JSON files from `output/`.
+If an upload fails before the tool saves it in the record, use `publish` or `run` to retry with the same render. If YouTube received the file before the interruption, the retry can upload a duplicate.
+After the tool saves the upload, `publish` and `run` finish any pending thumbnail upload, playlist addition, or move to `done/`. The tool then deletes the MOV and JPEG files from `output/`.
+
+### Move from the old state file
+
+Older versions used `state.json` and a JSON file for each render. The tool does not start while it finds them in use.
+Close the ground station and run this command one time on each computer:
+
+```sh
+uv run python scripts/migrate_to_flights.py
+```
+
+The script does not move, change or delete videos, logs or rendered files. It puts the replaced files in `migration-backup/`.
 
 ## Configuration
 
@@ -274,14 +290,14 @@ You can also run the commands below in a terminal with `uv run fpv-ground-statio
 Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--state FILE` (on `render`, `publish`, and `run`) selects a different state file. Use it for tests.
-- `--force` (on `render`) renders the sources again and selects the soundtrack again.
+- `--flights DIR` (on `render`, `publish`, `run`, and `archive`) selects a different folder for the flight records. Use it for tests.
+- `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
 - `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
 - `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
 - `--port` and `--sd` (on `import`) set the drone serial port and the SD card folder. Examples: `--port COM4 --sd F:\` on Windows, `--port /dev/cu.usbmodem1 --sd /Volumes/DVR` on macOS.
 - `--debug` shows the full error traceback.
 
-Git ignores `config.yaml`, `state.json`, the credentials and the media folders. Do not add them.
+Git ignores `config.yaml`, `flights/`, the credentials and the media folders. Do not add them.
 
 ## About this project
 

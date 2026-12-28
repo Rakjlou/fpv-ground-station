@@ -53,34 +53,32 @@ def test_run_accepts_options_and_custom_config(
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def run(cfg: Config, *, unlisted: bool, state_path: Path | None, observer) -> int:
+    def run(cfg: Config, *, unlisted: bool, observer) -> int:
         assert callable(observer.progress)
-        assert cfg.state_file == tmp_path / "state.json"
         assert unlisted is True
-        assert state_path == Path("other.json")
+        assert cfg.flights_dir == Path.cwd() / "other"
         return 0
 
     monkeypatch.setattr("fpv_ground_station.cli.pipeline.run", run)
 
-    assert main(["run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
+    assert main(["run", "--unlisted", "--flights", "other", "--config", str(path)]) == 0
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool) -> None:
+def test_render_accepts_flights_and_custom_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool) -> None:
     path = tmp_path / "custom.yaml"
     path.write_text("{}", encoding="utf-8")
 
-    def render(cfg: Config, *, state_path: Path | None, observer, **kwargs) -> int:
+    def render(cfg: Config, *, observer, **kwargs) -> int:
         assert callable(observer.progress)
-        assert cfg.state_file == tmp_path / "state.json"
         assert kwargs["force"] is force
-        assert state_path == Path("x.json")
+        assert cfg.flights_dir == Path.cwd() / "x"
         assert cfg.trim_idle is True
         return 0
 
     monkeypatch.setattr("fpv_ground_station.cli.pipeline.render", render)
 
-    args = ["render", "--state", "x.json", "--config", str(path)]
+    args = ["render", "--flights", "x", "--config", str(path)]
     if force:
         args.append("--force")
     assert main(args) == 0
@@ -92,16 +90,16 @@ def test_publish_accepts_options_and_custom_config(
     path = tmp_path / "custom.yaml"
     path.write_text("start_index: 42\n", encoding="utf-8")
 
-    def publish(cfg: Config, *, unlisted: bool, state_path: Path | None, observer) -> int:
+    def publish(cfg: Config, *, unlisted: bool, observer) -> int:
         assert cfg.start_index == 42
         assert unlisted is True
-        assert state_path == Path("other.json")
+        assert cfg.flights_dir == Path.cwd() / "other"
         observer.stage("UPLOAD")
         observer.progress(8, 8)
         return 0
 
     monkeypatch.setattr("fpv_ground_station.cli.pipeline.publish", publish)
-    assert main(["publish", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
+    assert main(["publish", "--unlisted", "--flights", "other", "--config", str(path)]) == 0
     assert "YouTube upload: 100%" in capsys.readouterr().out
 
 
@@ -161,7 +159,7 @@ def test_redirected_config_error_uses_utf8(tmp_path: Path) -> None:
 
 
 def test_archive_checks_every_name_before_moving(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from fpv_ground_station.state import State, VideoRecord, file_sha256, save_state
+    from fpv_ground_station.state import State, Upload, file_sha256
 
     config = tmp_path / "config.yaml"
     config.write_text("{}", encoding="utf-8")
@@ -172,8 +170,9 @@ def test_archive_checks_every_name_before_moving(tmp_path: Path, capsys: pytest.
         (folder / "log.bbl").write_bytes(b"log")
     (flight / "PICT1.AVI").write_bytes(b"video")
     published.write_bytes(b"published")
-    save_state(tmp_path / "state.json", State(audio_cursor=0, videos={file_sha256(published): VideoRecord(
-        "PICT9.AVI", 25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")}))
+    digest = file_sha256(published)
+    upload = Upload(25, "Flight #25", "abc", None, [], "2026-12-28T10:00:00")
+    State(tmp_path / "flights").update(digest, source="PICT9.AVI", upload=upload)
 
     assert main(["archive", "flight_a", "PICT9.AVI", "--config", str(config)]) == 1
     assert "PICT9.AVI has an upload" in capsys.readouterr().err and flight.exists()

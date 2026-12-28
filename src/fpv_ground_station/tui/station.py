@@ -86,7 +86,7 @@ class Station:
     def __init__(self, config_path: Path, *, clock=monotonic):
         self.config_path, self.clock = config_path, clock
         self.cfg: Config | None = None
-        self.state = State(audio_cursor=0)
+        self.state = State(Path())
         self.config_error = ""
         self.drone = Device(detail="Plug in USB")
         self.card = Device(detail="Insert the DVR card")
@@ -262,7 +262,7 @@ class Station:
             self.stop_flow((record and record.render and record.render.error) or "Auto stopped. Check Render.")
         elif record.status == Status.RENDERED:
             # The panels setting can change between the import and the render.
-            if not record.sidecar or record.sidecar.settings["overlay_style"] == "off":
+            if not record.saved_render or record.saved_render.settings["overlay_style"] == "off":
                 self.stop_flow("Auto stopped. The video was rendered without telemetry.")
             else:
                 self.start_batch([record])
@@ -309,7 +309,7 @@ class Station:
 
         def work():
             cfg = load_config(self.config_path)
-            state = load_state(cfg.state_file)
+            state = load_state(cfg.flights_dir)
             self._events.put((apply_config, (cfg, state)))
             result = sources.scan(cfg)
             records = []
@@ -324,7 +324,7 @@ class Station:
                         cached = file_sha256(item.video), _duration(ffprobe, item.video)
                     digest, seconds = cache[stamp] = cached
                     current = pipeline.source_status(cfg, state, item, digest)
-                    if current.record:
+                    if current.upload:
                         seen.add(digest)
                     status = {
                         pipeline.SourceState.NOT_RENDERED: Status.READY,
@@ -333,28 +333,30 @@ class Station:
                         pipeline.SourceState.ARCHIVE_PENDING: Status.RESUME,
                     }[current.status]
                     image = None
-                    if current.sidecar:
-                        name = sources.output_name(current.record.source) if current.record else item.output_name
+                    if current.render:
+                        name = sources.output_name(state.flights[digest].source) if current.upload else item.output_name
                         path = pipeline.thumbnail_path(pipeline.render_path(cfg, name))
                         image = _thumbnail(path, self._image_cache, images)
                     clip = Clip(item.video, stamp[2], seconds)
-                    records.append(Recording(item.relative, status, clip, item, digest, current.sidecar,
-                                             current.record, image, selected=status == Status.READY))
+                    records.append(Recording(item.relative, status, clip, item, digest, current.render,
+                                             current.upload, image, selected=status == Status.READY))
                 except Exception as exc:
                     records.append(Recording(item.relative, Status.PROBLEM, problem=_error_text(exc)))
             records.extend(Recording(path.name, Status.LINK, folder=path) for path in result.needs_link)
             records.extend(Recording(path.name, Status.PROBLEM, problem=str(exc), folder=path)
                            for path, exc in result.errors.items())
             names = {r.name for r in records}
-            for digest, record in reversed(state.videos.items()):
+            for digest, upload in sorted(state.uploads.items(), key=lambda entry: entry[1].index, reverse=True):
                 if digest in seen:
                     continue
                 # The playlist is the last upload step. Uploads from before custom thumbnails have an entry
                 # there without a thumbnail, and nothing is left to do for them.
-                name = f"{record.source} · #{record.index}" if record.source in names else record.source
+                source = state.flights[digest].source
+                name = f"{source} · #{upload.index}" if source in names else source
                 names.add(name)
-                records.append(Recording(name, Status.PUBLISHED if record.playlist_item_id else Status.PROBLEM,
-                                         digest=digest, record=record, problem="Source missing. Restore it to resume."))
+                records.append(Recording(name, Status.PUBLISHED if upload.playlist_item_id else Status.PROBLEM,
+                                         digest=digest, upload=upload, source_name=source,
+                                         problem="Source missing. Restore it to resume."))
             self._media_cache, self._image_cache = cache, images
             return records, result.notes
 
@@ -396,11 +398,11 @@ class Station:
                 elif old and old.digest and old.digest == record.digest:
                     # Preserve the selected recording and draft when the disk
                     # reload lands while a confirmation dialog is open.
-                    if old.sidecar != record.sidecar:
+                    if old.saved_render != record.saved_render:
                         old.drop_preview()
                         old.thumbnail_index = None
                     old.source, old.clip = record.source, record.clip
-                    old.sidecar, old.record = record.sidecar, record.record
+                    old.saved_render, old.upload = record.saved_render, record.upload
                     # The preview worker may have a newer JPEG than the scan.
                     if self._previewing is not old and not old.preview:
                         old.image = record.image
@@ -1091,34 +1093,35 @@ class Station:
         source = record.source if cfg.overlay_style != "off" else replace(record.source, logs=[])
         job = record.render = Job()
         record.render_frame = None
-        record.trace = SyncTrace()
+        replay, record.trace = record.trace, SyncTrace()
         record.status = Status.RENDERING
         job.begin("PREPARE")
-        available = [r.source for r in self.recordings if r.source]
         observer = StationObserver(self, job, record)
 
         def work():
             binaries = media.resolve_binaries(cfg)
             catalog = pipeline.render_tracks(cfg, observer.message)
-            state = load_state(cfg.state_file)
-            if record.digest in state.videos:
+            state = load_state(cfg.flights_dir)
+            if record.digest in state.uploads:
                 raise FpvError("An upload already exists for this recording.")
             index = pipeline.next_index(cfg, state, ())
-            sidecar = pipeline.render_source(
-                cfg, source, record.digest, binaries=binaries, tracks=catalog, rng=random.Random(),
-                audio_cursor=pipeline.next_audio_cursor(cfg, state, available), thumbnail_index=index, observer=observer,
+            saved = pipeline.render_source(
+                cfg, source, record.digest, state=state, binaries=binaries, tracks=catalog, rng=random.Random(),
+                thumbnail_index=index, observer=observer,
             )
             observer.message(f"Rendered video: {pipeline.render_path(cfg, source.output_name)}")
-            return sidecar, index
+            return saved, index
 
         def finished(result, error):
             job.done, job.error = True, _error_text(error)
             record.render_frame = None
             record.sync_failed = isinstance(error, SyncError)
+            if not record.sync_failed and not record.trace.has_replay and replay.has_replay:
+                record.trace = replay  # this render reused the clock of the sync that it shows
             record.trace.thin()  # a render that failed during optical flow ends the stage too
             record.status = Status.FAILED if error else Status.RENDERED
             if not error:
-                record.sidecar, record.thumbnail_index = result
+                record.saved_render, record.thumbnail_index = result
                 record.drop_preview()
             self.reload()
 
@@ -1145,7 +1148,7 @@ class Station:
 
     def can_archive(self, record):
         """Unpublished sources and unusable folders can leave the queues. Saved uploads cannot."""
-        return bool(record and (record.source or record.folder) and not record.record and not self.config_error
+        return bool(record and (record.source or record.folder) and not record.upload and not self.config_error
                     and record.status in (Status.READY, Status.FAILED, Status.RENDERED, Status.LINK, Status.PROBLEM)
                     and not self.conflict(record) and self._archiving is None
                     and (record.folder is None or record.folder != self._linking))
@@ -1257,7 +1260,7 @@ class Station:
 
     def prepare_publish(self, record):
         cfg = self.cfg
-        if not (cfg and record and record.status == Status.RENDERED and record.sidecar and self.authorized
+        if not (cfg and record and record.status == Status.RENDERED and record.saved_render and self.authorized
                 and cfg.playlist_id and record.preview is None) or self.config_error or "settings" in self.working:
             return
         key = (record.name, record.digest, cfg.playlist_id)
@@ -1265,15 +1268,15 @@ class Station:
             return
         if self.conflict(record) or "preview" in self.working:
             return
-        sidecar, source = record.sidecar, record.source
+        saved, source = record.saved_render, record.source
         image, thumbnail_index = record.image, record.thumbnail_index
         self._previewing = record
 
         def work():
-            state = load_state(cfg.state_file)
+            state = load_state(cfg.flights_dir)
             client = youtube.connect(cfg, interactive=False)
             preview = pipeline.preview_with_thumbnail(
-                cfg, source, sidecar, client.playlist_titles(cfg.playlist_id), state,
+                cfg, source, saved, client.playlist_titles(cfg.playlist_id), state,
                 thumbnail_index=thumbnail_index if image is not None else None,
             )
             path = pipeline.thumbnail_path(pipeline.render_path(cfg, source.output_name))
@@ -1329,13 +1332,13 @@ class Station:
         observer = StationObserver(self, job)
 
         def work():
-            state = load_state(cfg.state_file)
-            if resuming and record.digest not in state.videos:
-                raise FpvError("The saved upload is missing from the state file. Restore it to resume.")
+            state = load_state(cfg.flights_dir)
+            if resuming and record.digest not in state.uploads:
+                raise FpvError("The saved upload is missing from the flight records. Restore it to resume.")
             client = youtube.connect(cfg, interactive=False)
             return pipeline.publish_source(
-                cfg, source, record.digest, state=state, state_path=cfg.state_file, client=client,
-                privacy=visibility, preview=preview, sidecar=record.sidecar, observer=observer,
+                cfg, source, record.digest, state=state, client=client,
+                privacy=visibility, preview=preview, observer=observer,
             )
 
         def finished(result, error):
@@ -1348,7 +1351,7 @@ class Station:
                     record.review_number, record.preview = preview.index, None
                     self.retry_preview(record)
             else:
-                record.record = result
+                record.upload = result
                 self.last_upload = record
                 if self.batch and self.batch[0] is record:
                     self.batch.popleft()
@@ -1372,26 +1375,26 @@ class Station:
 
     def text(self, record, title, templates=None):
         if templates is None:
-            if record.record:
-                return record.record.title if title else ""
+            if record.upload:
+                return record.upload.title if title else ""
             field = "title" if title else "description"
             edited = getattr(record, field)
             return edited if edited is not None else getattr(record.preview, field, "")
         cfg = replace(self.cfg, title_template=templates.title, description_template=templates.description)
         number = record.number or pipeline.next_index(cfg, self.state, [])
-        sidecar = record.sidecar
+        saved = record.saved_render
         if title:
             return render_title(cfg, number)
-        return render_description(cfg, number, sidecar.tracks if sidecar else [], sidecar.chapters if sidecar else "")
+        return render_description(cfg, number, saved.tracks if saved else [], saved.chapters if saved else "")
 
     def panels_for(self, record=None):
-        default = record.sidecar.settings["overlay_style"] if record and record.sidecar else self.cfg.overlay_style
+        default = record.saved_render.settings["overlay_style"] if record and record.saved_render else self.cfg.overlay_style
         return (record and record.panels) or next((label for label, style in PANELS.items() if style == default), "OSD")
 
     def trim_for(self, record=None):
         if record and record.trim is not None:
             return record.trim
-        return record.sidecar.settings["trim_idle"] if record and record.sidecar else self.cfg.trim_idle
+        return record.saved_render.settings["trim_idle"] if record and record.saved_render else self.cfg.trim_idle
 
     def change_config(self, **changes):
         if self.cfg and not self.config_error:

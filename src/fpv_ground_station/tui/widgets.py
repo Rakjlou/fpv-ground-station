@@ -130,12 +130,12 @@ class Thumbnail(Static):
         return self.pixels
 
 
-def timeline(sidecar, width):
-    """Show the real source frame ranges saved in the render sidecar."""
-    plan = sidecar.timeline
+def timeline(saved, width):
+    """Show the real source frame ranges saved with the render."""
+    plan = saved.timeline
     cuts = plan.cuts
     chapters = {}
-    for i, line in enumerate(sidecar.chapters.splitlines(), 1):
+    for i, line in enumerate(saved.chapters.splitlines(), 1):
         seconds = parse_clock(line.partition(" ")[0])
         if seconds is None:
             continue

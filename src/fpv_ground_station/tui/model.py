@@ -14,9 +14,8 @@ from ..config import validate_metadata
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..pipeline import PublishPreview
-from ..render_sidecar import RenderSidecar
 from ..sources import Source
-from ..state import VideoRecord
+from ..state import SavedRender, Upload
 from ..sync_trace import FlowSample, FrameTimes, LogProgress
 
 PANELS = {"OSD": "osd", "Classic": "current", "Off": "off"}
@@ -225,11 +224,12 @@ class Recording:
     clip: Clip | None = None
     source: Source | None = None
     digest: str = ""
-    sidecar: RenderSidecar | None = None
-    record: VideoRecord | None = None
+    saved_render: SavedRender | None = None
+    upload: Upload | None = None
     image: Image | None = None
     thumbnail_index: int | None = None
     problem: str = ""
+    source_name: str = ""  # when the name carries a flight number to stay unique
     folder: Path | None = None
     selected: bool = True
     panels: str | None = None
@@ -247,7 +247,7 @@ class Recording:
 
     @property
     def display_name(self):
-        return flight_label(self.record.source if self.record else self.name)
+        return flight_label(self.source_name or self.name)
 
     def drop_preview(self):
         """Discard the preview, but remember the flight number that edited text was written for."""
@@ -270,15 +270,15 @@ class Recording:
 
     @property
     def number(self):
-        return self.record.index if self.record else (self.preview.index if self.preview else None)
+        return self.upload.index if self.upload else (self.preview.index if self.preview else None)
 
     @property
     def link(self):
-        return self.record.url if self.record else ""
+        return self.upload.url if self.upload else ""
 
     @property
     def pending(self):
-        return (self.record.pending or "archive") if self.status == Status.RESUME else ""
+        return (self.upload.pending or "archive") if self.status == Status.RESUME else ""
 
 
 @dataclass

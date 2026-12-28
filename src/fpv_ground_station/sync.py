@@ -34,6 +34,10 @@ from .sync_trace import (
 )
 from .trim import may_keep
 
+# Version of the clocks saved in the flight records. Raise it with any change that can move a clock or reject one, so that
+# the next render computes them again.
+SYNC_VERSION = 1
+
 FLOW_W, FLOW_H = 360, 288
 FRAME_TIMES_INTERVAL_S = .25   # seconds between updates while ffprobe lists decoded frames
 MS_PER_SECOND = 1000
@@ -907,11 +911,31 @@ def find_clock(
     return clock
 
 
+def _on_video(cycle: list[Flight], clock: ClockModel) -> list[Flight]:
+    # Only the timestamps are transformed. No samples are generated in the gaps.
+    return [replace(f, t=clock.to_video(f.t)) for f in cycle]
+
+
+def align(cycles: list[list[Flight]], clocks: list[ClockModel | None]) -> tuple[list[Flight], ClockModel]:
+    """Put all armings on one timeline for both the overlay and chapters, with the clocks of find_clocks."""
+    if len(cycles) == 1:
+        return cycles[0], clocks[0]
+    aligned = [flight for cycle, clock in zip(cycles, clocks, strict=True) if clock for flight in _on_video(cycle, clock)]
+    return aligned, ClockModel(0.0, 0.0)
+
+
 def synchronize(
     flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver(),
     voltage: VoltageSample | None = None,
 ) -> tuple[list[Flight], ClockModel]:
-    """Return all armings on one timeline for both the overlay and chapters.
+    return align(cycles, find_clocks(flow, cycles, observer, voltage))
+
+
+def find_clocks(
+    flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver(),
+    voltage: VoltageSample | None = None,
+) -> list[ClockModel | None]:
+    """Return the clock of each power cycle, or None for a cycle left out of the video.
 
     Search the full recording independently for every power cycle. Restricting the
     next search to the remaining video could hide a rival or a conflict in flash order.
@@ -926,19 +950,20 @@ def synchronize(
         start_note = "after" if clock.offset > 0 else "before"
         observer.message(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
             f"mean clock drift {clock.drift_at((flow[0, 0] + flow[-1, 1]) / 2) * 1e3:+.2f} ms/s")
-        return flights, clock
+        return [clock]
 
-    aligned = []
+    clocks: list[ClockModel | None] = [None] * len(cycles)
+    last_end = None  # video time of the last disarm placed so far
     skipped = None  # error of the first cycle left out because it holds no flight
     failure = None  # error of the first cycle without a match, until a later cycle proves that it came before the video
     held = []  # trace items after that error. If it stands, the last scene shown must be the one that failed.
     for i, cycle in enumerate(cycles, 1):
         observer.check()
         label = f"Power cycle {i}/{len(cycles)}"
-        if aligned:
+        if last_end is not None:
             # The drone cannot power on before the previous disarm. The fastest allowed clock gives the
             # earliest possible arming. Every later cycle starts after this one, so none can be visible.
-            earliest = aligned[-1].end + cycle[0].start / (1 + MAX_DRIFT)
+            earliest = last_end + cycle[0].start / (1 + MAX_DRIFT)
             if earliest >= flow[-1, 1]:
                 observer.message(f"    {label}: skipped with any later cycle. It cannot arm before {earliest:.2f} s, "
                                  f"and the video ends at {flow[-1, 1]:.2f} s.")
@@ -955,7 +980,7 @@ def synchronize(
                 observer.message(f"    {error} Skipped: its armings are too short to hold a flight that trim keeps.")
                 skipped = skipped or error
                 continue
-            if aligned:
+            if last_end is not None:
                 raise error from exc
             observer.message(f"    {error}")
             failure = failure or error
@@ -964,10 +989,10 @@ def synchronize(
         # Time zero on the new clock must come after the previous disarm,
         # even when the armings themselves do not overlap.
         boot = clock.to_video(0.0)
-        if aligned and boot <= aligned[-1].end:
+        if last_end is not None and boot <= last_end:
             raise SyncError(f"{label}: power-on at {boot:.2f} s conflicts with the previous cycle "
-                            f"ending at {aligned[-1].end:.2f} s.")
-        mapped = [replace(f, t=clock.to_video(f.t)) for f in cycle]
+                            f"ending at {last_end:.2f} s.")
+        mapped = _on_video(cycle, clock)
         if mapped[0].end <= flow[0, 0] or mapped[-1].start >= flow[-1, 1]:
             raise SyncError(f"{label}: some armings fall outside the recording.")
         if failure:
@@ -981,10 +1006,10 @@ def synchronize(
                 trace(item)
             failure = None
         observer.message(f"    Power-on at {boot:+.2f} s, armings from {mapped[0].start:.2f} to {mapped[-1].end:.2f} s")
-        aligned.extend(mapped)
+        last_end = mapped[-1].end
+        clocks[i - 1] = clock
     if failure:
         raise failure
-    if not aligned:
+    if last_end is None:
         raise skipped
-    # Only the timestamps were transformed. No samples are generated in the gaps.
-    return aligned, ClockModel(0.0, 0.0)
+    return clocks

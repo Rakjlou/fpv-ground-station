@@ -14,8 +14,8 @@ from fpv_ground_station.flightdata import OSD_VOLTAGE_TAU_S, Flight, ema
 from fpv_ground_station.importer import Device as ImportDevice, Phase, StagedFile
 from fpv_ground_station.osd_voltage import VOLTAGE_LATENCY_S, draw_text
 from fpv_ground_station.pipeline import PublishPreview
-from fpv_ground_station.render_sidecar import RenderSidecar, RenderTrack
 from fpv_ground_station.sources import Source
+from fpv_ground_station.state import RenderTrack, SavedRender
 from fpv_ground_station.sync import MS_PER_SECOND, SAMPLE_SIZE, TRACKED_BAND, ClockModel, synchronize
 from fpv_ground_station.sync_trace import FlowSample, FrameTimes, LogProgress, VoltageCrop, VoltageSample, VoltageTrace
 from fpv_ground_station.trim import Timeline
@@ -203,10 +203,10 @@ class ScreenshotStation(Station):
         if finished:
             timeline = Timeline(((200, 3200), (3850, 9800)), 10_300, 25)
             chapters = "0:00 Takeoff\n1:12 Ridge line\n2:36 Final pack"
-            record.sidecar = RenderSidecar(1, "example", [
+            record.saved_render = SavedRender("", [
                 RenderTrack("north.mp3", "North Loop", "FPV music library"),
                 RenderTrack("rain.mp3", "After the Rain", "FPV music library"),
-            ], 2, chapters, timeline.duration, timeline, 200_000_000,
+            ], chapters, timeline.duration, timeline, 200_000_000,
                 {"overlay_style": "osd", "trim_idle": True})
             record.preview = PublishPreview(90, "Air75II - Flight #90",
                                             "Music\n- North Loop\n- After the Rain\n\n" + chapters)

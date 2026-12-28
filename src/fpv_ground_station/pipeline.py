@@ -2,8 +2,9 @@
 
 import random
 import shutil
+import stat
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -14,10 +15,11 @@ from .console import ConsoleObserver, JobObserver, format_clock
 from .errors import FpvError
 from .media import is_hidden, resolve_binaries, video_duration
 from .render import render_path, render_video
-from .render_sidecar import RenderSidecar, read_sidecar, reusable_render, save_sidecar, sidecar_path
 from .soundtrack import pick
 from .sources import Source, discover, output_name, resolve_entry, scan
-from .state import State, VideoRecord, file_sha256, load_state, save_state
+from .state import (
+    FlightRecord, RenderTrack, SavedRender, SavedSync, State, Upload, file_sha256, load_state, logs_digest, render_settings,
+)
 from .tracks import Track, load_tracks, validate_tracks
 
 
@@ -31,20 +33,37 @@ class SourceState(StrEnum):
 @dataclass(frozen=True)
 class SourceStatus:
     status: SourceState
-    record: VideoRecord | None = None
-    sidecar: RenderSidecar | None = None
+    upload: Upload | None = None
+    render: SavedRender | None = None
+
+
+def _shown_logs(item: Source, overlay_style: str) -> list[Path]:
+    return item.logs if overlay_style != "off" else []
+
+
+def _reusable_render(cfg: Config, flight: FlightRecord | None, item: Source) -> SavedRender | None:
+    """Return the saved render while its MOV is in place and the blackbox logs that it shows are the same."""
+    saved = flight.render if flight is not None else None
+    if saved is None:
+        return None
+    try:
+        info = render_path(cfg, item.output_name).stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size != saved.size:
+        return None
+    # A link can give other logs to the same video.
+    return saved if saved.logs == logs_digest(_shown_logs(item, saved.settings["overlay_style"])) else None
 
 
 def source_status(cfg: Config, state: State, item: Source, digest: str) -> SourceStatus:
     """Report the saved state of a source independently of the current render settings."""
-    record = state.videos.get(digest)
-    if record is not None:
-        rendered = render_path(cfg, output_name(record.source))
-        status = SourceState.ARCHIVE_PENDING if record.pending is None else SourceState.UPLOAD_PENDING
-        return SourceStatus(status, record=record, sidecar=read_sidecar(rendered, digest))
-    sidecar = reusable_render(render_path(cfg, item.output_name), digest)
-    status = SourceState.NOT_RENDERED if sidecar is None else SourceState.RENDERED
-    return SourceStatus(status, sidecar=sidecar)
+    flight = state.flights.get(digest)
+    if flight is not None and flight.upload is not None:
+        status = SourceState.ARCHIVE_PENDING if flight.upload.pending is None else SourceState.UPLOAD_PENDING
+        return SourceStatus(status, upload=flight.upload, render=flight.render)
+    saved = _reusable_render(cfg, flight, item)
+    return SourceStatus(SourceState.NOT_RENDERED if saved is None else SourceState.RENDERED, render=saved)
 
 
 @dataclass
@@ -56,17 +75,6 @@ class PublishPreview:
 
 class StalePublishPreview(FpvError):
     """The playlist or local state advanced after the preview was made."""
-
-
-def _state_path(cfg: Config, override: Path | None) -> Path:
-    return cfg.state_file if override is None else Path.cwd() / override
-
-
-def _save_state(path: Path, state: State) -> None:
-    try:
-        save_state(path, state)
-    except OSError as exc:
-        raise FpvError(f"Cannot write state file {path}: {exc}") from exc
 
 
 def _free_destination(directory: Path, name: str) -> Path:
@@ -111,7 +119,7 @@ def _finish_video(item: Source, done_dir: Path, rendered: Path | None = None) ->
         raise FpvError(f"Cannot move {folder or source} to {done_dir}: {exc}") from exc
 
     if rendered is not None:
-        for path in (sidecar_path(rendered), rendered, thumbnail_path(rendered)):
+        for path in (rendered, thumbnail_path(rendered)):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
@@ -132,10 +140,10 @@ def archive_recording(cfg: Config, item: Source | Path) -> None:
         raise FpvError(f"Cannot move {item} to {cfg.archive_dir}: {exc}") from exc
 
 
-def archive(cfg: Config, names: Iterable[str | Path], *, state_path: Path | None = None) -> list[Path]:
+def archive(cfg: Config, names: Iterable[str | Path]) -> list[Path]:
     """Archive videos or folders of videos_dir by name or path. Check them all before moving any."""
     result = scan(cfg)
-    state = load_state(_state_path(cfg, state_path))
+    state = load_state(cfg.flights_dir)
     folders = [*result.needs_link, *(path for path in result.errors if path != cfg.videos_dir)]
     entries: dict[Path, list[Source | Path]] = {folder.resolve(): [folder] for folder in folders}
     for source in result.sources:
@@ -149,7 +157,7 @@ def archive(cfg: Config, names: Iterable[str | Path], *, state_path: Path | None
             raise FpvError(f"{name} is not a video or a folder of videos in {cfg.videos_dir}.")
         for item in found:
             # Hashing a DVR video takes seconds: skip it when no upload could match.
-            if isinstance(item, Source) and state.videos and _source_digest(item) in state.videos:
+            if isinstance(item, Source) and state.uploads and _source_digest(item) in state.uploads:
                 raise FpvError(f"{item.relative} has an upload. Run publish to finish it instead.")
             targets[item.video if isinstance(item, Source) else item] = item
     for item in targets.values():
@@ -157,39 +165,68 @@ def archive(cfg: Config, names: Iterable[str | Path], *, state_path: Path | None
     return list(targets)
 
 
-def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: float, cfg: Config,
-                     observer: JobObserver):
-    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
-    # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
-    from .chapters import build_chapters, format_chapters
-    from .flightdata import load_cycles
+def _find_clocks(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, cycles: list, observer: JobObserver) -> list:
+    """Read the motion and the voltage of the whole video, then synchronize it with the logs."""
     from .osd_voltage import VoltageReader
-    from .overlay import FPS, OverlayRenderer, frame_count
-    from .sync import compute_flow, synchronize, video_frame_times
-    from .trim import build_timeline
+    from .overlay import FPS
+    from .sync import compute_flow, find_clocks, video_frame_times
 
-    observer.check()
-    observer.stage("DECODE LOGS")
-    observer.message(f"  {len(source.logs)} blackbox log file(s)")
-    cycles = load_cycles(source.logs, out=observer.message, observer=observer)
-    armed = sum(flight.duration for cycle in cycles for flight in cycle)
-    observer.message(f"    {sum(map(len, cycles))} flight(s), {armed:.0f} s armed")
-
-    observer.check()
     observer.stage("FRAME TIMES")
-    pts = video_frame_times(ffprobe, source.video, observer, duration=duration)
+    pts = video_frame_times(ffprobe, video, observer, duration=duration)
     missing = round(duration * FPS) - len(pts)
     observer.message(f"    {len(pts)} frame(s) present" + (f" ({missing} missing)" if missing > 0 else ""))
     observer.stage("OPTICAL FLOW")
     observer.message("  Synchronizing video with blackbox logs")
     reader = VoltageReader()
-    flow = compute_flow(ffmpeg, source.video, pts, observer, voltage=reader)
+    flow = compute_flow(ffmpeg, video, pts, observer, voltage=reader)
     voltage = reader.readings()
     observer.message("    Battery voltage not found on the OSD" if voltage is None else
                      f"    Battery voltage read on {len(voltage.times) / len(pts) * 100:.0f}% of the frames")
 
     observer.stage("SYNC LOCK")
-    flights, clock = synchronize(flow, cycles, observer, voltage=voltage)
+    return find_clocks(flow, cycles, observer, voltage=voltage)
+
+
+def _clocks(
+    item: Source, digest: str, duration: float, cycles: list, *,
+    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
+) -> list:
+    """Return the clock of each power cycle, saved by an earlier render of the same logs or found now."""
+    from .sync import SYNC_VERSION, ClockModel
+
+    logs = logs_digest(item.logs)
+    sync = state.flights[digest].sync
+    if not resync and sync is not None and (sync.version, sync.logs, len(sync.clocks)) == (SYNC_VERSION, logs, len(cycles)):
+        observer.message("  Already synchronized, using the saved clock")
+        return [clock and ClockModel(**clock) for clock in sync.clocks]
+    clocks = _find_clocks(*binaries, item.video, duration, cycles, observer)
+    # Save the clock now: a render stopped or failed later must not cost the analysis again.
+    state.update(digest, sync=SavedSync(SYNC_VERSION, logs, [clock and asdict(clock) for clock in clocks]))
+    return clocks
+
+
+def _prepare_overlay(
+    cfg: Config, item: Source, digest: str, duration: float, *,
+    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
+):
+    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
+    # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
+    from .chapters import build_chapters, format_chapters
+    from .flightdata import load_cycles
+    from .overlay import FPS, OverlayRenderer, frame_count
+    from .sync import align
+    from .trim import build_timeline
+
+    observer.check()
+    observer.stage("DECODE LOGS")
+    observer.message(f"  {len(item.logs)} blackbox log file(s)")
+    cycles = load_cycles(item.logs, out=observer.message, observer=observer)
+    armed = sum(flight.duration for cycle in cycles for flight in cycle)
+    observer.message(f"    {sum(map(len, cycles))} flight(s), {armed:.0f} s armed")
+
+    observer.check()
+    clocks = _clocks(item, digest, duration, cycles, state=state, binaries=binaries, resync=resync, observer=observer)
+    flights, clock = align(cycles, clocks)
 
     timeline = None
     if cfg.trim_idle:
@@ -225,7 +262,7 @@ def next_index(cfg: Config, state: State, playlist_titles: Iterable[str]) -> int
     playlist_numbers = (
         number for title in playlist_titles if (number := parse_title_number(cfg, title)) is not None
     )
-    taken = (record.index for record in state.videos.values())
+    taken = (upload.index for upload in state.uploads.values())
     return max([cfg.start_index - 1, *taken, *playlist_numbers]) + 1
 
 
@@ -254,69 +291,59 @@ def _sources(cfg: Config, out: Callable[[str], None]) -> list[Source]:
     return sources
 
 
-def next_audio_cursor(cfg: Config, state: State, sources: Iterable[Source]) -> int:
-    # Read sidecars without hashing the source videos. A stale cursor may harmlessly skip a few tracks.
-    cursor = state.audio_cursor
-    for item in sources:
-        sidecar = read_sidecar(render_path(cfg, item.output_name))
-        if sidecar is not None:
-            cursor = max(cursor, sidecar.audio_cursor)
-    return cursor
-
-
-def _flight_text(cfg: Config, index: int, sidecar: RenderSidecar) -> tuple[str, str]:
-    return render_title(cfg, index), render_description(cfg, index, sidecar.tracks, sidecar.chapters)
+def _flight_text(cfg: Config, index: int, saved: SavedRender) -> tuple[str, str]:
+    return render_title(cfg, index), render_description(cfg, index, saved.tracks, saved.chapters)
 
 
 def preview_publish(
-    cfg: Config, sidecar: RenderSidecar, playlist_titles: Iterable[str], state: State,
+    cfg: Config, saved: SavedRender, playlist_titles: Iterable[str], state: State,
 ) -> PublishPreview:
     """Build the publish metadata using the supplied playlist titles and local state."""
     index = next_index(cfg, state, playlist_titles)
-    return PublishPreview(index, *_flight_text(cfg, index, sidecar))
+    return PublishPreview(index, *_flight_text(cfg, index, saved))
 
 
-def _report_flight(label: str, title: str, sidecar: RenderSidecar, out: Callable[[str], None]) -> None:
-    timeline = sidecar.timeline
-    source_duration = timeline.n_source / timeline.fps if timeline is not None else sidecar.output_duration
+def _report_flight(label: str, title: str, saved: SavedRender, out: Callable[[str], None]) -> None:
+    timeline = saved.timeline
+    source_duration = timeline.n_source / timeline.fps if timeline is not None else saved.output_duration
     out(f"{label} ({format_clock(round(source_duration))}) → {title}")
-    for track in sidecar.tracks:
+    for track in saved.tracks:
         out(f"  - {track.title} — {track.artist}")
 
 
 def _write_thumbnail(
-    cfg: Config, item: Source, rendered: Path, index: int, sidecar: RenderSidecar | None,
+    cfg: Config, item: Source, rendered: Path, index: int, saved: SavedRender | None,
     binaries: tuple[Path, Path],
 ) -> None:
     from . import thumbnail
 
-    timeline = sidecar.timeline if sidecar is not None else None
+    timeline = saved.timeline if saved is not None else None
     thumbnail.write(*binaries, item.video, index, cfg, thumbnail_path(rendered),
-                    duration=sidecar.output_duration if sidecar is not None else None,
+                    duration=saved.output_duration if saved is not None else None,
                     to_source=timeline.to_source if timeline is not None else None)
 
 
 def render_source(
     cfg: Config, item: Source, digest: str, *,
-    binaries: tuple[Path, Path], tracks: list[Track], rng: random.Random, audio_cursor: int,
-    thumbnail_index: int | None = None, label: str | None = None, observer: JobObserver = JobObserver(),
-) -> RenderSidecar:
-    """Save a verified render and, when numbered, its provisional thumbnail."""
+    state: State, binaries: tuple[Path, Path], tracks: list[Track], rng: random.Random,
+    thumbnail_index: int | None = None, label: str | None = None, resync: bool = False,
+    observer: JobObserver = JobObserver(),
+) -> SavedRender:
+    """Save a verified render and, when numbered, its provisional thumbnail. `resync` ignores the saved clock."""
     observer.check()
-    path = sidecar_path(render_path(cfg, item.output_name))
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        raise FpvError(f"Cannot delete render sidecar {path}: {exc}") from exc
+    audio_cursor = state.audio_cursor
+    state.update(digest, source=item.relative, render=None)
 
     label = item.relative if label is None else label
     ffmpeg, ffprobe = binaries
     duration = video_duration(ffprobe, item.video)
     overlay = None
     chapters = ""
-    if item.logs and cfg.overlay_style != "off":
+    logs = _shown_logs(item, cfg.overlay_style)
+    if logs:
         observer.message(f"{label} ({format_clock(round(duration))}): flight folder")
-        overlay, chapters = _prepare_overlay(ffmpeg, ffprobe, item, duration, cfg, observer)
+        overlay, chapters = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
+                                             resync=resync, observer=observer)
     timeline = overlay.timeline if overlay is not None else None
     output_duration = timeline.duration if timeline is not None else duration
     observer.stage("SOUNDTRACK")
@@ -329,37 +356,42 @@ def render_source(
         observer=observer,
     )
     try:
-        sidecar = save_sidecar(rendered, cfg, digest, tracks=selected, audio_cursor=cursor, chapters=chapters,
-                               output_duration=output_duration, timeline=timeline)
+        size = rendered.stat().st_size
     except OSError as exc:
-        raise FpvError(f"Cannot save render sidecar for {rendered}: {exc}") from exc
+        raise FpvError(f"Cannot read rendered video {rendered}: {exc}") from exc
+    saved = SavedRender(
+        logs=logs_digest(logs), chapters=chapters,
+        tracks=[RenderTrack(track.file, track.title, track.artist) for track in selected],
+        output_duration=output_duration, timeline=timeline, size=size, settings=render_settings(cfg),
+    )
+    state.update(digest, render=saved, audio_cursor=cursor)
 
     if thumbnail_index is not None:
-        # Finish the JPEG once the verified MOV and sidecar are committed.
+        # Finish the JPEG once the verified MOV and its record are committed.
         observer.stage("THUMBNAIL")
-        _write_thumbnail(cfg, item, rendered, thumbnail_index, sidecar, binaries)
-    return sidecar
+        _write_thumbnail(cfg, item, rendered, thumbnail_index, saved, binaries)
+    return saved
 
 
 def preview_with_thumbnail(
-    cfg: Config, item: Source, sidecar: RenderSidecar, playlist_titles: Iterable[str], state: State,
+    cfg: Config, item: Source, saved: SavedRender, playlist_titles: Iterable[str], state: State,
     *, thumbnail_index: int | None = None, edited: PublishPreview | None = None,
     label: str | None = None, observer: JobObserver = JobObserver(),
 ) -> PublishPreview:
     """Preview the metadata and number the thumbnail for the same flight."""
     if edited is None:
-        preview = preview_publish(cfg, sidecar, playlist_titles, state)
+        preview = preview_publish(cfg, saved, playlist_titles, state)
     else:
         index = next_index(cfg, state, playlist_titles)
         if edited.index != index:
             raise StalePublishPreview(f"Flight number changed from {edited.index} to {index}. Preview the video again.")
         validate_metadata(edited.title, edited.description)
         preview = edited
-    _report_flight(label or item.relative, preview.title, sidecar, observer.message)
+    _report_flight(label or item.relative, preview.title, saved, observer.message)
     if preview.index != thumbnail_index:
         observer.check()
         observer.stage("PREPARE THUMBNAIL")
-        _write_thumbnail(cfg, item, render_path(cfg, item.output_name), preview.index, sidecar, resolve_binaries(cfg))
+        _write_thumbnail(cfg, item, render_path(cfg, item.output_name), preview.index, saved, resolve_binaries(cfg))
     return preview
 
 
@@ -371,27 +403,28 @@ def _playlist_id(cfg: Config) -> str:
 
 def publish_source(
     cfg: Config, item: Source, digest: str, *,
-    state: State, state_path: Path, client: youtube.YouTubeClient, privacy: str,
-    sidecar: RenderSidecar | None = None, label: str | None = None,
+    state: State, client: youtube.YouTubeClient, privacy: str,
+    label: str | None = None,
     preview: PublishPreview | None = None, observer: JobObserver = JobObserver(),
-) -> VideoRecord:
-    """Publish the supplied render or finish a previous upload."""
+) -> Upload:
+    """Publish the saved render or finish a previous upload."""
     observer.check()
     label = item.relative if label is None else label
-    record = state.videos.get(digest)
-    resuming = record is not None
+    flight = state.flights.get(digest, FlightRecord(item.relative))
+    saved, upload = flight.render, flight.upload
+    resuming = upload is not None
     if resuming:
-        rendered = render_path(cfg, output_name(record.source))
-        pending = record.pending
-        status = "already processed" if pending is None else f"resuming {pending} for {record.title}"
+        rendered = render_path(cfg, output_name(flight.source))
+        pending = upload.pending
+        status = "already processed" if pending is None else f"resuming {pending} for {upload.title}"
         observer.message(f"{label} → {status}")
     else:
-        if sidecar is None:
-            raise FpvError(f"No rendered video supplied for {item.relative}.")
+        if saved is None:
+            raise FpvError(f"No finished render of {item.relative}.")
         if privacy not in ("public", "unlisted", "private"):
             raise FpvError(f"Unknown YouTube privacy setting {privacy!r}.")
         rendered = render_path(cfg, item.output_name)
-        preview = preview_with_thumbnail(cfg, item, sidecar, client.playlist_titles(_playlist_id(cfg)), state,
+        preview = preview_with_thumbnail(cfg, item, saved, client.playlist_titles(_playlist_id(cfg)), state,
                                          edited=preview, label=label, observer=observer)
         observer.check()
         observer.stage("UPLOAD")
@@ -409,50 +442,46 @@ def publish_source(
 
         youtube_id = client.upload(rendered, preview.title, preview.description, privacy, cfg,
                                    progress=upload_progress)
-        record = VideoRecord(
-            source=item.relative,
+        upload = Upload(
             index=preview.index,
             title=preview.title,
             youtube_id=youtube_id,
             playlist_item_id=None,
-            tracks=[track.file for track in sidecar.tracks],
+            tracks=[track.file for track in saved.tracks],
             uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
         )
-        state.videos[digest] = record
-        # Renders can be published in any order. Never move back to tracks that were already used.
-        state.audio_cursor = max(state.audio_cursor, sidecar.audio_cursor)
-        _save_state(state_path, state)
+        state.update(digest, source=item.relative, upload=upload)
         if completed is not None:
             observer.progress(*completed)
 
     observer.check()
-    if record.pending == "thumbnail":
+    if upload.pending == "thumbnail":
         observer.stage("THUMBNAIL")
         if resuming:
-            _write_thumbnail(cfg, item, rendered, record.index, read_sidecar(rendered, digest), resolve_binaries(cfg))
-        client.set_thumbnail(record.youtube_id, thumbnail_path(rendered))
-        record.thumbnail_set = True
-        _save_state(state_path, state)
+            _write_thumbnail(cfg, item, rendered, upload.index, saved, resolve_binaries(cfg))
+        client.set_thumbnail(upload.youtube_id, thumbnail_path(rendered))
+        upload.thumbnail_set = True
+        state.update(digest, upload=upload)
     observer.check()
-    if record.pending == "playlist addition":
+    if upload.pending == "playlist addition":
         observer.stage("PLAYLIST")
-        record.playlist_item_id = client.add_to_playlist_top(_playlist_id(cfg), record.youtube_id)
-        _save_state(state_path, state)
+        upload.playlist_item_id = client.add_to_playlist_top(_playlist_id(cfg), upload.youtube_id)
+        state.update(digest, upload=upload)
     observer.check()
     observer.stage("ARCHIVE")
     _finish_video(item, cfg.done_dir, rendered)
-    return record
+    return upload
 
 
 def render(
-    cfg: Config, *, state_path: Path | None = None, force: bool = False, rng: random.Random | None = None,
+    cfg: Config, *, force: bool = False, rng: random.Random | None = None,
     observer: JobObserver | None = None,
 ) -> int:
     observer = ConsoleObserver() if observer is None else observer
     out = observer.message
     binaries = resolve_binaries(cfg)
     tracks = render_tracks(cfg, out)
-    state = load_state(_state_path(cfg, state_path))
+    state = load_state(cfg.flights_dir)
     out("Render only: flight numbers are provisional and use only local state and start_index.")
     sources = _sources(cfg, out)
     if not sources:
@@ -465,21 +494,20 @@ def render(
         digest = _source_digest(item)
         label = f"[{number}/{len(sources)}] {item.relative}"
         current = source_status(cfg, state, item, digest)
-        if current.record is not None:
-            pending = current.record.pending
+        if current.upload is not None:
+            pending = current.upload.pending
             status = "already processed" if pending is None else f"{pending} pending"
             out(f"{label} → {status}")
             continue
         rendered = render_path(cfg, item.output_name)
-        sidecar = current.sidecar
-        if not force and sidecar is not None and sidecar.matches_settings(cfg):
+        saved = current.render
+        if not force and saved is not None and saved.matches_settings(cfg):
             out(f"{label} → already rendered")
         else:
-            sidecar = render_source(cfg, item, digest, binaries=binaries, tracks=tracks, rng=rng,
-                                    audio_cursor=next_audio_cursor(cfg, state, sources), thumbnail_index=index,
-                                    label=label, observer=observer)
-            title, description = _flight_text(cfg, index, sidecar)
-            _report_flight(label, title, sidecar, out)
+            saved = render_source(cfg, item, digest, state=state, binaries=binaries, tracks=tracks, rng=rng,
+                                  thumbnail_index=index, label=label, resync=force, observer=observer)
+            title, description = _flight_text(cfg, index, saved)
+            _report_flight(label, title, saved, out)
             out(description)
             out(f"Rendered video: {rendered}")
             out(f"Thumbnail: {thumbnail_path(rendered)}")
@@ -490,14 +518,13 @@ def render(
 
 
 def _publish_sources(
-    cfg: Config, *, render_missing: bool, unlisted: bool, state_path: Path | None,
+    cfg: Config, *, render_missing: bool, unlisted: bool,
     client_factory: Callable[[Config], youtube.YouTubeClient] | None,
     rng: random.Random | None, observer: JobObserver | None,
 ) -> int:
     observer = ConsoleObserver() if observer is None else observer
     out = observer.message
-    state_path = _state_path(cfg, state_path)
-    state = load_state(state_path)
+    state = load_state(cfg.flights_dir)
     factory = youtube.connect if client_factory is None else client_factory
 
     def connect() -> youtube.YouTubeClient:
@@ -511,38 +538,38 @@ def _publish_sources(
 
     rng = random.Random() if rng is None else rng
     tracks = None
-    uploaded: list[VideoRecord] = []
+    uploaded: list[Upload] = []
     already_done: list[str] = []
     for number, item in enumerate(sources, start=1):
         digest = _source_digest(item)
         label = f"[{number}/{len(sources)}] {item.relative}"
         current = source_status(cfg, state, item, digest)
-        sidecar = current.sidecar
-        if current.record is None and (sidecar is None or not sidecar.matches_settings(cfg)):
+        saved = current.render
+        if current.upload is None and (saved is None or not saved.matches_settings(cfg)):
             if not render_missing:
-                status = "not rendered" if sidecar is None else "rendered with other settings, render it again"
+                status = "not rendered" if saved is None else "rendered with other settings, render it again"
                 out(f"{label} → {status}")
                 continue
             if tracks is None:
                 tracks = render_tracks(cfg, out)
-            sidecar = render_source(cfg, item, digest, binaries=resolve_binaries(cfg), tracks=tracks, rng=rng,
-                                    audio_cursor=next_audio_cursor(cfg, state, sources), label=label, observer=observer)
+            saved = render_source(cfg, item, digest, state=state, binaries=resolve_binaries(cfg), tracks=tracks,
+                                  rng=rng, label=label, observer=observer)
         elif current.status == SourceState.ARCHIVE_PENDING:
             already_done.append(item.relative)
         if client is None:
             client = connect()
-        published = publish_source(cfg, item, digest, state=state, state_path=state_path, client=client,
+        published = publish_source(cfg, item, digest, state=state, client=client,
                                    privacy="unlisted" if unlisted else "public",
-                                   sidecar=sidecar, label=label, observer=observer)
-        if current.record is None:
+                                   label=label, observer=observer)
+        if current.upload is None:
             uploaded.append(published)
 
     if client is None:
         out("Nothing is ready to publish. Run `fpv-ground-station render` first.")
         return 0
     out(f"{len(uploaded)} video(s) uploaded")
-    for record in uploaded:
-        out(f"  - {record.title} — {record.url}")
+    for upload in uploaded:
+        out(f"  - {upload.title} — {upload.url}")
     out(f"{len(already_done)} video(s) already processed")
     for name in already_done:
         out(f"  - {name}")
@@ -550,18 +577,18 @@ def _publish_sources(
 
 
 def publish(
-    cfg: Config, *, unlisted: bool = False, state_path: Path | None = None,
+    cfg: Config, *, unlisted: bool = False,
     client_factory: Callable[[Config], youtube.YouTubeClient] | None = None,
     observer: JobObserver | None = None,
 ) -> int:
-    return _publish_sources(cfg, render_missing=False, unlisted=unlisted, state_path=state_path,
+    return _publish_sources(cfg, render_missing=False, unlisted=unlisted,
                             client_factory=client_factory, rng=None, observer=observer)
 
 
 def run(
-    cfg: Config, *, unlisted: bool = False, state_path: Path | None = None,
+    cfg: Config, *, unlisted: bool = False,
     client_factory: Callable[[Config], youtube.YouTubeClient] | None = None,
     rng: random.Random | None = None, observer: JobObserver | None = None,
 ) -> int:
-    return _publish_sources(cfg, render_missing=True, unlisted=unlisted, state_path=state_path,
+    return _publish_sources(cfg, render_missing=True, unlisted=unlisted,
                             client_factory=client_factory, rng=rng, observer=observer)
