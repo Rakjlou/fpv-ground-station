@@ -66,7 +66,7 @@ class ScanResult:
 
 
 def _link_required(folder: Path) -> str:
-    return f"The blackbox logs in {folder.name} must be linked to its videos. Run fpv-uploader link {folder.name}."
+    return f"The blackbox logs in {folder.name} must be linked to its videos. Run fpv-ground-station link {folder.name}."
 
 
 def resolve_entry(cfg: Config, name: str | Path) -> Path:

@@ -5,9 +5,9 @@ import subprocess
 import numpy as np
 import pytest
 
-from fpv_uploader import osd_events
-from fpv_uploader.osd_events import DECODE_RADIUS_S, OsdEdge, _decode, locate, lookup
-from fpv_uploader.sync import video_frame_times
+from fpv_ground_station import osd_events
+from fpv_ground_station.osd_events import DECODE_RADIUS_S, OsdEdge, _decode, locate, lookup
+from fpv_ground_station.sync import video_frame_times
 
 
 @pytest.mark.parametrize("armed", [False, True], ids=["STATS", "ARMED"])

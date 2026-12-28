@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from fpv_uploader.cli import main
-from fpv_uploader.config import Config
-from fpv_uploader.importer import ImportResult
+from fpv_ground_station.cli import main
+from fpv_ground_station.config import Config
+from fpv_ground_station.importer import ImportResult
 
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
@@ -26,7 +26,7 @@ def test_import_accepts_no_blackbox(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert callable(out) and callable(progress)
         return ImportResult(tmp_path / "flight", needs_link=False)
 
-    monkeypatch.setattr("fpv_uploader.importer.run_import", run_import)
+    monkeypatch.setattr("fpv_ground_station.importer.run_import", run_import)
     assert main(["import", "--no-blackbox", "--keep", "--sd", str(card), "--config", str(config)]) == 0
 
 
@@ -34,11 +34,11 @@ def test_import_prints_link_hint_with_custom_config(tmp_path, monkeypatch, capsy
     config = tmp_path / "custom config.yaml"
     config.write_text("{}", encoding="utf-8")
     result = ImportResult(tmp_path / "flight", needs_link=True)
-    monkeypatch.setattr("fpv_uploader.importer.run_import", lambda *args, **kwargs: result)
+    monkeypatch.setattr("fpv_ground_station.importer.run_import", lambda *args, **kwargs: result)
 
     assert main(["import", "--config", str(config)]) == 0
     quoted = f'"{config}"' if sys.platform == "win32" else f"'{config}'"
-    assert f"fpv-uploader link flight --config {quoted}" in capsys.readouterr().out
+    assert f"fpv-ground-station link flight --config {quoted}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("option", ["--unknown", "--dry-run"])
@@ -60,7 +60,7 @@ def test_run_accepts_options_and_custom_config(
         assert state_path == Path("other.json")
         return 0
 
-    monkeypatch.setattr("fpv_uploader.cli.pipeline.run", run)
+    monkeypatch.setattr("fpv_ground_station.cli.pipeline.run", run)
 
     assert main(["run", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
 
@@ -78,7 +78,7 @@ def test_render_accepts_state_and_custom_config(tmp_path: Path, monkeypatch: pyt
         assert cfg.trim_idle is True
         return 0
 
-    monkeypatch.setattr("fpv_uploader.cli.pipeline.render", render)
+    monkeypatch.setattr("fpv_ground_station.cli.pipeline.render", render)
 
     args = ["render", "--state", "x.json", "--config", str(path)]
     if force:
@@ -100,7 +100,7 @@ def test_publish_accepts_options_and_custom_config(
         observer.progress(8, 8)
         return 0
 
-    monkeypatch.setattr("fpv_uploader.cli.pipeline.publish", publish)
+    monkeypatch.setattr("fpv_ground_station.cli.pipeline.publish", publish)
     assert main(["publish", "--unlisted", "--state", "other.json", "--config", str(path)]) == 0
     assert "YouTube upload: 100%" in capsys.readouterr().out
 
@@ -114,7 +114,7 @@ def test_no_trim_overrides_config(command: str, tmp_path: Path, monkeypatch: pyt
         assert cfg.trim_idle is False
         return 0
 
-    monkeypatch.setattr(f"fpv_uploader.cli.pipeline.{command}", invoke)
+    monkeypatch.setattr(f"fpv_ground_station.cli.pipeline.{command}", invoke)
     assert main([command, "--no-trim", "--config", str(path)]) == 0
 
 
@@ -125,7 +125,7 @@ def test_render_validates_tracks(
     config.write_text("{}", encoding="utf-8")
     (tmp_path / "tracks").mkdir()
     (tmp_path / "tracks.yaml").write_text("tracks: []\n", encoding="utf-8")
-    monkeypatch.setattr("fpv_uploader.pipeline.resolve_binaries", lambda cfg: (Path("ffmpeg"), Path("ffprobe")))
+    monkeypatch.setattr("fpv_ground_station.pipeline.resolve_binaries", lambda cfg: (Path("ffmpeg"), Path("ffprobe")))
 
     assert main(["render", "--config", str(config)]) == 1
     assert "No usable tracks" in capsys.readouterr().err
@@ -148,7 +148,7 @@ def test_config_error_uses_stderr_and_debug_controls_traceback(
 def test_redirected_config_error_uses_utf8(tmp_path: Path) -> None:
     config = tmp_path / "missing-→.yaml"
     result = subprocess.run(
-        [sys.executable, "-m", "fpv_uploader.cli", "render", "--config", str(config)],
+        [sys.executable, "-m", "fpv_ground_station.cli", "render", "--config", str(config)],
         env={**os.environ, "PYTHONIOENCODING": "cp1252"},
         capture_output=True,
     )
@@ -161,7 +161,7 @@ def test_redirected_config_error_uses_utf8(tmp_path: Path) -> None:
 
 
 def test_archive_checks_every_name_before_moving(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from fpv_uploader.state import State, VideoRecord, file_sha256, save_state
+    from fpv_ground_station.state import State, VideoRecord, file_sha256, save_state
 
     config = tmp_path / "config.yaml"
     config.write_text("{}", encoding="utf-8")

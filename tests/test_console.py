@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from threading import Barrier
 
-from fpv_uploader.console import ConsoleObserver, ImportConsole, progress
+from fpv_ground_station.console import ConsoleObserver, ImportConsole, progress
 
 
 class Terminal(StringIO):
@@ -12,7 +12,7 @@ class Terminal(StringIO):
 
 def test_import_terminal_shares_one_line_and_clears_it_for_messages(monkeypatch) -> None:
     now = 0.0
-    monkeypatch.setattr("fpv_uploader.console.time.monotonic", lambda: now)
+    monkeypatch.setattr("fpv_ground_station.console.time.monotonic", lambda: now)
     stream = Terminal()
     display = ImportConsole(stream)
     video = display.progress("Video", "B")
@@ -72,8 +72,8 @@ def test_render_keeps_single_bar() -> None:
 def test_decode_bar_clears_for_messages_and_resumes_in_place(monkeypatch) -> None:
     stream = Terminal()
     now = 1.0
-    monkeypatch.setattr("fpv_uploader.console.sys.stdout", stream)
-    monkeypatch.setattr("fpv_uploader.console.time.monotonic", lambda: now)
+    monkeypatch.setattr("fpv_ground_station.console.sys.stdout", stream)
+    monkeypatch.setattr("fpv_ground_station.console.time.monotonic", lambda: now)
     observer = ConsoleObserver()
     observer.stage("DECODE LOGS")
     observer.progress(1, 3)

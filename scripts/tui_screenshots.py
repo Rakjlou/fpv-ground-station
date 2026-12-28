@@ -8,23 +8,23 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from fpv_uploader.config import Config
-from fpv_uploader.console import JobObserver
-from fpv_uploader.flightdata import Flight
-from fpv_uploader.importer import Device as ImportDevice, Phase, StagedFile
-from fpv_uploader.osd_events import ARMED_LATENCY_MS, PAL_HEIGHT_PX, STATS_LATENCY_MS, THUMBNAIL_WIDTH_PX, OsdEdge
-from fpv_uploader.overlay import FONT_PATH
-from fpv_uploader.pipeline import PublishPreview
-from fpv_uploader.render_sidecar import RenderSidecar, RenderTrack
-from fpv_uploader.sources import Source
-from fpv_uploader.sync import MS_PER_SECOND, ClockModel, synchronize
-from fpv_uploader.sync_trace import FrameTimes, LogProgress, OsdTrace
-from fpv_uploader.trim import Timeline
-from fpv_uploader.tui import FpvUploaderApp
-from fpv_uploader.tui.model import Clip, Device, Job, Links, Log, Recording, Status
-from fpv_uploader.tui.preview import PreviewFrame, Telemetry
-from fpv_uploader.tui.scope import SCENE_SECONDS
-from fpv_uploader.tui.station import Station
+from fpv_ground_station.config import Config
+from fpv_ground_station.console import JobObserver
+from fpv_ground_station.flightdata import Flight
+from fpv_ground_station.importer import Device as ImportDevice, Phase, StagedFile
+from fpv_ground_station.osd_events import ARMED_LATENCY_MS, PAL_HEIGHT_PX, STATS_LATENCY_MS, THUMBNAIL_WIDTH_PX, OsdEdge
+from fpv_ground_station.overlay import FONT_PATH
+from fpv_ground_station.pipeline import PublishPreview
+from fpv_ground_station.render_sidecar import RenderSidecar, RenderTrack
+from fpv_ground_station.sources import Source
+from fpv_ground_station.sync import MS_PER_SECOND, ClockModel, synchronize
+from fpv_ground_station.sync_trace import FrameTimes, LogProgress, OsdTrace
+from fpv_ground_station.trim import Timeline
+from fpv_ground_station.tui import GroundStationApp
+from fpv_ground_station.tui.model import Clip, Device, Job, Links, Log, Recording, Status
+from fpv_ground_station.tui.preview import PreviewFrame, Telemetry
+from fpv_ground_station.tui.scope import SCENE_SECONDS
+from fpv_ground_station.tui.station import Station
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXAMPLE = Path("FPV library")
@@ -242,7 +242,7 @@ async def main(folder):
                         ("render", 2), ("scope-logs", 2), ("scope-frames", 2),
                         ("scope", 2), ("scope-osd", 2), ("publish", 3), ("auto", 1)):
         station = ScreenshotStation()
-        app = FpvUploaderApp(station.config_path, station=station)
+        app = GroundStationApp(station.config_path, station=station)
         app.animation_level = "none"
         app.stage = stage
         if name == "import":

@@ -13,16 +13,16 @@ import pytest
 import yaml
 from PIL import Image
 
-from fpv_uploader import flightdata, pipeline, render as render_module, sync, thumbnail
-from fpv_uploader.config import Config, ConfigError
-from fpv_uploader.console import ConsoleObserver, JobObserver, ProgressFn
-from fpv_uploader.errors import FpvError
-from fpv_uploader.overlay import FPS
-from fpv_uploader.render_sidecar import sidecar_path
-from fpv_uploader.state import State, VideoRecord, file_sha256, load_state, save_state
-from fpv_uploader.tracks import Track
-from fpv_uploader.trim import Timeline
-from fpv_uploader.youtube import YouTubeClient
+from fpv_ground_station import flightdata, pipeline, render as render_module, sync, thumbnail
+from fpv_ground_station.config import Config, ConfigError
+from fpv_ground_station.console import ConsoleObserver, JobObserver, ProgressFn
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.overlay import FPS
+from fpv_ground_station.render_sidecar import sidecar_path
+from fpv_ground_station.state import State, VideoRecord, file_sha256, load_state, save_state
+from fpv_ground_station.tracks import Track
+from fpv_ground_station.trim import Timeline
+from fpv_ground_station.youtube import YouTubeClient
 
 
 class FakeYouTubeClient(YouTubeClient):
@@ -397,7 +397,7 @@ def test_missing_playlist_stops_before_connection_and_render(cfg: Config, add_vi
     add_videos("PICT2.AVI")
     cfg.playlist_id = None
 
-    with pytest.raises(FpvError, match=r"fpv-uploader playlists.*playlist_id in config\.yaml"):
+    with pytest.raises(FpvError, match=r"fpv-ground-station playlists.*playlist_id in config\.yaml"):
         pipeline.run(cfg, client_factory=lambda _: pytest.fail("Attempted to connect to YouTube"))
 
     assert not cfg.output_dir.exists()
@@ -760,7 +760,7 @@ def test_publish_without_render_reports_how_to_prepare_one(mock_media: tuple[Con
     assert pipeline.publish(cfg, client_factory=lambda _: pytest.fail("Connected with no render"), observer=ConsoleObserver(messages.append)) == 0
     assert messages == [
         "[1/1] PICT1.AVI → not rendered",
-        "Nothing is ready to publish. Run `fpv-uploader render` first.",
+        "Nothing is ready to publish. Run `fpv-ground-station render` first.",
     ]
     render.assert_not_called()
     assert not cfg.state_file.exists()

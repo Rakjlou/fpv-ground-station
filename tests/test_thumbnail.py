@@ -4,11 +4,11 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from fpv_uploader import thumbnail
-from fpv_uploader.config import Config
-from fpv_uploader.overlay import FPS
-from fpv_uploader.thumbnail import _choose, compose
-from fpv_uploader.trim import Timeline
+from fpv_ground_station import thumbnail
+from fpv_ground_station.config import Config
+from fpv_ground_station.overlay import FPS
+from fpv_ground_station.thumbnail import _choose, compose
+from fpv_ground_station.trim import Timeline
 
 
 @pytest.mark.parametrize("number", [74, 1234])

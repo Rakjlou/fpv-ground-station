@@ -1,11 +1,11 @@
 """Public entry point for the ground station."""
 
-__all__ = ["FpvUploaderApp"]
+__all__ = ["GroundStationApp"]
 
 
 def __getattr__(name):
     # Importing the station alone must work without loading Textual.
-    if name == "FpvUploaderApp":
-        from .app import FpvUploaderApp
-        return FpvUploaderApp
+    if name == "GroundStationApp":
+        from .app import GroundStationApp
+        return GroundStationApp
     raise AttributeError(name)

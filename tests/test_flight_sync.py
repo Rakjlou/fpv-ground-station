@@ -8,17 +8,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from fpv_uploader import overlay_osd
-from fpv_uploader.chapters import build_chapters, format_chapters
-from fpv_uploader.console import JobObserver, format_clock
-from fpv_uploader.flightdata import Flight, throttle_lookup
-from fpv_uploader.osd_events import OsdEdge
-from fpv_uploader.overlay import FPS, H, PANEL, TRAIL, OverlayRenderer
-from fpv_uploader.overlay_osd import roll_pitch
-from fpv_uploader.sync import (
+from fpv_ground_station import overlay_osd
+from fpv_ground_station.chapters import build_chapters, format_chapters
+from fpv_ground_station.console import JobObserver, format_clock
+from fpv_ground_station.flightdata import Flight, throttle_lookup
+from fpv_ground_station.osd_events import OsdEdge
+from fpv_ground_station.overlay import FPS, H, PANEL, TRAIL, OverlayRenderer
+from fpv_ground_station.overlay_osd import roll_pitch
+from fpv_ground_station.sync import (
     DISTANT_SHIFTS, MAX_OSD_ERROR_MS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock, synchronize,
 )
-from fpv_uploader.sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from fpv_ground_station.sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
 
 RATE = 800.0
 
@@ -66,11 +66,11 @@ def scenario():
 
 
 def test_frame_times_preserve_gaps_relative_to_first_frame(monkeypatch) -> None:
-    from fpv_uploader import sync
+    from fpv_ground_station import sync
 
     frames = StringIO("N/A\n3600.000000,\n3600.066667\n")
     process = SimpleNamespace(stdout=frames, stderr=StringIO(), wait=lambda: 0)
-    monkeypatch.setattr("fpv_uploader.media.subprocess.Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr("fpv_ground_station.media.subprocess.Popen", lambda *args, **kwargs: process)
     pts, origin = sync.video_frame_times(Path("ffprobe"), Path("test.avi"))
     assert pts == pytest.approx([0.0, 0.066667])
     assert origin == 3600.0
@@ -145,7 +145,7 @@ def test_reboot_must_follow_previous_disarm_even_if_armings_do_not_overlap(monke
     flights, _ = scenario
     # First arming ends at video second 60. Second starts at 75, but boot would be at 55.
     clocks = iter([ClockModel(0, 0), ClockModel(0, -55)])
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: next(clocks))
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", lambda *args: next(clocks))
     with pytest.raises(SyncError, match="conflicts"):
         synchronize(np.array([[0, 150]]), [flights[:1], flights[:1]])
 
@@ -153,7 +153,7 @@ def test_reboot_must_follow_previous_disarm_even_if_armings_do_not_overlap(monke
 def test_synchronize_rejects_armings_outside_recording(monkeypatch, scenario) -> None:
     flights, _ = scenario
     clocks = iter([ClockModel(0, 0), ClockModel(0, -70)])
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: next(clocks))
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", lambda *args: next(clocks))
     with pytest.raises(SyncError, match="outside the recording"):
         synchronize(np.array([[0, 140]]), [flights[:1], flights[:2]])
 
@@ -170,7 +170,7 @@ def test_synchronize_skips_only_cycles_that_must_start_after_the_video(monkeypat
             raise SyncError("Ambiguous")
         return ClockModel(0, 0)
 
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", find)
     cycles = [flights[:1], flights[:1], flights[:1]]
     if searched == 1:
         aligned, _ = synchronize(np.array([[0, video_end]]), cycles)
@@ -206,7 +206,7 @@ def test_synchronize_skips_unsyncable_cycles_without_a_flight(monkeypatch, scena
             raise result
         return result
 
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", find)
     if skipped:
         aligned, _ = synchronize(np.array([[0, 300]]), [flights[:1], cycle])
         assert [f.gyro is flights[0].gyro for f in aligned] == [True]
@@ -217,7 +217,7 @@ def test_synchronize_skips_unsyncable_cycles_without_a_flight(monkeypatch, scena
 
 def test_synchronize_fails_when_every_cycle_is_skipped(monkeypatch, scenario) -> None:
     _, rng = scenario
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", lambda *args: (_ for _ in ()).throw(SyncError("Too little")))
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", lambda *args: (_ for _ in ()).throw(SyncError("Too little")))
     with pytest.raises(SyncError, match="Power cycle 1/2: Too little"):
         synchronize(np.array([[0, 300]]), [[make_flight(5, 3, rng)], [make_flight(5, 4, rng)]])
 
@@ -236,7 +236,7 @@ def test_synchronize_reports_an_unmatched_cycle_that_can_be_in_the_video(monkeyp
             raise result
         return result
 
-    monkeypatch.setattr("fpv_uploader.sync.find_clock", find)
+    monkeypatch.setattr("fpv_ground_station.sync.find_clock", find)
     with pytest.raises(SyncError, match="Power cycle 1/3: Ambiguous"):
         synchronize(np.array([[0, 150]]), [flights[:1]] * 3)
 
@@ -436,7 +436,7 @@ def test_find_clock_rejects_insufficient_or_conflicting_osd(osd_scenario, straig
 
 
 def test_verify_osd_stops_at_missing_first_armed_without_trace(osd_scenario) -> None:
-    from fpv_uploader.sync import _verify_osd
+    from fpv_ground_station.sync import _verify_osd
 
     flights, _, truth, (start, end) = osd_scenario
     searches = []
@@ -496,7 +496,7 @@ def test_find_clock_counts_only_usable_pairs(scenario) -> None:
 
 
 def test_exact_score_excludes_gaps_and_other_armings(scenario) -> None:
-    from fpv_uploader.sync import _Logs
+    from fpv_ground_station.sync import _Logs
 
     flights, _ = scenario
     logs = _Logs(flights[:2])
@@ -516,7 +516,7 @@ def test_exact_score_excludes_gaps_and_other_armings(scenario) -> None:
 
 
 def test_overlap_ignores_armings_outside_a_clip(scenario) -> None:
-    from fpv_uploader.sync import _Logs
+    from fpv_ground_station.sync import _Logs
 
     flights, _ = scenario
     clock = ClockModel(drift=0.002, offset=10.0)
@@ -652,7 +652,7 @@ def _plateau_with_distant_peak(s):
 
 
 def _scripted_windows(profiles):
-    from fpv_uploader.sync import _window_residuals
+    from fpv_ground_station.sync import _window_residuals
 
     # 60 s of frame pairs every 0.1 s give windows starting at 0, 5, ..., 50 s.
     t = np.arange(601) / 10
@@ -660,7 +660,7 @@ def _scripted_windows(profiles):
 
 
 def test_smooth_flight_with_two_sharp_windows_is_verified_by_the_wider_comparison() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     profiles = {0: _sharp(0.006), 50: _sharp(-0.002)} | {ws: _smooth(0.002) for ws in range(5, 50, 5)}
     starts, ends, residuals = _scripted_windows(profiles)
@@ -701,7 +701,7 @@ def test_three_sharp_windows_leave_smooth_windows_out() -> None:
 
 
 def test_smooth_windows_cannot_hide_a_timing_jump_between_pristine_anchors() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     # Both sharp anchors agree with the clock, but the smooth windows between them are 150 ms off.
     profiles = {0: _sharp(0.006), 50: _sharp(-0.002)}
@@ -713,7 +713,7 @@ def test_smooth_windows_cannot_hide_a_timing_jump_between_pristine_anchors() -> 
 
 
 def test_smooth_windows_keep_distant_winners_as_contradicting_residuals() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     profiles = {0: _sharp(0.006), 50: _sharp(-0.002), 10: _smooth(0.002), 20: _smooth(0.002)}
     profiles |= {ws: _plateau_with_distant_peak for ws in (30, 35, 40)}
@@ -726,7 +726,7 @@ def test_smooth_windows_keep_distant_winners_as_contradicting_residuals() -> Non
 
 @pytest.mark.filterwarnings("error")
 def test_smooth_shift_ignores_a_peak_when_the_uniform_grid_has_no_finite_score() -> None:
-    from fpv_uploader.sync import _smooth_shift
+    from fpv_ground_station.sync import _smooth_shift
 
     local = np.full(len(WINDOW_SHIFTS), np.nan)
     local[1] = 3.0  # Finite and high, but between the points of the 10 ms grid.
@@ -734,7 +734,7 @@ def test_smooth_shift_ignores_a_peak_when_the_uniform_grid_has_no_finite_score()
 
 
 def test_find_clock_recovers_smooth_motion_with_two_sharp_bursts() -> None:
-    from fpv_uploader.sync import _Logs
+    from fpv_ground_station.sync import _Logs
 
     rng = np.random.default_rng(7)
     t = np.arange(98, 314, 0.0025)
@@ -769,7 +769,7 @@ def test_find_clock_recovers_smooth_motion_with_two_sharp_bursts() -> None:
 
 
 def test_window_check_drops_isolated_outlier() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     good = np.array([-0.018, -0.030, -0.008, -0.008, 0.0, -0.002, -0.004, 0.008, -0.012, -0.002, -0.010, 0.020])
     bias, std, worst, outliers = _check_residuals(np.append(good, 0.152))
@@ -780,7 +780,7 @@ def test_window_check_drops_isolated_outlier() -> None:
 
 
 def test_window_check_measures_outliers_from_the_model() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     # Real residuals (ms) from a flight: the +52 ms window is exactly 50 ms from the +2 ms median. It must be
     # dropped as an outlier, not kept and then fail the max check.
@@ -791,7 +791,7 @@ def test_window_check_measures_outliers_from_the_model() -> None:
 
 
 def test_window_check_rejects_sustained_time_jump() -> None:
-    from fpv_uploader.sync import _check_residuals
+    from fpv_ground_station.sync import _check_residuals
 
     # Over 80% of windows agree, but a second consistent offset appears at the end.
     with pytest.raises(SyncError, match="change in timing"):

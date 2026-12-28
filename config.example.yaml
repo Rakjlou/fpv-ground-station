@@ -27,7 +27,7 @@ overlay_style: osd               # osd (analog OSD look) | current (Classic) | o
 trim_idle: true                  # Cut idle phases from flight folders using blackbox data.
 import_erase: true               # Erase originals after import verification. --keep overrides this.
 
-playlist_id: null                # required to publish; see `fpv-uploader playlists`
+playlist_id: null                # required to publish; see `fpv-ground-station playlists`
 category_id: "22"
 notify_subscribers: true
 made_for_kids: false

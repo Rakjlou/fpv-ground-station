@@ -56,7 +56,7 @@ def load_tracks(cfg: Config) -> list[Track]:
         entries = _read_catalog(cfg.tracks_file)
     except FileNotFoundError as exc:
         raise TracksError(
-            f"{cfg.tracks_file} is missing. Run `fpv-uploader tracks sync`."
+            f"{cfg.tracks_file} is missing. Run `fpv-ground-station tracks sync`."
         ) from exc
 
     tracks = []
@@ -92,7 +92,7 @@ def validate_tracks(
     missing = [path.name for path in _audio_files(cfg.tracks_dir) if path not in catalog_paths]
     errors = []
     if missing:
-        errors.append(f"Files missing from tracks.yaml: {', '.join(missing)}. Run `fpv-uploader tracks sync`.")
+        errors.append(f"Files missing from tracks.yaml: {', '.join(missing)}. Run `fpv-ground-station tracks sync`.")
 
     min_duration = 2 * cfg.crossfade_seconds
     usable = []

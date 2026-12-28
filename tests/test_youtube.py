@@ -15,11 +15,11 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaUploadProgress
 from PIL import Image
 
-from fpv_uploader import youtube
-from fpv_uploader.cli import main
-from fpv_uploader.config import Config
-from fpv_uploader.errors import FpvError
-from fpv_uploader.youtube import SCOPES, UploadError, YouTubeClient, authorization, get_credentials
+from fpv_ground_station import youtube
+from fpv_ground_station.cli import main
+from fpv_ground_station.config import Config
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.youtube import SCOPES, UploadError, YouTubeClient, authorization, get_credentials
 
 
 class FakeRequest:

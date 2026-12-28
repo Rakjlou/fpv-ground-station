@@ -1,4 +1,4 @@
-# fpv-uploader
+# FPV Ground Station
 
 Turn FPV DVR recordings into YouTube videos, on Windows and macOS.
 
@@ -31,9 +31,9 @@ Before the first video, do these steps one time:
 
 ## Open the ground station
 
-- Windows: double-click `fpv-uploader.cmd`.
-- macOS: double-click `fpv-uploader.command`.
-- Terminal: run `uv run fpv-uploader tui`.
+- Windows: double-click `fpv-ground-station.cmd`.
+- macOS: double-click `fpv-ground-station.command`.
+- Terminal: run `uv run fpv-ground-station tui`.
 
 Use the mouse or press **I**, **R** or **P** to go to Import, Render or Publish.
 Press **G** to run the action shown at the bottom of the screen. Press **L** to see job messages.
@@ -126,16 +126,16 @@ After the upload, the tool moves each source (or the full flight folder) to `don
 
 The tool checks that there is enough free space for all the videos and the used blackbox flash before copying. It puts the videos in one flight folder. If file names collide, the tool adds the SD card subfolder name to every video name and adds numeric prefixes when needed to preserve the card's order and keep the names unique.
 
-Set `import_erase: false` to keep originals by default. Use `fpv-uploader import --keep` to keep them for one import. On macOS, the tool ejects a mounted card when it no longer needs it. With `--keep`, this can happen while the drone is still connected and the log download is in progress.
+Set `import_erase: false` to keep originals by default. Use `fpv-ground-station import --keep` to keep them for one import. On macOS, the tool ejects a mounted card when it no longer needs it. With `--keep`, this can happen while the drone is still connected and the log download is in progress.
 
-Use `fpv-uploader import --no-blackbox` to import videos without the drone. Add `--keep` to keep the videos on the card.
+Use `fpv-ground-station import --no-blackbox` to import videos without the drone. Add `--keep` to keep the videos on the card.
 
 ## Link blackbox logs to videos
 
 If a flight folder has several videos and one blackbox dump, specify which logs go with each video.
 
-1. Run `fpv-uploader link FOLDER`. Use a folder name from `videos/` or a path to the folder. The command lists video durations and numbers the usable logs in flash order. It shows each log's power cycle, duration, and maximum throttle when available.
-2. Run `fpv-uploader link FOLDER PICT0001=1-3 PICT0002=4,6 PICT0003=none` with your own video names and log numbers. Include every video. Use the full file name or omit the extension. Letter case does not matter. Use `none` for a video without logs. If the DVR splits a recording, you can use the same log number for more than one video.
+1. Run `fpv-ground-station link FOLDER`. Use a folder name from `videos/` or a path to the folder. The command lists video durations and numbers the usable logs in flash order. It shows each log's power cycle, duration, and maximum throttle when available.
+2. Run `fpv-ground-station link FOLDER PICT0001=1-3 PICT0002=4,6 PICT0003=none` with your own video names and log numbers. Include every video. Use the full file name or omit the extension. Letter case does not matter. Use `none` for a video without logs. If the DVR splits a recording, you can use the same log number for more than one video.
 3. Check the result. The tool moves the videos to `videos/<folder>_1/`, `videos/<folder>_2/`, and so on, in video order. It writes the selected logs in flash order, moves the complete dump to `done/<folder>/`, and lists any logs that you did not assign.
 
 ## Telemetry overlay
@@ -242,7 +242,7 @@ In **Testing** status, the authorization expires after 7 days. The tool then ope
 
 ## Command line
 
-You can also run the commands below in a terminal with `uv run fpv-uploader <command>`.
+You can also run the commands below in a terminal with `uv run fpv-ground-station <command>`.
 
 | Command | Action |
 | --- | --- |
@@ -278,4 +278,4 @@ This is a personal project. It was tested only with blackbox logs from a BetaFPV
 Other flight controllers, DVRs and video formats can need changes.
 Contributions are welcome.
 
-License: [MIT](LICENSE). The Barlow font in `src/fpv_uploader/assets/` has its own license (SIL Open Font License).
+License: [MIT](LICENSE). The Barlow font in `src/fpv_ground_station/assets/` has its own license (SIL Open Font License).

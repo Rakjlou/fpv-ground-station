@@ -362,7 +362,7 @@ def preview_with_thumbnail(
 
 def _playlist_id(cfg: Config) -> str:
     if not cfg.playlist_id or not cfg.playlist_id.strip():
-        raise FpvError("Run `fpv-uploader playlists` and set playlist_id in config.yaml.")
+        raise FpvError("Run `fpv-ground-station playlists` and set playlist_id in config.yaml.")
     return cfg.playlist_id
 
 
@@ -535,7 +535,7 @@ def _publish_sources(
             uploaded.append(published)
 
     if client is None:
-        out("Nothing is ready to publish. Run `fpv-uploader render` first.")
+        out("Nothing is ready to publish. Run `fpv-ground-station render` first.")
         return 0
     out(f"{len(uploaded)} video(s) uploaded")
     for record in uploaded:

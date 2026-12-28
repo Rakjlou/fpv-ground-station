@@ -4,9 +4,9 @@ from itertools import pairwise
 
 import pytest
 
-from fpv_uploader.errors import FpvError
-from fpv_uploader.soundtrack import pick, pick_loop, pick_random, useful_duration
-from fpv_uploader.tracks import Track
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.soundtrack import pick, pick_loop, pick_random, useful_duration
+from fpv_ground_station.tracks import Track
 
 
 @pytest.fixture

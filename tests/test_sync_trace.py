@@ -8,11 +8,11 @@ import numpy as np
 import pytest
 from test_flight_sync import make_flight, make_flow, unexpected_osd
 
-from fpv_uploader import sync
-from fpv_uploader.console import JobObserver
-from fpv_uploader.media import video_duration
-from fpv_uploader.sync import MAX_RESIDUAL, SAMPLE_FRAMES, SyncError, compute_flow, synchronize, video_frame_times
-from fpv_uploader.sync_trace import FlowSample, FrameTimes, RefineTrace, SearchTrace, VerifyTrace
+from fpv_ground_station import sync
+from fpv_ground_station.console import JobObserver
+from fpv_ground_station.media import video_duration
+from fpv_ground_station.sync import MAX_RESIDUAL, SAMPLE_FRAMES, SyncError, compute_flow, synchronize, video_frame_times
+from fpv_ground_station.sync_trace import FlowSample, FrameTimes, RefineTrace, SearchTrace, VerifyTrace
 
 
 class Collect(JobObserver):
@@ -139,7 +139,7 @@ def test_frame_time_batches_preserve_decoded_timestamps(ffmpeg_binaries, sample_
 def test_cancelling_frame_timestamps_kills_and_closes_ffprobe(monkeypatch) -> None:
     child = Mock(stdout=StringIO("0\n0.033333\n"), stderr=StringIO())
     child.wait.side_effect = lambda: child.kill.assert_called_once()
-    monkeypatch.setattr("fpv_uploader.media.subprocess.Popen", lambda *args, **kwargs: child)
+    monkeypatch.setattr("fpv_ground_station.media.subprocess.Popen", lambda *args, **kwargs: child)
     monkeypatch.setattr(sync, "monotonic", count(step=sync.FRAME_TIMES_INTERVAL_S).__next__)
     observer = Collect()
     observer.check = Mock(side_effect=[None, RuntimeError("Cancelled")])

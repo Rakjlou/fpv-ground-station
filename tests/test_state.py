@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from fpv_uploader import state as state_module
-from fpv_uploader.errors import FpvError
-from fpv_uploader.state import State, VideoRecord, file_sha256, load_state, save_state
+from fpv_ground_station import state as state_module
+from fpv_ground_station.errors import FpvError
+from fpv_ground_station.state import State, VideoRecord, file_sha256, load_state, save_state
 
 
 @pytest.fixture

@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 import yaml
 
-from fpv_uploader.cli import main
-from fpv_uploader.config import Config
-from fpv_uploader.media import media_duration, probe
-from fpv_uploader.tracks import Track, TracksError, load_tracks, sync_tracks, validate_tracks
+from fpv_ground_station.cli import main
+from fpv_ground_station.config import Config
+from fpv_ground_station.media import media_duration, probe
+from fpv_ground_station.tracks import Track, TracksError, load_tracks, sync_tracks, validate_tracks
 
 
 @pytest.fixture(scope="session")
@@ -71,7 +71,7 @@ def test_validate_lists_every_file_without_entry(cfg: Config, catalog: list[Trac
     message = str(exc_info.value)
     assert "No Separator.MP3" in message
     assert "Has Tags - Other.mp3" in message
-    assert "fpv-uploader tracks sync" in message
+    assert "fpv-ground-station tracks sync" in message
 
 
 def test_validate_ignores_hidden_audio_files(tmp_path: Path, catalog: list[Track]) -> None:

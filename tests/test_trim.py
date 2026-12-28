@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from fpv_uploader.chapters import build_chapters
-from fpv_uploader.flightdata import Flight
-from fpv_uploader.overlay import FPS, TRAIL, OverlayRenderer, frame_count
-from fpv_uploader.sync import ClockModel
-from fpv_uploader.trim import Timeline, build_timeline, may_keep
+from fpv_ground_station.chapters import build_chapters
+from fpv_ground_station.flightdata import Flight
+from fpv_ground_station.overlay import FPS, TRAIL, OverlayRenderer, frame_count
+from fpv_ground_station.sync import ClockModel
+from fpv_ground_station.trim import Timeline, build_timeline, may_keep
 
 CLOCK = ClockModel(0.0, 0.0)
 
