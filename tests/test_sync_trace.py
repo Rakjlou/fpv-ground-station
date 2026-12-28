@@ -6,21 +6,14 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
-from test_flight_sync import make_flight, make_flow, unexpected_osd
+from test_flight_sync import Collect, make_flight, make_flow, unexpected_osd
 
 from fpv_ground_station import sync
 from fpv_ground_station.console import JobObserver
 from fpv_ground_station.media import video_duration
+from fpv_ground_station.osd_voltage import VoltageReader
 from fpv_ground_station.sync import MAX_RESIDUAL, SAMPLE_FRAMES, SyncError, compute_flow, synchronize, video_frame_times
 from fpv_ground_station.sync_trace import FlowSample, FrameTimes, RefineTrace, SearchTrace, VerifyTrace
-
-
-class Collect(JobObserver):
-    wants_sync = True
-
-    def __init__(self):
-        self.items, self.messages = [], []
-        self.sync, self.message = self.items.append, self.messages.append
 
 
 class Refuse(JobObserver):
@@ -103,8 +96,8 @@ def test_flow_samples_carry_copies_and_leave_the_flow_unchanged(ffmpeg_binaries,
     ffmpeg, ffprobe = ffmpeg_binaries
     pts, _ = video_frame_times(ffprobe, sample_video)
     observer = Collect()
-    traced = compute_flow(ffmpeg, sample_video, pts, observer)
-    np.testing.assert_array_equal(traced, compute_flow(ffmpeg, sample_video, pts, Refuse()))
+    traced = compute_flow(ffmpeg, sample_video, pts, observer, voltage=VoltageReader())
+    np.testing.assert_array_equal(traced, compute_flow(ffmpeg, sample_video, pts, Refuse(), voltage=VoltageReader()))
     samples = observer.items
     assert all(isinstance(item, FlowSample) for item in samples)
     assert len(samples) == (len(traced) - 1) // SAMPLE_FRAMES + 1

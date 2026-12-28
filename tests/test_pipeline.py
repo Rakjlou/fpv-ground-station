@@ -651,7 +651,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_sidecar(tmp_p
     child = Mock()
     child.stdin = BytesIO()
     child.stderr = BytesIO()
-    child.stdout = BytesIO(bytes(30 * sync.FLOW_W * sync.FLOW_H))
+    child.stdout = BytesIO(bytes(30 * sync.FRAME_W * (sync.FLOW_H + sync.FRAME_H)))
     child.wait.side_effect = lambda: child.kill.assert_called_once()
 
     def popen(command, **kwargs):

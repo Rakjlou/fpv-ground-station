@@ -11,16 +11,25 @@ import pytest
 from fpv_ground_station import overlay_osd
 from fpv_ground_station.chapters import build_chapters, format_chapters
 from fpv_ground_station.console import JobObserver, format_clock
-from fpv_ground_station.flightdata import Flight, throttle_lookup
+from fpv_ground_station.flightdata import OSD_VOLTAGE_TAU_S, Flight, ema, throttle_lookup
 from fpv_ground_station.osd_events import OsdEdge
+from fpv_ground_station.osd_voltage import VOLTAGE_LATENCY_S
 from fpv_ground_station.overlay import FPS, H, PANEL, TRAIL, OverlayRenderer
 from fpv_ground_station.overlay_osd import roll_pitch
 from fpv_ground_station.sync import (
     DISTANT_SHIFTS, MAX_OSD_ERROR_MS, WINDOW_SHIFTS, ClockModel, SyncError, find_clock, synchronize,
 )
-from fpv_ground_station.sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from fpv_ground_station.sync_trace import OsdTrace, RefineTrace, SearchTrace, VerifyTrace, VoltageSample, VoltageTrace
 
 RATE = 800.0
+
+
+class Collect(JobObserver):
+    wants_sync = True
+
+    def __init__(self):
+        self.items, self.messages = [], []
+        self.sync, self.message = self.items.append, self.messages.append
 
 
 def make_flight(t0: float, duration: float, rng: np.random.Generator) -> Flight:
@@ -798,3 +807,90 @@ def test_window_check_rejects_sustained_time_jump() -> None:
         _check_residuals(np.array([0.0] * 20 + [-0.156, -0.144, -0.136]))
     scattered = np.array(([0.0] * 6 + [-0.144]) * 3)
     assert _check_residuals(scattered)[-1] == 3
+
+
+@pytest.fixture(scope="module")
+def voltage_scenario():
+    """Two armings whose motion says nothing, with the voltage that the OSD would show under a known curved clock."""
+    rng = np.random.default_rng(11)
+    truth = ClockModel(0.0008, 30.0, 4e-6)
+    flights = []
+    for start, end in ((40, 125), (140, 215)):
+        flight = make_flight(start, end - start, rng)
+        load = np.repeat(rng.uniform(-0.25, 0.1, end - start + 1), int(RATE))[:len(flight.t)]
+        volts = np.linspace(4.0, 3.6, len(flight.t)) + load
+        flights.append(replace(flight, osd_volts=ema(volts, flight.t, OSD_VOLTAGE_TAU_S)))
+    times = np.arange(0, 200, 1 / 30)
+    flow = np.column_stack((times[:-1], times[1:], rng.normal(0, 1, (len(times) - 1, 3))))
+    return flights, flow, truth
+
+
+def displayed(flights, truth, *, jump=0.0, after=math.inf) -> VoltageSample:
+    """Read two frames out of three, with a time jump in the recording if requested."""
+    times = np.array([i / 30 for i in range(6000) if i % 3])
+    fc = truth.to_fc(times) - VOLTAGE_LATENCY_S
+    volts = np.full(len(times), 3.7)  # the voltage at rest, which no log covers
+    for flight in flights:
+        inside = (fc >= flight.start) & (fc <= flight.end)
+        volts[inside] = np.interp(fc[inside], flight.t, flight.osd_volts)
+    return VoltageSample((0, 0.9, 0.2, 1), (), times + jump * (times > after), np.floor(volts * 100 + 1e-6) / 100)
+
+
+def test_the_voltage_replaces_an_uncertain_motion(voltage_scenario) -> None:
+    flights, flow, truth = voltage_scenario
+    observer, view = Collect(), displayed(flights, truth)
+    aligned, clock = synchronize(flow, [flights], observer, voltage=view)
+    assert aligned is flights
+    armed = np.linspace(truth.to_video(flights[0].start), truth.to_video(flights[-1].end), 100)
+    assert clock.to_fc(armed) == pytest.approx(truth.to_fc(armed), abs=0.02)
+    assert any("Ambiguous synchronization" in message for message in observer.messages)  # why the motion was not used
+    assert any("plan D: battery voltage clock" in message for message in observer.messages)
+    evidence = observer.items[-1]
+    assert isinstance(evidence, VoltageTrace) and evidence.reason is None and evidence.view is view
+    logged = np.isfinite(evidence.volts)
+    shown = np.interp(evidence.times[logged], view.times, view.volts)
+    assert np.median(np.abs(evidence.volts[logged] - shown)) < 0.01
+    assert np.nanmax(np.abs(evidence.windows[:, 2])) <= evidence.limit
+
+    with pytest.raises(SyncError, match="Ambiguous synchronization"):
+        synchronize(flow, [flights])
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("other flight", "plan D did not apply"),
+    ("jump", "plan D did not apply"),
+    ("late jump", "first or last window"),
+    ("flat", "plan D did not apply"),
+    ("few readings", "not readable"),
+    ("no voltage in the log", "do not contain the battery voltage"),
+])
+def test_a_doubtful_voltage_keeps_the_motion_error(voltage_scenario, case, reason) -> None:
+    flights, flow, truth = voltage_scenario
+    view = displayed(flights, truth)
+    if case == "other flight":
+        rng = np.random.default_rng(5)
+        flights = [replace(f, osd_volts=ema(3.75 + np.repeat(rng.uniform(-0.25, 0.25, 90), int(RATE))[:len(f.t)],
+                                            f.t, OSD_VOLTAGE_TAU_S)) for f in flights]
+    elif case == "jump":
+        view = displayed(flights, truth, jump=1.5, after=60)
+    elif case == "late jump":
+        view = displayed(flights, truth, jump=1.5, after=truth.to_video(flights[-1].end) - 5)
+    elif case == "flat":
+        flights = [replace(f, osd_volts=np.full(len(f.t), 3.705)) for f in flights]
+        view = displayed(flights, truth)
+    elif case == "few readings":
+        view = replace(view, times=view.times[:100], volts=view.volts[:100])
+    else:
+        flights = [replace(f, osd_volts=None) for f in flights]
+    messages = []
+    with pytest.raises(SyncError, match="Ambiguous synchronization"):
+        find_clock(flow, flights, out=messages.append, voltage=view)
+    assert sum(reason in message for message in messages) == 1
+
+
+def test_the_voltage_is_not_used_when_the_motion_is_certain(scenario) -> None:
+    flights, rng = scenario
+    messages = []
+    view = VoltageSample((0, 0, 1, 1), (), np.empty(0), np.empty(0))
+    find_clock(make_flow(flights, 0.0019, 12.3, 145, rng), flights, out=messages.append, voltage=view)
+    assert not any("plan D" in message for message in messages)

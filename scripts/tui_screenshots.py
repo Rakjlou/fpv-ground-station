@@ -1,4 +1,4 @@
-"""Capture ten review screens from an in-memory station."""
+"""Capture eleven review screens from an in-memory station."""
 
 import argparse
 import asyncio
@@ -10,15 +10,16 @@ from PIL import Image, ImageDraw, ImageFont
 
 from fpv_ground_station.config import Config
 from fpv_ground_station.console import JobObserver
-from fpv_ground_station.flightdata import Flight
+from fpv_ground_station.flightdata import OSD_VOLTAGE_TAU_S, Flight, ema
 from fpv_ground_station.importer import Device as ImportDevice, Phase, StagedFile
 from fpv_ground_station.osd_events import ARMED_LATENCY_MS, PAL_HEIGHT_PX, STATS_LATENCY_MS, THUMBNAIL_WIDTH_PX, OsdEdge
+from fpv_ground_station.osd_voltage import VOLTAGE_LATENCY_S, draw_text
 from fpv_ground_station.overlay import FONT_PATH
 from fpv_ground_station.pipeline import PublishPreview
 from fpv_ground_station.render_sidecar import RenderSidecar, RenderTrack
 from fpv_ground_station.sources import Source
 from fpv_ground_station.sync import MS_PER_SECOND, ClockModel, synchronize
-from fpv_ground_station.sync_trace import FrameTimes, LogProgress, OsdTrace
+from fpv_ground_station.sync_trace import FrameTimes, LogProgress, OsdTrace, VoltageCrop, VoltageSample, VoltageTrace
 from fpv_ground_station.trim import Timeline
 from fpv_ground_station.tui import GroundStationApp
 from fpv_ground_station.tui.model import Clip, Device, Job, Links, Log, Recording, Status
@@ -66,6 +67,17 @@ def demo_osd(flights, clock):
     return lookup
 
 
+class Collect(JobObserver):
+    wants_sync = True
+
+    def __init__(self):
+        self.items = []
+        self.sync = self.items.append
+
+    def message(self, text):
+        pass
+
+
 def synthetic_trace(plan_c=False):
     """Run the real sync on invented armings whose image motion follows their gyro."""
     rng = np.random.default_rng(7)
@@ -92,18 +104,42 @@ def synthetic_trace(plan_c=False):
             bent.append(replace(flight, t=flight.t + 4 * DEMO_BOW_S * x * (1 - x)))
         flights = bent
 
-    class Collect(JobObserver):
-        wants_sync = True
-        items = []
-        sync = items.append
-
-        def message(self, text):
-            pass
-
-    synchronize(flow, [flights], Collect(), osd=osd)
+    observer = Collect()
+    synchronize(flow, [flights], observer, osd=osd)
     if plan_c:
-        assert isinstance(Collect.items[-1], OsdTrace) and Collect.items[-1].reason is None
-    return Collect.items
+        assert isinstance(observer.items[-1], OsdTrace) and observer.items[-1].reason is None
+    return observer.items
+
+
+def demo_text(volts, rng):
+    """Draw a voltage on a gray noise background."""
+    image = rng.normal(90, 8, (52, 156)).astype(np.uint8)
+    draw_text(image, f"{volts:.2f}", 6, 6)
+    image[15:42, 12:18] = image[15:42, 26:32] = 240  # the sides are thicker than the stencil
+    return image
+
+
+def voltage_trace():
+    """Run the real voltage sync on an invented flight whose motion does not match its gyro."""
+    rng = np.random.default_rng(7)
+    duration, clock = 150, ClockModel(.0015, 22.4)
+    flight = demo_flight(4, duration, clock, rng)
+    steps = np.repeat(rng.uniform(-.25, .1, duration), 800)[:len(flight.t)]
+    volts = np.linspace(4.0, 3.55, len(flight.t)) + np.pad(steps, (0, len(flight.t) - len(steps)))
+    flight = replace(flight, osd_volts=ema(volts, flight.t, OSD_VOLTAGE_TAU_S))
+    times = np.arange(0, duration + 10, 1 / DEMO_FPS)
+    fc = clock.to_fc(times) - VOLTAGE_LATENCY_S
+    readable = (fc > flight.start) & (fc < flight.end) & (rng.random(len(times)) < .6)
+    read = np.floor(np.interp(fc[readable], flight.t, flight.osd_volts) * 100) / 100
+    examples = np.linspace(0, len(read) - 1, 6).astype(int)
+    crops = tuple(VoltageCrop(times[readable][i], read[i], demo_text(read[i], rng)) for i in examples)
+    flow = np.column_stack((times[:-1], times[1:], rng.normal(0, 1, (len(times) - 1, 3))))
+
+    observer = Collect()
+    synchronize(flow, [[flight]], observer,
+                voltage=VoltageSample((.03, .89, .23, .96), crops, times[readable], read))
+    assert isinstance(observer.items[-1], VoltageTrace) and observer.items[-1].reason is None
+    return observer.items
 
 
 class ScreenshotStation(Station):
@@ -160,13 +196,12 @@ class ScreenshotStation(Station):
         ])
         self.add_event("Link the blackbox logs to the videos.")
 
-    def show_scope(self, plan_c=False):
+    def show_scope(self, items, finished=False):
         self.show_render()
         self.recordings[0].render_frame = None
-        items = synthetic_trace(plan_c)
         for item in items:
             self._sync_item(self.recordings[0], item)
-        if plan_c:
+        if finished:
             end = self.clock() + sum(SCENE_SECONDS[type(item)] for item in items)
             self.clock = lambda: end
 
@@ -240,7 +275,7 @@ async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name, stage in (("import", 1), ("import-running", 1), ("link", 2),
                         ("render", 2), ("scope-logs", 2), ("scope-frames", 2),
-                        ("scope", 2), ("scope-osd", 2), ("publish", 3), ("auto", 1)):
+                        ("scope", 2), ("scope-osd", 2), ("scope-voltage", 2), ("publish", 3), ("auto", 1)):
         station = ScreenshotStation()
         app = GroundStationApp(station.config_path, station=station)
         app.animation_level = "none"
@@ -257,7 +292,9 @@ async def main(folder):
             station.show_links()
             app.linking = True
         elif name in ("scope", "scope-osd"):
-            station.show_scope(plan_c=name == "scope-osd")
+            station.show_scope(synthetic_trace(plan_c=name == "scope-osd"), finished=name == "scope-osd")
+        elif name == "scope-voltage":
+            station.show_scope(voltage_trace(), finished=True)
         elif name in ("scope-logs", "scope-frames"):
             station.show_prelude(name)
         elif name in ("render", "publish"):

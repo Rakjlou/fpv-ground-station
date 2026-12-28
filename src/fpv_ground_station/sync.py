@@ -9,6 +9,8 @@ Find the clock model t_fc = (1 + drift) * t_video + offset that maximizes correl
 3. Check the fitted clock against local peaks in sliding 10-second windows within each log.
 4. If that check fails, allow the drift rate to change slowly over a long flight, and check again under stricter limits.
 5. If both clocks fail verification, fit one curve to the original window shifts and verify it with goggles OSD events.
+6. If the motion gives no certain clock, find it from the battery voltage alone. The goggles OSD shows the same voltage
+   that the drone logs, so the readings of the video must follow the log. Search, fit and verify with the same steps.
 If no clock passes, raise an error to avoid producing a video with unreliable synchronization.
 """
 import subprocess
@@ -27,7 +29,10 @@ from .errors import FpvError
 from .flightdata import Flight
 from .media import ffprobe_command, ffprobe_error, process_stdout
 from .osd_events import OsdLookup
-from .sync_trace import FlowSample, FrameTimes, OsdSearch, OsdTrace, RefineTrace, SearchTrace, VerifyTrace
+from .osd_voltage import FRAME_H, FRAME_W, VOLTAGE_HALF_STEP, VOLTAGE_LATENCY_S, VoltageReader
+from .sync_trace import (
+    FlowSample, FrameTimes, OsdSearch, OsdTrace, RefineTrace, SearchTrace, VerifyTrace, VoltageSample, VoltageTrace,
+)
 from .trim import may_keep
 
 FLOW_W, FLOW_H = 360, 288
@@ -68,9 +73,27 @@ MAX_OSD_WINDOW_SD_MS = 16      # population standard deviation of those residual
 MIN_STATS_EDGES = 4            # disarms with a detected STATS onset
 MIN_STATS_SPAN = 0.75          # fraction of the overlap between the first and last detected disarm
 MAX_OSD_ERROR_MS = 1000 / 15   # two nominal video frames at 30 fps
+VOLTAGE_SETTLING_S = 2.0         # s, the filter of the OSD started before the log, so skip four time constants
+VOLTAGE_GRID_S = 0.01            # s, step of the resampled log
+VOLTAGE_SEARCH_STEP_S = 0.1      # s, a fifth of the filter time constant
+VOLTAGE_SEARCH_READINGS = 1500   # readings used at most by the global search
+VOLTAGE_TOLERANCE = 0.015        # V, a reading this close to the log counts for the position, a farther one against it
+MIN_VOLTAGE_RATIO = 2.0          # best position over the best one more than 1 s away
+VOLTAGE_DRIFTS = DRIFTS[::2]     # s/s, the windows correct the 0.25 s that the nearest one can leave after 8 minutes
+VOLTAGE_SHIFTS = np.arange(-1000, 1001, 5) / 1000  # s, corrections to the searched clock
+MIN_WINDOW_READINGS = 60         # 2 s of readable frames in a 10 s window
+MAX_VOLTAGE_ERROR = 0.010        # V, mean error of a matching window
+VOLTAGE_PEAK_S = 0.150           # s, half width of the best match of a window
+MIN_VOLTAGE_CONTRAST = 1.5       # error outside of that match over the error inside
+MIN_VOLTAGE_CURVE_WINDOWS = 6    # placed windows needed to fit a curve
+MAX_VOLTAGE_BOW = 0.100          # s, every window finds its own place, so more curvature is credible than for plan B
+MAX_VOLTAGE_RESIDUAL_STD = 0.025  # s, a flight with uneven drift reaches 20 ms, and the OSD refreshes every 83 ms
 SAMPLE_FRAMES = 30             # one traced frame pair in this many
 SAMPLE_SIZE = (120, 96)        # px, width and height of a traced frame
 TRACE_COLUMNS = 400            # offset columns of the traced search, more than a terminal can show
+VOLTAGE_FIT_PASSES = 10          # reweighted fits, enough to converge
+VOLTAGE_FIT_FLOOR_S = 0.015      # s, residuals below this share one weight, or a window on the curve would rule the fit
+VOLTAGE_TRACE_SAMPLES = 2000     # samples of the logged voltage over the video
 OSD_TRACE_SAMPLES = 256        # samples of the fitted correction over the overlap
 
 
@@ -188,18 +211,27 @@ def video_frame_times(ffprobe: Path, video: Path, observer: JobObserver | None =
 
 
 def compute_flow(
-    ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver()
+    ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver(),
+    *, voltage: VoltageReader,
 ) -> np.ndarray:
-    """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°)."""
+    """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°).
+
+    The same pass hands every picture to the `voltage` reader at full size.
+    """
     observer.check()
-    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video), "-map", "0:v:0", "-fps_mode", "passthrough",
-               "-vf", f"scale={FLOW_W}:{FLOW_H},format=gray", "-f", "rawvideo", "-"]
+    # One pipe carries both pictures: the small one, padded to the same width, above the full-size one.
+    # Cropping and padding give a fixed size whatever the video standard, without reading its header first.
+    small = f"scale={FLOW_W}:{FLOW_H},format=gray,pad={FRAME_W}:{FLOW_H}"
+    full = f"format=gray,crop=min(iw\\,{FRAME_W}):min(ih\\,{FRAME_H}):0:0,pad={FRAME_W}:{FRAME_H}"
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-i", str(video),
+               "-filter_complex", f"[0:v:0]split[a][b];[a]{small}[small];[b]{full}[full];[small][full]vstack[out]",
+               "-map", "[out]", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
     mask = np.full((FLOW_H, FLOW_W), 255, np.uint8)
     top, bottom = (int(FLOW_H * edge) for edge in TRACKED_BAND)
     mask[bottom:, :] = 0
     mask[:top, :] = 0
     centre = np.array([FLOW_W / 2, FLOW_H / 2])
-    size = FLOW_W * FLOW_H
+    size = FRAME_W * (FLOW_H + FRAME_H)
     rows = []
     prev = None
     index = 0
@@ -210,7 +242,10 @@ def compute_flow(
                 buf = stdout.read(size)
                 if len(buf) < size:
                     break
-                img = np.frombuffer(buf, np.uint8).reshape(FLOW_H, FLOW_W)
+                both = np.frombuffer(buf, np.uint8).reshape(-1, FRAME_W)
+                img = both[:FLOW_H, :FLOW_W].copy()  # contiguous, and frees the large buffer
+                if index < len(pts):
+                    voltage.feed(float(pts[index]), both[FLOW_H:])
                 if prev is not None and index < len(pts):
                     dx = dy = ang = np.nan
                     p1 = st = inliers = None
@@ -227,7 +262,8 @@ def compute_flow(
                                 ang = float(np.degrees(np.arctan2(m[1, 0], m[0, 0])))
                     rows.append((pts[index - 1], pts[index], dx, dy, ang))
                     if observer.wants_sync and (index - 1) % SAMPLE_FRAMES == 0:
-                        observer.sync(_flow_sample(prev, p0, p1, st, inliers, rows[traced:]))
+                        sample = _flow_sample(prev, p0, p1, st, inliers, rows[traced:])
+                        observer.sync(replace(sample, voltage=voltage.sample()))
                         traced = len(rows)
                 prev = img
                 index += 1
@@ -467,8 +503,8 @@ def _curve_clock(seed: ClockModel, start: float, end: float, left: float, middle
     return ClockModel(seed.drift + change, seed.offset + left / 1000 - change * start - curve * start ** 2, curve)
 
 
-def _curve_within_bounds(clock: ClockModel, start: float, end: float, bow: float) -> bool:
-    return not (abs(bow) > MAX_BOW or max(abs(clock.drift_at(v)) for v in (start, end)) > MAX_DRIFT)
+def _curve_within_bounds(clock: ClockModel, start: float, end: float, bow: float, max_bow: float = MAX_BOW) -> bool:
+    return not (abs(bow) > max_bow or max(abs(clock.drift_at(v)) for v in (start, end)) > MAX_DRIFT)
 
 
 def _refine_curve(logs: _Logs, t0, t1, img, seed: ClockModel) -> ClockModel | None:
@@ -799,11 +835,178 @@ def _plan_c(
     return candidate
 
 
-def find_clock(
+# ------------------------------------------------------------------------------------------------ battery voltage
+class _VoltageLog:
+    """The voltage on the OSD at any time of a power cycle, resampled from its logs on one regular grid."""
+
+    def __init__(self, flights: list[Flight]):
+        self.start = flights[0].start
+        self.t = np.arange(self.start, flights[-1].end, VOLTAGE_GRID_S)
+        self.volts = np.full(len(self.t), np.nan)
+        for f in flights:
+            inside = (self.t >= f.start + VOLTAGE_SETTLING_S) & (self.t <= f.end)
+            self.volts[inside] = np.interp(self.t[inside], f.t, f.osd_volts) - VOLTAGE_HALF_STEP
+
+    def index(self, fc: np.ndarray) -> np.ndarray:
+        """Grid point of the value that the OSD shows at a log time."""
+        return np.rint((fc - VOLTAGE_LATENCY_S - self.start) / VOLTAGE_GRID_S).astype(int)
+
+    def at(self, fc: np.ndarray) -> np.ndarray:
+        """Voltage at the nearest grid point, or NaN outside the logs."""
+        index = self.index(fc)
+        covered = (index >= 0) & (index < len(self.t))
+        return np.where(covered, self.volts[np.clip(index, 0, len(self.t) - 1)], np.nan)
+
+
+def _voltage_search(log: _VoltageLog, times: np.ndarray, volts: np.ndarray) -> tuple[ClockModel, float]:
+    """Try every offset and drift. Return the best clock and its score over that of the runner-up.
+
+    Readings that agree with the log add to the score and the others subtract from it, so a long match beats a short
+    one on a flat stretch, and readings outside the logs do not count.
+    """
+    stride = -(-len(times) // VOLTAGE_SEARCH_READINGS)
+    times, volts = times[::stride], volts[::stride]
+    middle = float(np.median(times))
+    # Offsets at the middle of the readings, so that every drift rate compares the same positions there.
+    centers = np.arange(log.t[0] - (times[-1] - middle), log.t[-1] + middle - times[0], VOLTAGE_SEARCH_STEP_S)
+    scores = np.zeros((len(VOLTAGE_DRIFTS), len(centers)))
+    # One step of the search is a whole number of grid points, so each reading meets a regular slice of the log.
+    step = round(VOLTAGE_SEARCH_STEP_S / VOLTAGE_GRID_S)
+    for row, drift in zip(scores, VOLTAGE_DRIFTS):
+        for first, value in zip(log.index(centers[0] + (times - middle) * (1 + drift)), volts):
+            skipped = max(0, -(first // step))  # centers that put this reading before the logs
+            logged = log.volts[first + skipped * step::step][:len(centers) - skipped]
+            row[skipped:skipped + len(logged)] += np.nan_to_num(
+                1 - np.minimum(np.abs(logged - value) / VOLTAGE_TOLERANCE, 2))
+    best, column = np.unravel_index(scores.argmax(), scores.shape)
+    rival = scores[:, np.abs(centers - centers[column]) > 1].max(initial=0)
+    winner, drift = scores[best, column], float(VOLTAGE_DRIFTS[best])
+    ratio = float(winner / rival) if rival > 0 else np.inf if winner > 0 else 0.0
+    return ClockModel(drift, float(centers[column] - middle * (1 + drift))), ratio
+
+
+def _voltage_windows(log: _VoltageLog, flights: list[Flight], times, volts, clock: ClockModel) -> np.ndarray:
+    """Place each 10-second window on its own. Rows hold its start, end and shift (s).
+
+    The shift is NaN when the voltage is too flat to place the window. It is infinite when no shift fits: the readings
+    are certain, so such a window contradicts the clock.
+    """
+    rows = []
+    fc = clock.to_fc(times)
+    for f in flights:
+        start, end = f.start + VOLTAGE_SETTLING_S, f.end
+        while start + WINDOW * 0.6 <= end:
+            inside = (fc >= start) & (fc <= min(start + WINDOW, end))
+            start += WINDOW_STEP
+            if inside.sum() < MIN_WINDOW_READINGS:
+                continue
+            error = np.abs(log.at(fc[inside] + VOLTAGE_SHIFTS[:, None]) - volts[inside])
+            # A shift can move readings out of the log. Compare shifts that keep most of them.
+            count = np.isfinite(error).sum(axis=1)
+            error = np.nansum(np.minimum(error, 4 * VOLTAGE_TOLERANCE), axis=1) / np.maximum(count, 1)
+            error[count < 0.5 * inside.sum()] = np.inf
+            best = int(error.argmin())
+            elsewhere = error[np.abs(VOLTAGE_SHIFTS - VOLTAGE_SHIFTS[best]) > VOLTAGE_PEAK_S].min()
+            shift = VOLTAGE_SHIFTS[best]
+            if error[best] > MAX_VOLTAGE_ERROR:
+                shift = np.inf
+            elif elsewhere < MIN_VOLTAGE_CONTRAST * error[best]:
+                shift = np.nan
+            rows.append((times[inside][0], times[inside][-1], shift))
+    return np.array(rows, dtype=float).reshape(-1, 3)
+
+
+def _fit_voltage_clock(clock: ClockModel, windows: np.ndarray, start: float, end: float) -> ClockModel:
+    """Correct the searched clock with the shifts of the sharp windows. A long overlap can curve."""
+    starts, ends, shifts = windows
+    middles = (starts + ends) / 2
+    degree = 2 if end - start >= MIN_CURVE_OVERLAP_S and len(shifts) >= MIN_VOLTAGE_CURVE_WINDOWS else 1
+    weights = np.ones(len(shifts))
+    for _ in range(VOLTAGE_FIT_PASSES):
+        # Least absolute residuals: one bad window must not bend the clock that then judges it.
+        fit = np.polyfit(middles, shifts, degree, w=np.sqrt(weights))
+        weights = 1 / np.maximum(np.abs(shifts - np.polyval(fit, middles)), VOLTAGE_FIT_FLOOR_S)
+    curve, slope, offset = np.r_[np.zeros(2 - degree), fit]
+    fitted = ClockModel(clock.drift + float(slope), clock.offset + float(offset), float(curve))
+    if not _curve_within_bounds(fitted, start, end, fitted.curve * ((end - start) / 2) ** 2, MAX_VOLTAGE_BOW):
+        raise SyncError("the clock requires too much drift or curvature.")
+    return fitted
+
+
+def _check_voltage_windows(windows: np.ndarray, length: float) -> tuple[float, float, int]:
+    """Return the standard deviation and the maximum of the residuals (s), and the number of windows dropped."""
+    residuals = np.abs(windows[:, 2])
+    agreeing = residuals <= MAX_RESIDUAL
+    if agreeing.sum() < MIN_WINDOWS or agreeing.mean() < MIN_AGREEING:
+        raise SyncError(f"only {agreeing.sum()} of {len(windows)} 10-second window(s) agree.")
+    # A time jump leaves a run of windows that do not fit, even when most of the flight does.
+    if np.convolve(~agreeing, np.ones(MIN_WINDOWS), "valid").max() == MIN_WINDOWS:
+        raise SyncError("consecutive windows do not follow the logged voltage.")
+    # A jump near one end leaves too few windows for a run.
+    if not (agreeing[0] and agreeing[-1]):
+        raise SyncError("the first or last window does not follow the logged voltage.")
+    kept = windows[agreeing]
+    if kept[:, 1].max() - kept[:, 0].min() < MIN_VERIFIED_SPAN * length:
+        raise SyncError("matching windows cover too little of the flight.")
+    sd = float(kept[:, 2].std())
+    if sd > MAX_VOLTAGE_RESIDUAL_STD:
+        raise SyncError(f"the windows disagree (standard deviation {sd * 1e3:.0f} ms).")
+    return sd, float(residuals[agreeing].max()), int((~agreeing).sum())
+
+
+def _plan_d(
+    flow: np.ndarray, flights: list[Flight], view: VoltageSample, out: Callable[[str], None],
+    trace: Callable[[object], None] | None, cycle: tuple[int, int],
+) -> ClockModel | None:
+    """Find and verify the clock with the battery voltage only."""
+    if any(f.osd_volts is None for f in flights):
+        out("    plan D did not apply: the logs do not contain the battery voltage.")
+        return None
+    if len(view.times) < MIN_WINDOWS * MIN_WINDOW_READINGS:
+        out("    plan D did not apply: the battery voltage is not readable in the video.")
+        return None
+
+    log, logs = _VoltageLog(flights), _Logs(flights)
+    clock, ratio = _voltage_search(log, view.times, view.volts)
+    windows = np.empty((0, 3))
+    reason = sd = None
+    try:
+        if ratio < MIN_VOLTAGE_RATIO:
+            raise SyncError(f"ambiguous voltage. The best position scored only {ratio:.2f} times as high as the "
+                            f"runner-up (minimum {MIN_VOLTAGE_RATIO:g}).")
+        start, end = logs.overlap(clock, flow[0, 0], flow[-1, 1])
+        windows = _voltage_windows(log, flights, view.times, view.volts, clock)
+        sharp = windows[np.isfinite(windows[:, 2])].T
+        if sharp.shape[1] < MIN_WINDOWS:
+            raise SyncError(f"found {sharp.shape[1]} usable 10-second window(s), with {MIN_WINDOWS} required.")
+        fitted = _fit_voltage_clock(clock, sharp, start, end)
+        middles = windows[:, :2].mean(axis=1)
+        windows[:, 2] -= fitted.to_fc(middles) - clock.to_fc(middles)
+        clock = fitted
+        judged = windows[~np.isnan(windows[:, 2])]
+        sd, worst, outliers = _check_voltage_windows(judged, end - start)
+    except SyncError as exc:
+        reason = str(exc)
+        out(f"    plan D did not apply: {exc}")
+    if trace is not None:
+        times = np.linspace(0, float(flow[-1, 1]), VOLTAGE_TRACE_SAMPLES)
+        trace(VoltageTrace(*cycle, view, times, log.at(clock.to_fc(times)), windows, ratio, MIN_VOLTAGE_RATIO,
+                           MAX_RESIDUAL, float(flow[-1, 1]), sd, reason))
+    if reason is not None:
+        return None
+    out(f"    plan D: battery voltage clock, offset {clock.offset:+.3f} s, drift from "
+        f"{clock.drift_at(start) * 1e3:+.2f} to {clock.drift_at(end) * 1e3:+.2f} ms/s")
+    out(f"    {len(judged) - outliers} matching 10-second window(s)"
+        + (f" ({outliers} outlier(s) dropped)" if outliers else "")
+        + f", standard deviation {sd * 1e3:.1f} ms, max {worst * 1e3:.1f} ms")
+    return clock
+
+
+def _motion_clock(
     flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print,
     trace: Callable[[object], None] | None = None, cycle: tuple[int, int] = (1, 1), osd: OsdLookup | None = None,
 ) -> ClockModel:
-    """Find a clock for one power cycle, with an optional OSD check after both motion plans fail.
+    """Find a clock from the image motion, with an optional OSD check after both motion plans fail.
 
     `trace` receives the sync_trace items of power cycle `cycle` (number, count) as they are computed.
     """
@@ -842,8 +1045,26 @@ def find_clock(
     raise error
 
 
+def find_clock(
+    flow: np.ndarray, flights: list[Flight], out: Callable[[str], None] = print,
+    trace: Callable[[object], None] | None = None, cycle: tuple[int, int] = (1, 1), osd: OsdLookup | None = None,
+    voltage: VoltageSample | None = None,
+) -> ClockModel:
+    """Find a clock for one power cycle from the motion, or from the battery voltage when the motion is not certain."""
+    try:
+        return _motion_clock(flow, flights, out, trace, cycle, osd)
+    except SyncError as exc:
+        if voltage is None:
+            raise
+        out(f"    {exc}")
+        if clock := _plan_d(flow, flights, voltage, out, trace, cycle):
+            return clock
+        raise
+
+
 def synchronize(
     flow: np.ndarray, cycles: list[list[Flight]], observer: JobObserver = JobObserver(), osd: OsdLookup | None = None,
+    voltage: VoltageSample | None = None,
 ) -> tuple[list[Flight], ClockModel]:
     """Return all armings on one timeline for both the overlay and chapters.
 
@@ -856,7 +1077,7 @@ def synchronize(
     trace = observer.sync if observer.wants_sync else None
     if len(cycles) == 1:
         flights = cycles[0]
-        clock = find_clock(flow, flights, observer.message, trace, osd=osd)
+        clock = find_clock(flow, flights, observer.message, trace, osd=osd, voltage=voltage)
         start_note = "after" if clock.offset > 0 else "before"
         observer.message(f"    Video started {abs(clock.to_video(0.0)):.2f} s {start_note} the drone powered on, "
             f"mean clock drift {clock.drift_at((flow[0, 0] + flow[-1, 1]) / 2) * 1e3:+.2f} ms/s")
@@ -880,7 +1101,7 @@ def synchronize(
         observer.message(f"    {label} ({len(cycle)} arming(s))")
         try:
             clock = find_clock(flow, cycle, observer.message, held.append if trace and failure else trace,
-                               (i, len(cycles)), osd)
+                               (i, len(cycles)), osd, voltage)
         except SyncError as exc:
             error = SyncError(f"{label}: {exc}")
             if not may_keep(cycle):

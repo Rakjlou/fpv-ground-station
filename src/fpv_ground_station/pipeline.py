@@ -164,6 +164,7 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     from .chapters import build_chapters, format_chapters
     from .flightdata import load_cycles
     from .osd_events import lookup
+    from .osd_voltage import VoltageReader
     from .overlay import FPS, OverlayRenderer, frame_count
     from .sync import compute_flow, synchronize, video_frame_times
     from .trim import build_timeline
@@ -182,11 +183,15 @@ def _prepare_overlay(ffmpeg: Path, ffprobe: Path, source: Source, duration: floa
     observer.message(f"    {len(pts)} frame(s) present" + (f" ({missing} missing)" if missing > 0 else ""))
     observer.stage("OPTICAL FLOW")
     observer.message("  Synchronizing video with blackbox logs")
-    flow = compute_flow(ffmpeg, source.video, pts, observer)
+    reader = VoltageReader()
+    flow = compute_flow(ffmpeg, source.video, pts, observer, voltage=reader)
+    voltage = reader.readings()
+    observer.message("    Battery voltage not found on the OSD" if voltage is None else
+                     f"    Battery voltage read on {len(voltage.times) / len(pts) * 100:.0f}% of the frames")
 
     osd = lookup(ffmpeg, source.video, pts, origin, check=observer.check, thumbnails=observer.wants_sync)
     observer.stage("SYNC LOCK")
-    flights, clock = synchronize(flow, cycles, observer, osd=osd)
+    flights, clock = synchronize(flow, cycles, observer, osd=osd, voltage=voltage)
 
     timeline = None
     if cfg.trim_idle:

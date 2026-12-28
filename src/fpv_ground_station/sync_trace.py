@@ -31,6 +31,25 @@ class FrameTimes:
 
 
 @dataclass(frozen=True)
+class VoltageCrop:
+    """One frame on which the voltage was read."""
+
+    time: float               # video time (s)
+    volts: float
+    image: "np.ndarray"       # gray uint8 picture of the text
+
+
+@dataclass(frozen=True)
+class VoltageSample:
+    """Where the goggles OSD shows the battery voltage, and what was read there."""
+
+    box: tuple[float, float, float, float]  # left, top, right, bottom of the text, as fractions of the picture
+    crops: tuple[VoltageCrop, ...]  # a few examples, in chronological order
+    times: "np.ndarray"       # video time (s) of each frame read with certainty
+    volts: "np.ndarray"       # the voltages displayed on these frames
+
+
+@dataclass(frozen=True)
 class FlowSample:
     """One frame pair out of every SAMPLE_FRAMES, plus the image motion since the previous sample."""
 
@@ -45,6 +64,7 @@ class FlowSample:
     roll: float               # degrees
     times: "np.ndarray"       # video time (s) of each usable pair since the previous sample
     rates: "np.ndarray"       # their image motion per second, one row per gyro axis (roll, pitch, yaw)
+    voltage: VoltageSample | None = None  # None until the position of the voltage is certain
 
 
 @dataclass(frozen=True)
@@ -106,3 +126,19 @@ class OsdTrace:
     tolerance_ms: float
     video_end: float          # s
     reason: str | None        # None when plan C was accepted
+
+
+@dataclass(frozen=True)
+class VoltageTrace:
+    cycle: int
+    cycles: int
+    view: VoltageSample       # where the voltage is, and every reading of the video
+    times: "np.ndarray"       # video times sampled over the video (s)
+    volts: "np.ndarray"       # the logged voltage under the clock found, as the OSD filters it, NaN between logs
+    windows: "np.ndarray"     # (n, 3): start (s), end (s), residual (s), NaN if too flat to judge, infinite if nothing fits
+    ratio: float              # score of the best position over the runner-up
+    min_ratio: float
+    limit: float              # s, largest residual that agrees
+    video_end: float          # s
+    sd: float | None          # s, None when verification failed
+    reason: str | None        # None when plan D was accepted

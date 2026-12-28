@@ -1,6 +1,7 @@
 """Exercise the station against a temporary library and replace device and YouTube boundaries."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 
@@ -863,6 +864,66 @@ def test_pilot_replays_the_osd_check(rig, size, accepted):
             assert mark_color("◆") == (AMBER if accepted else RED).lower()
             if reason:
                 assert reason in final
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize(("size", "accepted"), [((42, 14), True), ((80, 24), False), ((120, 36), True)])
+def test_pilot_shows_where_and_what_the_voltage_reads(rig, size, accepted):
+    from fpv_ground_station.sync_trace import FlowSample, VoltageCrop, VoltageSample, VoltageTrace
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.model import Recording, Status
+    from fpv_ground_station.tui.scope import OSD_PANEL_MIN_WIDTH, SCENE_SECONDS, SyncReplay, SyncScope
+
+    record = Recording("PICT1.AVI", Status.RENDERED)
+    seconds = np.linspace(0, 60, 600)
+    volts = np.round(4 - seconds / 100, 2)
+    crop = np.tile(np.arange(156, dtype=np.uint8), (52, 1))
+    view = VoltageSample((.03, .89, .23, .96), tuple(VoltageCrop(t, 4 - t / 100, crop) for t in (10., 50.)),
+                         seconds, volts)
+    points = np.full((20, 2), 40, np.float32)
+    for i in range(2):
+        half = replace(view, times=seconds[i * 300:(i + 1) * 300], volts=volts[i * 300:(i + 1) * 300])
+        record.trace.add(FlowSample(np.zeros((96, 120), np.uint8), points, points, np.ones(20, bool), (.08, .72),
+                                    30. * (i + 1), 1., 2., .5, np.linspace(30 * i, 30 * (i + 1), 30), np.ones((3, 30)),
+                                    half), rig.time)
+    windows = np.array([[5., 15., .010], [15., 25., np.nan], [30., 40., -.020], [45., 55., .010 if accepted else np.inf]])
+    logged = np.where((seconds > 5) & (seconds < 55), volts, np.nan)
+    reason = None if accepted else "the first or last window does not follow the logged voltage."
+    record.trace.add(VoltageTrace(1, 1, view, seconds, logged, windows, 9., 2., .05, 60.,
+                                  .012 if accepted else None, reason), rig.time)
+
+    async def drive():
+        app = GroundStationApp(rig.config, station=rig.station)
+        async with app.run_test(size=size) as pilot:
+            replay = SyncReplay(record)
+            await app.push_screen(replay)
+            scope = replay.query_one(SyncScope)
+            await until(pilot, lambda: bool(scope.strips))
+            replay.elapsed = SCENE_SECONDS[type(None)]
+            replay.paint()
+            flow = scope.render().plain
+            assert len(scope.strips) == scope.content_size.height
+            assert ("VOLT" in flow and "3.40v" in flow) == (scope.content_size.height >= 11)
+            await pilot.press("right")
+
+            def at(progress):
+                replay.elapsed = SCENE_SECONDS[VoltageTrace] * progress
+                replay.paint()
+                assert len(scope.strips) == scope.content_size.height
+                return scope.render().plain
+
+            start = at(0)
+            assert "VOLTAGE · plan D" in start and "0 frames read · 0 / 4 windows checked" in start
+            mid = at(.45)
+            wide = scope.content_size.width >= OSD_PANEL_MIN_WIDTH
+            assert "windows checked" in mid and ("3.90v at 0:10" in mid) == wide and "3.50v" not in mid
+            final = at(1)
+            assert "600 frames read" in final and ("3.50v at 0:50" in final) == wide
+            assert ("SYNC LOCK · plan D" in final) == accepted
+            assert ("3 windows agree · sd 12.0 ms" in final) == accepted
+            if not accepted:
+                assert reason in final and "×" in final
 
     asyncio.run(drive())
 
