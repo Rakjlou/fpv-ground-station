@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -34,14 +35,19 @@ def metadata_error(title=None, description=None):
 
 
 @lru_cache(maxsize=4096)  # the views ask for the names of the whole library on every tick
-def flight_label(source):
+def flight_label(source, full=False):
+    """Name a flight after the time of its import, with the year and the seconds in the `full` form."""
     path = Path(source)
     folder = path.parent.name or path.name
-    match = re.fullmatch(r"flight_(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d+))?", folder)
+    match = re.fullmatch(r"flight_(\d{4}-\d{2}-\d{2}_\d{6})(?:_(\d+))?", folder)
     if not match:
         return str(path)
-    date, hour, minute, second, part = match.groups()
-    return f"{date[2:]} {hour}:{minute}:{second}" + (f"·{part}" if part else "")
+    stamp, part = match.groups()
+    return time_label(datetime.strptime(stamp, "%Y-%m-%d_%H%M%S"), full) + (f"·{part}" if part else "")
+
+
+def time_label(at, full=False):
+    return f"{at.day} {at:%b %Y %H:%M:%S}" if full else f"{at.day:>2} {at:%b %H:%M}"
 
 
 @dataclass
@@ -76,6 +82,11 @@ class Meter:
     @property
     def percent(self):
         return min(100, 100 * self.amount // self.total) if self.total else None
+
+    @property
+    def remaining(self):
+        """Seconds left at the average rate, or None."""
+        return (self.total - self.amount) / self.rate if self.rate and self.amount < self.total else None
 
     def update(self, amount, total, at, started=None):
         if self.started is None:
@@ -112,6 +123,7 @@ class ImportJob:
     plan: ImportPlan
     auto_render: bool
     automatic: bool = False
+    started: datetime = field(default_factory=datetime.now)
     cancelled: Event = field(default_factory=Event)
     done: bool = False
     error: str = ""
@@ -152,6 +164,12 @@ class Status(StrEnum):
     PUBLISHING = "Publishing"
     RESUME = "Resume"
     PUBLISHED = "Published"
+
+
+# Statuses whose next step can be done for several ticked flights at once.
+RENDERABLE = (Status.READY,)
+PUBLISHABLE = (Status.RENDERED, Status.RESUME)
+TICKABLE = (*RENDERABLE, *PUBLISHABLE)
 
 
 @dataclass
@@ -249,6 +267,15 @@ class Recording:
     def display_name(self):
         return flight_label(self.source_name or self.name)
 
+    @property
+    def full_name(self):
+        return flight_label(self.source_name or self.name, full=True)
+
+    @property
+    def seconds(self):
+        """Length of the source, or of the published video once its source is gone from the library."""
+        return self.clip.seconds if self.clip else self.saved_render.output_duration if self.saved_render else None
+
     def drop_preview(self):
         """Discard the preview, but remember the flight number that edited text was written for."""
         if self.preview and self.review_number is None and (self.title is not None or self.description is not None):
@@ -263,10 +290,6 @@ class Recording:
     @property
     def sync_error(self):
         return self.render.error if self.status == Status.FAILED and self.sync_failed and self.render else ""
-
-    @property
-    def render_done(self):
-        return self.status in (Status.RENDERED, Status.PUBLISHING, Status.RESUME, Status.PUBLISHED)
 
     @property
     def number(self):

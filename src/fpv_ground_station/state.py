@@ -75,6 +75,7 @@ class Upload:
     tracks: list[str]
     uploaded_at: str
     thumbnail_set: bool = False
+    privacy: str = ""  # YouTube setting at the upload, unknown in older records
 
     @property
     def url(self) -> str:
@@ -189,7 +190,8 @@ def read_upload(data: object) -> Upload:
     if (
         type(upload.index) is not int
         or type(upload.thumbnail_set) is not bool
-        or not all(isinstance(value, str) for value in (upload.title, upload.youtube_id, upload.uploaded_at))
+        or not all(isinstance(value, str) for value in (
+            upload.title, upload.youtube_id, upload.uploaded_at, upload.privacy))
         or not isinstance(upload.playlist_item_id, str | None)
         or not isinstance(upload.tracks, list)
         or not all(isinstance(track, str) for track in upload.tracks)

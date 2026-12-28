@@ -29,7 +29,8 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
-from .model import PANELS, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording, Status, SyncTrace, Templates, metadata_error
+from .model import (PANELS, TICKABLE, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording,
+                    Status, SyncTrace, Templates, metadata_error)
 
 POLL_SECONDS = 1
 PORT_RETRY_SECONDS = 4
@@ -37,6 +38,8 @@ SETTLE_SECONDS = 3  # wait before copying a clip again after another program cha
 PROGRESS_INTERVAL = 0.1
 EVENT_LIMIT = 2000
 TRACE_LIMIT = 5  # recordings that keep their sync trace in memory
+PICTURES_KEPT = 30
+PICTURE_AT = .4  # part of a video before its picture: past the takeoff, before the landing
 SYNC_WORKERS = {ImportDevice.CARD: "sync-card", ImportDevice.DRONE: "sync-drone"}
 SYNC_NAMES = {ImportDevice.CARD: "SD card", ImportDevice.DRONE: "Drone"}
 
@@ -94,7 +97,7 @@ class Station:
         self.flash = self.flash_total = 0
         self.port = None
         self.card_root = None
-        self.download, self.erase, self.auto_render = True, True, True
+        self.erase, self.auto_render = True, True
         self.clips: list[Clip] = []
         self.recordings: list[Recording] = []
         self.import_job: ImportJob | None = None
@@ -129,6 +132,7 @@ class Station:
         self._card_cache = {}
         self._card_scan = None
         self._image_cache = {}
+        self._pictures = {}
         self._render_queue = deque()
         self._traced = []
         self._linking = self._previewing = None
@@ -339,7 +343,7 @@ class Station:
                         image = _thumbnail(path, self._image_cache, images)
                     clip = Clip(item.video, stamp[2], seconds)
                     records.append(Recording(item.relative, status, clip, item, digest, current.render,
-                                             current.upload, image, selected=status == Status.READY))
+                                             current.upload, image, selected=status in TICKABLE))
                 except Exception as exc:
                     records.append(Recording(item.relative, Status.PROBLEM, problem=_error_text(exc)))
             records.extend(Recording(path.name, Status.LINK, folder=path) for path in result.needs_link)
@@ -355,7 +359,8 @@ class Station:
                 name = f"{source} · #{upload.index}" if source in names else source
                 names.add(name)
                 records.append(Recording(name, Status.PUBLISHED if upload.playlist_item_id else Status.PROBLEM,
-                                         digest=digest, upload=upload, source_name=source,
+                                         digest=digest, upload=upload, source_name=source, selected=False,
+                                         saved_render=state.flights[digest].render,
                                          problem="Source missing. Restore it to resume."))
             self._media_cache, self._image_cache = cache, images
             return records, result.notes
@@ -423,7 +428,7 @@ class Station:
     @property
     def running(self):
         return self.importing or bool(self.working.keys() - {
-            "poll", "card", "probe", "reload", "preview", "account", *SYNC_WORKERS.values(),
+            "poll", "card", "probe", "reload", "preview", "account", "picture", *SYNC_WORKERS.values(),
         })
 
     @property
@@ -831,9 +836,9 @@ class Station:
 
     def clip_status(self, clip):
         if self._clip_staged(clip):
-            return "SYNCED"
+            return "COPIED"
         if self.syncing(ImportDevice.CARD) and self.lanes[ImportDevice.CARD].clip == clip.path:
-            return "SYNCING"
+            return "COPYING"
         return "IMPORTED" if clip.imported else "NEW"
 
     @property
@@ -849,9 +854,8 @@ class Station:
         wanted = tuple(c for c in self.clips if c.selected or (automatic and not c.imported))
         card_sync = self.card_loaded and self._sync_available(ImportDevice.CARD) and "eject" not in self.working
         clips = tuple(replace(c) for c in wanted if self._clip_staged(c) or card_sync)
-        use_flash = automatic or self.download
         waiting = self.flash and self._sync_available(ImportDevice.DRONE) and self.drone_ready
-        size = (self.staged_flash.size if self.staged_flash else self.flash if waiting else 0) if use_flash else 0
+        size = self.staged_flash.size if self.staged_flash else self.flash if waiting else 0
         port = self.port if size and size == self.flash and self.drone_ready else None
         erase = automatic or self.erase
         selected = {c.path for c in clips}
@@ -926,6 +930,8 @@ class Station:
                         self._known_stamps.get(c.path) != c.stamp for c in plan.clips):
                     self._fail_armed("A selected SD card clip changed.")
                 return
+        if "picture" in self.working:
+            return  # Windows cannot move a copy that ffmpeg is reading
         erase_card = plan.erase and plan.card == self.card_root
         erase_flash = plan.erase_flash and plan.port == self.port
         if ((erase_card or erase_flash) and "poll" in self.working
@@ -1017,6 +1023,49 @@ class Station:
             self.flash = self._probe_used = 0
 
     @property
+    def devices_in_use(self):
+        """The devices that must stay connected: they are being copied, or the confirmed import will erase them."""
+        plan = self.import_job.plan if self.importing else None
+        released = (Phase.SAFE, Phase.EJECT_REQUIRED)
+        erased = {
+            ImportDevice.CARD: plan and plan.erase and plan.card == self.card_root,
+            ImportDevice.DRONE: plan and plan.erase_flash and plan.port == self.port,
+        }
+        return [device for device in ImportDevice if self.connected(device) and (
+            self.syncing(device) or erased[device]
+            and not (self.committing and self.lanes[device].phase in released))]
+
+    def picture(self, path, seconds):
+        """Return a small picture of a video, or None while it is being read and if it cannot be."""
+        if path not in self._pictures and self.cfg and not self.importing and "picture" not in self.working:
+            cfg = self.cfg
+
+            def work():
+                from .preview import read_picture
+
+                with suppress(FpvError):
+                    return read_picture(media.resolve_binaries(cfg)[0], path, PICTURE_AT * (seconds or 0))
+
+            def finished(image, _):
+                self._pictures[path] = image
+                if len(self._pictures) > PICTURES_KEPT:
+                    del self._pictures[next(iter(self._pictures))]  # the oldest
+
+            self._submit("picture", work, finished)
+        return self._pictures.get(path)
+
+    def flight_picture(self, record):
+        """The thumbnail of a rendered flight, or a picture of its video, even after it moved to done/."""
+        if record.image is not None:
+            return record.image
+        path = record.clip.path if record.clip else self.cfg.done_dir / record.source_name if record.source_name else None
+        return self.picture(path, record.seconds) if path else None
+
+    def clip_picture(self, clip):
+        """A picture of a clip on the card, read from its verified copy to leave the card alone."""
+        return self.picture(self.staged_clips[clip.path].path, clip.seconds) if self._clip_staged(clip) else None
+
+    @property
     def can_eject(self):
         return (sys.platform == "darwin" and self.card_root is not None and not self.stopping
                 and not self.syncing(ImportDevice.CARD) and not self.working.keys() & {"card", "eject"}
@@ -1052,10 +1101,9 @@ class Station:
     def get(self, name):
         return next((r for r in self.recordings if r.name == name), None)
 
-    def imported_record(self, job, *statuses):
-        """Return the first recording of an import, optionally only in the given statuses."""
-        return next((r for r in self.recordings if r.source and r.source.folder in job.folders
-                     and (not statuses or r.status in statuses)), None)
+    def imported_record(self, job):
+        """Return the first recording of an import."""
+        return next((r for r in self.recordings if r.source and r.source.folder in job.folders), None)
 
     @property
     def active_recordings(self):
@@ -1122,6 +1170,7 @@ class Station:
             record.status = Status.FAILED if error else Status.RENDERED
             if not error:
                 record.saved_render, record.thumbnail_index = result
+                record.selected = True
                 record.drop_preview()
             self.reload()
 

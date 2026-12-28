@@ -1,6 +1,12 @@
-"""Present the station as three stages and keep job state out of the views."""
+"""Present the station as one list of flights and keep job state out of the views.
+
+Each flight keeps its line from the import to YouTube. The import section above the list opens when a device arrives.
+The panel on the right shows the flight under the cursor: its picture, its live render, or what it needs. It is built
+again only when `layout_key` changes, and painted on every tick. G does the next step of that flight.
+"""
 
 from asyncio import Lock, to_thread
+from collections import defaultdict
 from functools import partial
 from inspect import isawaitable
 from itertools import groupby, islice
@@ -19,23 +25,46 @@ from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widgets import Button, DataTable, Footer, Input, RichLog, Select, Static, TextArea
 
-from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT
+from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT, render_title
 from ..console import format_clock
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
-from .icons import CARD, DRONE, PAUSE, PLAY, RETRY, RING_COLUMNS, RING_ROWS, ring, sprite
-from .model import ALL_CLIPS, PANELS, VISIBILITIES, Status, Templates, metadata_error
+from .model import (ALL_CLIPS, PANELS, PUBLISHABLE, RENDERABLE, TICKABLE, VISIBILITIES, Status, Templates,
+                    metadata_error, time_label)
 from .scope import SyncReplay, SyncScope, playback
 from .preview import RenderPreview
-from .station import EVENT_LIMIT, Station
-from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SURFACE,
+from .station import EVENT_LIMIT, SYNC_NAMES, Station
+from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SECTION, SURFACE,
                       Checkbox, Rows, SyncControl, Thumbnail, checked, gauge, timeline)
 
-STAGES = ("Import", "Render", "Publish")  # the first letter of each name is its key
-DEVICE_NAMES = {ImportDevice.CARD: "SD CARD", ImportDevice.DRONE: "DRONE"}
-SYNC_SYMBOLS = {"pause": PAUSE, "resume": PLAY, "retry": RETRY}
+DEVICE_WARNINGS = {
+    (): "",
+    (ImportDevice.CARD,): "Do not remove the SD card.",
+    (ImportDevice.DRONE,): "Do not unplug the drone.",
+    (ImportDevice.CARD, ImportDevice.DRONE): "Do not unplug the drone or remove the SD card.",
+}
+SYNC_SYMBOLS = {"pause": "‖", "resume": "▶", "retry": "↻"}
+STEP_NAMES = {"FRAMES": "Rendering", "COPY": "Rendering", "UPLOAD": "Uploading", "DECODE LOGS": "Reading logs"}
+IMPORT_ROW = "\0import"  # key of the line of a running import. No file name can hold this character
+WIDE_COLUMNS = 100      # terminal width from which the list shows all its columns
+WIDE_WIDTHS = (1, 14, 6, 4, 25)  # tick, name, time, number and state
+NARROW_WIDTHS = (1, 14, 17)      # tick, name and state
+STATIC_LINES = ("warning", "youtube", "auto", "card-line", "drone-line", "import-title", "import-result", "import-now",
+                "go", "event-last")
 FIELDS = (Input, TextArea)
 GO_GUARD_SECONDS = .6
+HELP = """I  Open the import section, then import
+G  Do the next step of the flight, or of all ticked flights
+Arrows  Move through the flights
+Space  Tick a flight or a clip   Ctrl+A  Tick all clips
+V  Watch the render in full width, or replay its sync
+K  Link logs   N  Render without telemetry
+E  Edit the title   R  Render again   D  Archive
+O  Open on YouTube   S  Settings   L  Job log
+A  Auto: verify, erase clips + flash, render and publish publicly
+Tab / Shift+Tab  Move between areas
+Esc  Leave a field, go back or stop the job on screen
+Ctrl+P  Commands   Ctrl+Q  Quit"""
 
 
 def line(text="", id=None, classes=None):
@@ -56,30 +85,27 @@ def secondary(text, id):
     return button(text, id, classes="secondary")
 
 
-def watch_buttons(record):
-    return [button("v  Watch sync", "watch-sync")] if record.trace.has_replay else []
-
-
 def split(left, right, id=None):
     return Horizontal(Vertical(*left, classes="left"), Vertical(*right, classes="right"),
                       id=id, classes="split")
 
 
+def count_label(count, noun):
+    return f"{count} {noun}" + ("" if count == 1 else "S" if noun.isupper() else "s")
+
+
 def import_caption(station, plan):
-    if station.config_error:
-        return "CHECK CONFIGURATION"
     if not plan.clips:
-        if not plan.card:
-            return "INSERT THE DVR CARD"
-        return "SELECT CARD CLIPS" if station.card_loaded else "CHECKING CARD CLIPS"
-    count = len(plan.clips)
-    data = "+ BLACKBOX" if plan.flash_size else "WITHOUT BLACKBOX"
+        return "Import"
+    return f"Import {count_label(len(plan.clips), 'clip')}" + (" + blackbox" if plan.flash_size else "")
+
+
+def import_outcome(plan):
+    """Say what happens to the originals after a verified import."""
     if plan.erase:
-        flash = " + FLASH" if plan.erase_flash else " · KEEP FLASH" if plan.flash_size else ""
-        result = "ERASE COPIED CLIPS" + flash
-    else:
-        result = "ERASE FLASH · KEEP CLIPS" if plan.erase_flash else "KEEP ORIGINALS"
-    return f"IMPORT {count} {'CLIP' if count == 1 else 'CLIPS'} {data}\n{result}"
+        flash = " and the flash" if plan.erase_flash else ". Keeps the flash" if plan.flash_size else ""
+        return f"Then erases the copied clips{flash}."
+    return "Then erases the flash. Keeps the clips." if plan.erase_flash else "Keeps the originals."
 
 
 class Confirm(ModalScreen[bool]):
@@ -176,6 +202,14 @@ def duration(seconds):
     return "—" if seconds is None else format_clock(round(seconds))
 
 
+def time_left(meter):
+    return "" if meter.remaining is None else f" · {duration(meter.remaining)} left"
+
+
+def step_name(step):
+    return STEP_NAMES.get(step.name, step.name.capitalize())
+
+
 def transfer(meter):
     if not meter.rate:
         return ""
@@ -183,16 +217,16 @@ def transfer(meter):
     speed = f"{rate / 1000:.0f} KB/s" if rate < 1e6 else f"{rate / 1e6:.1f} MB/s"
     if meter.amount >= meter.total:
         return f"  AVG {speed}"
-    return f"  {speed}  ETA {duration((meter.total - meter.amount) / rate)}"
+    return f"  {speed}  ETA {duration(meter.remaining)}"
 
 
 class StationCommands(Provider):
     def commands(self):
-        for index, name in enumerate(STAGES, 1):
-            yield f"Go to {name.title()}", partial(self.app.show_stage, index)
-            yield f"{name.title()} · GO", partial(self.app.stage_go, index)
-        for label, action in self.app.context_actions().values():
-            yield label, partial(self.app.action_context, action)
+        app = self.app
+        yield "Import", app.action_import
+        yield "GO", app.action_go
+        for label, action in app.context_actions().values():
+            yield label, partial(app.action_context, action)
 
     async def discover(self):
         for label, callback in self.commands():
@@ -208,23 +242,25 @@ class StationCommands(Provider):
 class GroundStationApp(App[None]):
     TITLE = "FPV Ground Station"
     CSS_PATH = "app.tcss"
-    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (100, "-wide")]
+    AUTO_FOCUS = None
+    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (WIDE_COLUMNS, "-wide")]
     COMMANDS = {StationCommands}
     BINDINGS = [
-        *(Binding(name[0].lower(), f"stage({i})", show=False) for i, name in enumerate(STAGES, 1)),
         *(Binding(str(i), f"assign({i})", show=False) for i in range(10)),
+        Binding("i", "import", "Import"),
         Binding("g", "go", "GO"),
+        *(Binding(key, f"context('{action}')", label) for key, label, action in (
+            ("space", "Select", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
+            ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
+            ("n", "No telemetry", "plain"), ("e", "Edit title", "edit"), ("r", "Render again", "reroll"),
+            ("o", "Open", "open"), ("v", "Watch", "watch"), ("s", "Settings", "settings"),
+            ("d", "Archive", "archive"),
+        )),
         Binding("a", "auto", show=False),
         Binding("l", "log", "Log"),
         Binding("question_mark", "help", "Help", key_display="?"),
-        Binding("ctrl+q,ctrl+c", "quit", "Quit", priority=True),
+        Binding("ctrl+q,ctrl+c", "quit", "Quit", show=False, priority=True),
         Binding("escape", "leave", show=False, priority=True),
-        *(Binding(key, f"context('{action}')", label) for key, label, action in (
-            ("space", "Toggle", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
-            ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
-            ("o", "Open", "open"), ("t", "Templates", "templates"), ("v", "Watch sync", "watch"),
-            ("d", "Archive", "archive"),
-        )),
     ]
 
     def __init__(self, config_path: Path, *, station: Station | None = None):
@@ -239,31 +275,50 @@ class GroundStationApp(App[None]):
         self.draw_lock = Lock()
         self.painted = {}
         self.log_count = 0
-        self.stage, self.linking = 1, False
+        self.focus_name = ""       # the flight on screen, or IMPORT_ROW
+        self.import_open = False
+        self.connected = set()     # devices seen on the last tick, to notice a new one
+        self.panel = ""            # "link", "settings" or "review" while one of them covers the flight
+        self.wide = False          # the live view of a render covers the list
         self.saving_links = False
-        self.render_focus = self.publish_focus = ""
         self.follow_import = False
-        self.follow_auto = False
-        self.import_action = None
-        self.handoff = None
+        self.followed_auto = self.followed_batch = self.followed_render = None
         self.go_guard = 0.0
-        self.body_key = None
-        self.focus_import = True
+        self.named, self.suffixes = [], {}  # the flights that flight_name knows, and what tells them apart
+        self.body_key = self.shown_actions = None
 
     def compose(self):
-        with Horizontal(id="stages"):
-            for i, name in enumerate(STAGES, 1):
-                yield button(name, f"stage-{i}")
-            yield line(id="devices")
-            yield button("A AUTO OFF", "auto", tooltip="Verify, erase clips + flash, render and publish publicly")
-        yield VerticalScroll(id="view")
-        yield Horizontal(button("g  Import", "go"), id="actions")
+        s = self.station
+        with Horizontal(id="header"):
+            yield line("FPV GROUND STATION", id="app-title")
+            yield line(id="warning")
+            with Horizontal(id="account"):
+                yield line(id="youtube")
+                yield button("A AUTO OFF", "auto",
+                             tooltip="Verify, erase clips + flash, render and publish publicly")
+        with Horizontal(id="body"):
+            with Vertical(id="left"):
+                with Vertical(id="import"):
+                    yield button("▸ IMPORT", "import-title")
+                    with Vertical(id="import-room"):
+                        for device in ImportDevice:
+                            yield SyncControl(partial(self.activate_sync, device), partial(self.paint_device, device),
+                                              id=f"{device.name.lower()}-line", classes="device", markup=False)
+                        yield line(id="import-result")
+                        with Horizontal(id="import-options"):
+                            yield Checkbox("Erase originals", s.erase, id="default-erase", compact=True)
+                            yield button("i  Import", "import-now")
+                            yield button("Eject", "eject")
+                yield Rows(("",) * len(WIDE_WIDTHS), [], widths=WIDE_WIDTHS, id="flights")
+            yield VerticalScroll(id="detail", can_focus=False)
+        yield Horizontal(button("g  GO", "go"), id="actions")
         yield line(id="event-last")
         yield RichLog(id="event-log", max_lines=EVENT_LIMIT, min_width=1, wrap=True, auto_scroll=False)
-        yield Footer(compact=True)
+        yield Footer(compact=True, show_command_palette=False)
 
     async def on_mount(self):
         self.query_one("#event-log").display = False
+        self.query_one("#flights").focus()
         self.station.start()
         self.station.tick()
         await self.redraw()
@@ -282,83 +337,130 @@ class GroundStationApp(App[None]):
             return
         if isinstance(self.screen, ModalScreen):
             return
+        connected = {device for device in ImportDevice if s.connected(device)}
+        if connected - self.connected and not (self.panel or self.wide or s.importing
+                                               or isinstance(self.focused, FIELDS)):
+            self.open_import()
+            # The user may be pressing I to open it. That press must not import, and erase, right away.
+            self.go_guard = monotonic() + GO_GUARD_SECONDS
+        self.connected = connected
         if self.saving_links and "link" not in s.working:
             self.saving_links = False
             if s.links is None:
-                self.linking = False
-                self.render_focus = ""
-        job = s.import_job
-        if s.auto_job:
-            self.follow_auto = True
-            self.stage = 1 if not s.auto_job.done else 3 if s.batch else 2
-        elif self.follow_auto:
-            self.follow_auto = False
-            if s.auto:
-                self.stage = 1
-        if s.batch:
-            self.publish_focus = s.batch[0].name  # if the batch stops here, the user must see why
-        if self.follow_import and job and job.error:
-            self.leave_flow()
-        if self.follow_import and job and job.folders and self.stage in (1, 2):
-            target = next((r for r in s.recordings if r.folder in job.folders and s.can_link(r)), None)
-            if self.stage == 1 and target:
-                self.stage, self.linking, self.render_focus = 2, True, target.name
-                self.go_guard = monotonic() + GO_GUARD_SECONDS
-                s.inspect_links(target)
-            elif job.auto_render and not self.linking:
-                if record := s.imported_record(job, Status.RENDERING, Status.QUEUED, Status.FAILED):
-                    self.stage, self.render_focus = 2, record.name
-                    if record.status == Status.FAILED:
-                        self.leave_flow()
-                elif record := s.imported_record(job, Status.RENDERED):
-                    self.open_publish(record)
-        if self.handoff:
-            record = s.get(self.handoff)
-            if record is None or record.status == Status.FAILED:
-                self.handoff = None
-            elif record.status == Status.RENDERED and not any(
-                    r.status in (Status.RENDERING, Status.QUEUED) for r in self.render_queue):
-                self.open_publish(record)
-        if self.stage == 3 and not s.batch:
-            s.prepare_publish(self.publish_record)
+                self.close_panel()
+        if s.auto_job is not self.followed_auto:
+            self.followed_auto = s.auto_job
+            if s.auto_job:
+                self.show_import_row()
+        if self.follow_import and not self.linking:
+            self.follow()
+        rendering = s.active(Status.RENDERING)
+        if rendering is not self.followed_render:
+            # Go on to the next render, unless the user looks at something else.
+            if rendering and self.followed_render and self.focus_name == self.followed_render.name:
+                self.focus_name = rendering.name
+            if rendering:
+                self.followed_render = rendering
+        current = s.batch[0] if s.batch else None
+        if current is not self.followed_batch:
+            self.followed_batch = current
+            if current:  # if the batch stops here, the user must see why
+                self.focus_name = current.name
+        if self.wide and not self.live_record:
+            self.set_wide(False)
+        if not s.batch:
+            if self.panel == "review":
+                s.prepare_publish(next((r for r in self.publish_batch if r.status == Status.RENDERED), None))
+            else:
+                s.prepare_publish(self.record)
         await self.redraw()
 
-    def open_publish(self, record):
-        self.stage, self.publish_focus, self.linking = 3, record.name, False
-        self.go_guard = monotonic() + GO_GUARD_SECONDS
-        self.leave_flow()
+    def follow(self):
+        """Stay on an import until its flight is in the list, then on its logs if they need links."""
+        s, job = self.station, self.station.import_job
+        if not job.done:
+            return
+        if job.error or not job.folders:
+            self.follow_import = False
+            self.open_import()
+        elif records := self.imported_records:
+            self.focus_name = records[0].name
+            if records[0].status == Status.LINK and s.can_link(records[0]):
+                self.panel = "link"
+                self.go_guard = monotonic() + GO_GUARD_SECONDS
+                s.inspect_links(records[0])
+            else:
+                self.follow_import = False
 
-    def leave_flow(self):
-        self.handoff, self.follow_import = None, False
+    @property
+    def imported_records(self):
+        folders = self.station.import_job.folders
+        return [r for r in self.station.recordings if (r.source.folder if r.source else r.folder) in folders]
+
+    def open_import(self):
+        self.import_open = True
+        self.query_one("#import-title").focus(scroll_visible=False)
+
+    def fold_import(self):
+        self.import_open = False
+        self.query_one("#flights").focus(scroll_visible=False)
+
+    def show_import_row(self):
+        self.panel, self.follow_import, self.focus_name = "", True, IMPORT_ROW
+        self.fold_import()
+
+    def set_wide(self, wide):
+        self.wide = wide
+        self.query_one("#go" if wide else "#flights").focus(scroll_visible=False)
+        self.query_one("#left").display = not wide
 
     def on_descendant_focus(self, event: events.DescendantFocus):
+        if event.widget.id == "flights":
+            self.import_open = False
         if isinstance(event.widget, FIELDS) or isinstance(event.widget.parent, Select):
-            self.leave_flow()
+            self.follow_import = False
 
     @property
-    def render_queue(self):
-        return [r for r in self.station.recordings if not r.render_done]
+    def todo(self):
+        """Unpublished flights, the most recent first."""
+        return [r for r in reversed(self.station.recordings) if r.status != Status.PUBLISHED]
 
     @property
-    def render_record(self):
-        queue = self.render_queue
-        return (self.station.active(Status.RENDERING)
-                or next((r for r in queue if r.name == self.render_focus), queue[0] if queue else None))
+    def published(self):
+        """Published flights, the highest number first."""
+        return sorted((r for r in self.station.recordings if r.status == Status.PUBLISHED), key=lambda r: -r.number)
 
     @property
-    def render_target(self):
-        return next((r for r in self.publish_records if r.status in (Status.RENDERED, Status.RESUME)), None)
+    def import_row(self):
+        """An import has its own line until its flight is in the library."""
+        s = self.station
+        return s.importing or bool(self.follow_import and s.import_job.done and s.import_job.folders
+                                   and not self.imported_records)
 
     @property
-    def publish_records(self):
-        return [r for r in self.station.recordings if r.status in (Status.RENDERED, Status.PUBLISHING, Status.RESUME)]
+    def record(self):
+        """The flight on screen."""
+        if self.focus_name == IMPORT_ROW and self.import_row:
+            return None
+        s = self.station
+        return s.get(self.focus_name) or s.active(Status.RENDERING) or next(iter(self.todo or self.published), None)
 
     @property
-    def publish_record(self):
-        if self.station.batch:
-            return self.station.batch[0]
-        records = self.publish_records
-        return next((r for r in records if r.name == self.publish_focus), records[0] if records else None)
+    def live_record(self):
+        r = self.record
+        return r if r and r.status == Status.RENDERING else None
+
+    def batch(self, statuses):
+        """The ticked flights in these statuses, the oldest first, or else the flight on screen."""
+        ticked = [r for r in self.station.recordings if r.selected and r.status in statuses]
+        r = self.record
+        return ticked or ([r] if r and r.status in statuses else [])
+
+    @property
+    def publish_batch(self):
+        if self.panel == "review":  # only the ticked ones, so that Space can leave out the last one too
+            return [r for r in self.station.recordings if r.selected and r.status in PUBLISHABLE]
+        return self.batch(PUBLISHABLE)
 
     def show_preview(self, record):
         if not record or record.render_frame is None:
@@ -366,23 +468,37 @@ class GroundStationApp(App[None]):
         scenes = record.trace.later
         return not scenes or playback(scenes, self.station.clock()) == (len(scenes) - 1, 1.0)
 
-    def layout_key(self):
+    @property
+    def mode(self):
+        """What the panel on the right shows."""
         s = self.station
-        if self.stage == 1:
-            return (1,)
-        if self.stage == 2:
-            if self.linking:
-                return (2, "link", id(s.links), s.link_error, "link" in s.working)
-            r = self.render_record
-            return (2, tuple((record.name, record.status) for record in self.render_queue), r.name if r else None,
-                    bool(r and r.source and r.source.logs), r.sync_failed if r else False,
-                    bool(r and r.trace), bool(r and r.trace.has_replay), self.show_preview(r),
-                    s.cfg and (s.cfg.overlay_style, s.cfg.trim_idle), self.archive_target is not None)
-        r = self.publish_record
-        return (3, tuple((record.name, record.status) for record in self.publish_records),
-                r.name if r else None, id(r.preview) if r else None, id(r.image) if r else None,
-                s.authorized, s.playlist_label, s.youtube.detail, r.pending if r else None,
-                bool(r and r.trace.has_replay), tuple(s.playlists.items()), bool(s.batch), id(s.last_upload), bool(s.cfg))
+        if not s.cfg or s.config_error:
+            return "config"
+        if self.panel:
+            return self.panel
+        if self.import_open and s.clips and not s.importing:
+            return "clips"
+        if self.record:
+            return "flight"
+        return "importing" if self.import_row else "empty"
+
+    def layout_key(self):
+        s, mode = self.station, self.mode
+        if mode == "config":
+            return mode, s.config_error
+        if mode == "link":
+            return mode, id(s.links), s.link_error, "link" in s.working
+        if mode == "settings":
+            return (mode, s.authorized, s.youtube.detail, s.playlist_label, tuple(s.playlists.items()),
+                    s.cfg.overlay_style, s.cfg.trim_idle, s.auto_render, "account" in s.working)
+        if mode == "review":
+            return mode, tuple((r.name, r.status, r.visibility) for r in self.publish_batch)
+        if mode == "flight":
+            r = self.record
+            return (mode, r.name, r.status, r.sync_failed, bool(r.trace), r.trace.has_replay, self.show_preview(r),
+                    id(r.preview), r.pending, bool(s.batch), s.auto, s.can_link(r), self.archive_target is r,
+                    r.publish.error if r.publish else "")
+        return mode,
 
     def set_text(self, id, value, *, layout=False):
         before = self.painted.get(id)
@@ -390,6 +506,13 @@ class GroundStationApp(App[None]):
             layout = layout or before is None or str(before).count("\n") != str(value).count("\n")
             self.painted[id] = value
             self.query_one("#" + id, Static).update(value, layout=layout)
+
+    def set_label(self, id, value):
+        if self.painted.get(id) != value:
+            self.painted[id] = value
+            button = self.query_one("#" + id, Button)
+            button.label = value
+            button.refresh(layout=True)  # a new label alone keeps the old width
 
     async def redraw(self):
         # The timer and an input handler can both try to mount a view.
@@ -399,140 +522,80 @@ class GroundStationApp(App[None]):
             await self.draw()
 
     async def draw(self):
-        s = self.station
         key = self.layout_key()
         if key != self.body_key:
+            entering = self.body_key is None or key[0] != self.body_key[0]
             self.body_key = key
-            view = self.query_one("#view")
-            self.screen.set_class(self.stage == 1, "import-stage")
-            self.focus_import = self.stage == 1
-            old = self.query_one_optional(Rows)
-            old_row = old.cursor_row if old else 0
-            old_id = old.id if old else None
-            await view.remove_children()
+            detail = self.query_one("#detail")
+            if entering or (self.focused and detail in self.focused.ancestors):
+                # Leave the widgets that go away, on a side that keeps the import section as it is.
+                self.query_one("#go" if self.wide else "#import-title" if self.import_open else "#flights").focus(
+                    scroll_visible=False)
+            await detail.remove_children()
             if not self.is_running:
                 return
-            await view.mount_all(compose(view, self.build_view()))
+            await detail.mount_all(compose(detail, getattr(self, f"{key[0]}_view")()))
             if not self.is_running or isinstance(self.screen, ModalScreen):
                 return
             if key != self.layout_key():
                 self.body_key = None
                 return
-            view.scroll_home(animate=False)
-            table = self.query_one_optional(Rows)
-            focus = table if table and table.row_count else self.query_one("#go")
-            if table and table.row_count:
-                names = [name for name, _ in table.cells]
-                if table.id in ("recordings", "publish-list"):
-                    record = self.render_record if table.id == "recordings" else self.publish_record
-                    if record and record.name in names:
-                        table.move_cursor(row=names.index(record.name), scroll=False)
-                elif table.id == old_id:
-                    table.move_cursor(row=min(old_row, table.row_count - 1), scroll=False)
-            focus.focus(scroll_visible=False)
-            self.painted.clear()
-            self.refresh_bindings()
+            detail.scroll_home(animate=False)
+            for id in [id for id in self.painted if id not in STATIC_LINES]:
+                del self.painted[id]
+            target = {"link": "#logs", "clips": "#clips", "settings": "#authorize"}.get(key[0])
+            if target and (table := self.query_one_optional(target)) and (key[0] != "clips" or len(self.station.clips) > 1):
+                table.focus(scroll_visible=False)
         self.paint_header()
+        self.paint_import()
+        self.paint_flights()
         caption, action = self.go_state()
-        self.import_action = action if self.stage == 1 else None
-        go = self.query_one("#go", Button)
-        if go.label.plain != f"g  {caption}":
-            go.label = f"g  {caption}"
-        go.disabled = action is None or s.stopping
+        self.set_label("go", f"g  {caption}")
+        self.query_one("#go").disabled = action is None or self.station.stopping
+        s = self.station
         message = s.flow_error or s.events[-1]
         if s.auto and not s.auto_job:
             message = f"Auto · verified erase → sync → render → PUBLIC / {s.playlist_label}"
-        elif self.stage == 1 and not s.import_job and message == "Watching USB and card reader.":
-            message = "Auto · 1 clip + blackbox → verified erase → render → PUBLIC"
         self.set_text("event-last", message)
         if self.log_open and self.log_count != s.event_count:
             self.paint_events()
-        self.paint_view()
-
-    def device_lamp(self, name, device):
-        s = self.station
-        if device is s.drone:
-            working = "probe" in s.working or s.syncing(ImportDevice.DRONE) or bool(s.drone.short_detail)
-            online = bool(s.port)
-        elif device is s.card:
-            working = bool(s.working.keys() & {"card", "eject"}) or s.syncing(ImportDevice.CARD)
-            online = bool(s.card_root)
-        else:
-            working = bool(s.working.keys() & {"account", "publish", "preview"})
-            online = s.authorized
-        if working or device.lamp == "busy" or (device is s.card and device.lamp == "attention"):
-            symbol, color = "◆", AMBER
-        elif online and device.lamp in ("ready", "safe"):
-            symbol, color = "●", GREEN
-        else:
-            symbol, color = "○", MUTED
-        return Text(f"{symbol} {name}", f"bold {color}")
+        self.paint_detail()
+        actions = self.context_actions()
+        if actions != self.shown_actions:
+            self.shown_actions = actions
+            self.refresh_bindings()
 
     def paint_header(self):
         s = self.station
-        lamps = (self.device_lamp("Drone", s.drone), self.device_lamp("SD", s.card),
-                 self.device_lamp("YT" if self.size.width < 100 else "YouTube", s.youtube))
-        self.set_text("devices", Text("   ").join(lamps))
+        used, erasing = s.devices_in_use, any(lane.phase == Phase.ERASING for lane in s.lanes.values())
+        warning = DEVICE_WARNINGS[tuple(used)]
+        if not used and s.card_root and s.card.lamp == "attention":
+            warning = "Eject the SD card before you remove it."
+        self.set_text("warning", Text(f"! {warning}" if warning else "", f"bold {RED if erasing else AMBER}"), layout=True)
+        working = bool(s.working.keys() & {"account", "publish", "preview"})
+        symbol, color = ("◆", AMBER) if working else ("●", GREEN) if s.authorized else ("○", MUTED)
+        self.set_text("youtube", Text(f"{symbol} {'YT' if self.narrow else 'YouTube'}", f"bold {color}"), layout=True)
         auto = self.query_one("#auto", Button)
-        label = "A AUTO ON" if s.auto else "A AUTO OFF"
-        if auto.label.plain != label:
-            auto.label = label
+        self.set_label("auto", "A AUTO ON" if s.auto else "A AUTO OFF")
         auto.set_class(s.auto, "on")
         auto.disabled = not self.can_toggle_auto()
-        counts = (len(s.plan.clips) if not s.importing else 0, len(self.render_queue), len(self.publish_records))
-        for index, (name, count) in enumerate(zip(STAGES, counts), 1):
-            tab = self.query_one(f"#stage-{index}", Button)
-            label = f"{name[0].lower()}  {name}" + (f" {count}" if count else "")
-            if tab.label.plain != label:
-                tab.label = label
-            tab.set_class(index == self.stage, "current")
+
+    @property
+    def narrow(self):
+        return self.size.width < WIDE_COLUMNS
 
     def can_toggle_auto(self):
         s = self.station
         return s.auto or bool(s.cfg and not s.config_error and not s.running and not s.batch
-                              and not self.linking and not self.handoff and not self.follow_import)
+                              and not self.linking and not self.follow_import)
 
     async def action_auto(self):
         if self.can_toggle_auto():
             self.station.set_auto(not self.station.auto)
-            self.leave_flow()
-            if self.station.auto:
-                self.stage = 1
+            self.follow_import, self.panel = False, ""
             await self.redraw()
 
-    def build_view(self):
-        return (self.import_view, self.render_view, self.publish_view)[self.stage - 1]()
-
-    def import_view(self):
-        s = self.station
-        with Vertical(id="import-layout"):
-            with Horizontal(id="sources"):
-                for device in ImportDevice:
-                    key = device.name.lower()
-                    with Vertical(classes="source"):
-                        with Horizontal(classes="source-icon"):
-                            yield SyncControl(partial(self.activate_sync, device), partial(self.paint_source, device),
-                                              id=f"{key}-ring", classes="icon", markup=False)
-                        yield line(id=f"{key}-state", classes="source-info")
-                        yield line(id=f"{key}-detail", classes="source-info muted")
-                        with Horizontal(classes="source-action"):
-                            yield line(id=f"{key}-hint", classes="source-info muted")
-                            if device == ImportDevice.CARD:
-                                yield button("Eject", "eject")
-            table = Rows(("", "Clip", "Time", "Size", "Status"), [], id="clips", widths=(1, 24, 7, 10, 9))
-            table.display = False
-            yield table
-            with Horizontal(id="import-options"):
-                yield Checkbox("Erase after import", s.erase, id="default-erase", compact=True)
-                yield Checkbox("Blackbox", s.download, id="download", compact=True)
-            with Horizontal(id="import-outcome"):
-                yield line(id="import-result")
-                yield button("Cancel import", "stop-import")
-                yield button("Reload", "reload")
-
-    def clip_cells(self, clip):
-        return (checked(clip.selected), clip.name, duration(clip.seconds),
-                f"{clip.size / 1e6:.0f} MB", self.station.clip_status(clip))
+    # The import section
 
     def activate_sync(self, device):
         s = self.station
@@ -542,64 +605,342 @@ class GroundStationApp(App[None]):
         elif action:
             s.resume_sync(device)
 
-    def flight_name(self, record):
-        name = record.display_name
-        if record.clip:
-            # Several video-only clips can share one timestamp. Keep the suffix visible in Publish.
-            siblings = [r.name for r in self.station.recordings if r.display_name == name]
-            if len(siblings) > 1 and record.name in siblings:
-                return f"{name}·{siblings.index(record.name) + 1}"
-        return name
+    def device_state(self, device):
+        """What is on a device, how far its copy is (or None), then its state and color."""
+        s, card = self.station, device == ImportDevice.CARD
+        lane, lamp = s.lanes[device], s.card if card else s.drone
+        live, active = s.connected(device), s.syncing(device)
+        job = s.import_job
+        committing = bool(s.committing and (job.plan.clips if card else job.plan.flash_size) and not active)
+        if card:
+            meter, verified, wanted = s.card_meter
+            synced = bool(wanted and verified == wanted) or bool(s.staged_clips and not wanted)
+            count = wanted or len(s.clips)
+            detail = f"{count} {'new ' if wanted else ''}{'clip' if count == 1 else 'clips'}" if (
+                live or s.staged_clips) else "No card"
+        else:
+            meter, synced = lane.meter, s.staged_flash is not None
+            size = s.staged_flash.size if synced else s.flash
+            detail = f"{size / 1e6:.1f} MB blackbox" if size else "Empty" if live else "Not connected"
+        fraction = (meter.percent or 0) / 100
+        if lane.phase == Phase.ERASING:
+            return detail, 1, "Erasing", RED
+        if committing and lane.phase in (Phase.SAFE, Phase.EJECT_REQUIRED):
+            # This device is done, even if the import still works on the other one.
+            return detail, 1, "Eject it" if lane.phase == Phase.EJECT_REQUIRED else "Safe to unplug", GREEN
+        if card and "eject" in s.working:
+            return detail, None, "Ejecting…", AMBER
+        if committing:
+            return detail, 1, "Importing…", AMBER
+        if active and lane.cancelled.is_set() and live:
+            return detail, fraction, "Pausing…", MUTED
+        if lane.error and live:
+            return detail, fraction, "Failed", RED
+        if live and lane.stopped:
+            return detail, fraction, "Paused", MUTED
+        if active:
+            if lane.phase == Phase.VERIFYING:
+                return detail, fraction, "Verifying", AMBER
+            return detail, fraction, f"{meter.percent or 0}%{time_left(meter)}", AMBER
+        if synced:
+            return detail, 1, "✓ Copied", GREEN
+        if not live:
+            return detail, None, "", MUTED
+        if not card and lamp.lamp == "attention":
+            return lamp.short_detail or "Checking", None, "", AMBER
+        if card and not s.card_loaded:
+            return "Checking", None, "", AMBER
+        return detail, None, "Eject it" if card and lamp.lamp == "attention" else "Safe to unplug", MUTED
 
-    def render_rows(self):
-        rows = []
-        for r in self.render_queue:
-            badge = Text("Link logs", AMBER) if r.status == Status.LINK else (
-                "Blackbox" if r.source and r.source.logs else "Video only" if r.source else "Unknown")
-            rows.append((r.name, (checked(r.selected) if r.status == Status.READY else "", self.flight_name(r),
-                                  duration(r.clip.seconds if r.clip else None), badge,
-                                  Text(r.status, RED) if r.status in (Status.FAILED, Status.PROBLEM) else r.status)))
+    def paint_device(self, device):
+        s, id = self.station, f"{device.name.lower()}-line"
+        control = self.query_one_optional("#" + id, SyncControl)
+        if control is None or not control.is_mounted:
+            return
+        action = s.sync_action(device)
+        control.available = bool(action)
+        control.tooltip = s.lanes[device].error or None
+        detail, fraction, state, color = self.device_state(device)
+        live = s.connected(device)
+        symbol = "○" if not live else "●" if color in (GREEN, MUTED) else "◆"
+        text = Text(f" {symbol}", GREEN if live and symbol == "●" else color).append(f" {SYNC_NAMES[device]:<8}", "bold")
+        if not self.narrow or fraction is None:
+            text.append(f"{detail:<17}", MUTED)
+        if action and (control.is_mouse_over or control.has_focus):
+            state, color = f"{SYNC_SYMBOLS[action]} Press to {action}", OSD_WHITE
+        if fraction is not None:
+            text.append_text(gauge(fraction, 7, color)).append(" ")
+        self.set_text(id, text.append(state, color))
+
+    def import_result(self):
+        """One line on the import: its error, what it did, or what the button will do."""
+        s, job = self.station, self.station.import_job
+        errors = [lane.error for device, lane in s.lanes.items() if lane.error and s.connected(device)]
+        if errors:
+            return Text(errors[0], RED)
+        if s.armed:
+            return Text("Waiting for the verified copies.", AMBER)
+        plan = s.plan
+        if plan.clips:
+            return Text(import_outcome(plan), MUTED)
+        if job and job.done and (job.error or job.result):
+            return Text(job.error or job.result, RED if job.error else GREEN)
+        if s.drone.lamp == "attention" and s.port:
+            return Text(s.drone.detail, AMBER)
+        return Text("Tick a clip to import it." if s.clips else "Plug in the drone or the SD card.", MUTED)
+
+    def paint_import(self):
+        s = self.station
+        title = Text().append("▾ IMPORT" if self.import_open else "▸ IMPORT")
+        if not self.import_open and not s.importing:
+            for device in ImportDevice:
+                _, fraction, _, _ = self.device_state(device)
+                if fraction is not None and s.connected(device):
+                    title.append("   " if len(title) < 9 else " · ", MUTED).append(
+                        f"{SYNC_NAMES[device]} " + ("✓" if fraction >= 1 else f"{fraction:.0%}"),
+                        GREEN if fraction >= 1 else AMBER)
+        self.set_label("import-title", title)
+        self.query_one("#import").set_class(self.import_open, "open")
+        self.query_one("#import-room").display = self.import_open
+        if not self.import_open:
+            return
+        for device in ImportDevice:
+            self.paint_device(device)
+        result = self.import_result()
+        self.set_text("import-result", result, layout=True)
+        frozen = s.auto or s.importing
+        option = self.query_one("#default-erase", Checkbox)
+        with option.prevent(Checkbox.Changed):
+            option.value = s.auto or s.erase
+        option.disabled = frozen or not s.cfg
+        now = self.query_one("#import-now", Button)
+        self.set_label("import-now", f"i  {import_caption(s, s.plan)}")
+        now.disabled = frozen or not s.can_import
+        self.query_one("#eject", Button).display = s.can_eject  # also while paused: the way to take the card out early
+
+    # The list of flights
+
+    def flight_name(self, record, full=False):
+        """Add a suffix where several flights share one minute, or several clips without logs share one folder."""
+        recordings = self.station.recordings
+        if self.named != [r.name for r in recordings]:
+            self.named, self.suffixes = [r.name for r in recordings], {}
+            siblings = defaultdict(list)
+            for r in recordings:
+                siblings[r.display_name].append(r.name)
+            for names in siblings.values():
+                if len(names) > 1:
+                    self.suffixes |= {name: f"·{i}" for i, name in enumerate(names, 1)}
+        return (record.full_name if full else record.display_name) + self.suffixes.get(record.name, "")
+
+    def flight_state(self, record):
+        status = record.status
+        if status in (Status.RENDERING, Status.PUBLISHING):
+            job = record.render if status == Status.RENDERING else record.publish
+            step, name = job.step, step_name(job.step)
+            if step.meter.percent is None:
+                return Text(name, AMBER)
+            # The other steps last seconds.
+            left = time_left(step.meter) if step.name in ("FRAMES", "COPY", "UPLOAD") else ""
+            return Text(f"{name} {step.meter.percent}%{left}", AMBER)
+        if status == Status.FAILED:
+            return Text("Sync failed" if record.sync_failed else "Render failed", RED)
+        if status == Status.RENDERED and record.publish and record.publish.error:
+            return Text("Publish failed", RED)
+        if status == Status.PUBLISHED:
+            return Text((record.upload.privacy or "published").capitalize(), MUTED)
+        name, color = {
+            Status.READY: ("Ready to render", OSD_WHITE), Status.QUEUED: ("Queued", OSD_WHITE),
+            Status.LINK: ("Link logs", AMBER), Status.PROBLEM: ("Problem", RED),
+            Status.RENDERED: ("Ready to publish", GREEN), Status.RESUME: ("Finish publishing", AMBER),
+        }[status]
+        return Text(name, color)
+
+    def import_state(self):
+        s = self.station
+        for device, name in ((ImportDevice.CARD, "SD card"), (ImportDevice.DRONE, "drone")):
+            if s.lanes[device].phase == Phase.ERASING:
+                return Text(f"Erasing {name}", RED)
+        if not s.armed:
+            return Text("Importing", AMBER)
+        copies = [100 * self.device_state(device)[1] for device in ImportDevice if self.device_state(device)[1] is not None]
+        return Text(f"Copying {min(copies, default=0):.0f}%", AMBER)
+
+    def flight_rows(self):
+        def row(key, tick, name, seconds, number, state, color=""):
+            cells = (tick, Text(name, color), Text(f"{duration(seconds):>6}", color), Text(number, color), state)
+            return key, (*cells[:2], state) if self.narrow else cells
+
+        def section(key, title=""):
+            return SECTION + key, tuple(Text(title if i == 1 else "", f"bold {MUTED}")
+                                        for i in range(len(NARROW_WIDTHS if self.narrow else WIDE_WIDTHS)))
+
+        rows = [section("todo", "TO DO")]
+        if self.import_row:
+            job = self.station.import_job
+            lengths = [clip.seconds for clip in job.plan.clips]
+            rows.append(row(IMPORT_ROW, "", time_label(job.started), None if None in lengths else sum(lengths), "",
+                            self.import_state()))
+        for r in self.todo:
+            tick = checked(r.selected) if r.status in TICKABLE else "!" if r.status in (
+                Status.FAILED, Status.PROBLEM, Status.LINK) else ""
+            rows.append(row(r.name, tick, self.flight_name(r), r.seconds,
+                            f"#{r.number}" if r.number else "", self.flight_state(r)))
+        if len(rows) == 1:
+            rows.append(section("none", "Nothing to do"))
+        if published := self.published:
+            rows += [section("gap"), section("published", "PUBLISHED")]
+            rows += [row(r.name, "", self.flight_name(r), r.seconds, f"#{r.number}", self.flight_state(r), MUTED)
+                     for r in published]
         return rows
 
-    def render_view(self):
-        s, r = self.station, self.render_record
-        if self.linking:
-            yield self.link_view()
-            return
-        with Vertical(id="render-body"):
-            if r and r.status == Status.RENDERING:
-                yield line(self.flight_name(r), classes="section")
-                yield line(id="pipeline")
-                if self.show_preview(r):
-                    yield RenderPreview(r, id="render-preview")
-                elif r.trace:
-                    yield SyncScope(r, id="sync-scope")
-                yield Horizontal(button("Stop render", "stop-render"), *watch_buttons(r), classes="buttons")
-                return
-            if r:
-                yield Rows(("", "Flight", "Time", "Telemetry", "Status"), self.render_rows(),
-                           widths=(1, 32, 6, 10, 10), id="recordings")
-            else:
-                yield line("✓  Render queue empty", classes="muted")
-            if r and r.status == Status.PROBLEM:
-                yield line(Text(r.problem, RED))
-            if r and r.status == Status.FAILED:
-                yield line(id="pipeline")
-                if r.sync_failed:
-                    if s.can_link(r):
-                        yield button("Link logs", "link")
-                    yield button("Render without telemetry", "plain")
-                yield from watch_buttons(r)
-            if r and r.status in (Status.FAILED, Status.PROBLEM) and self.archive_target is r:
-                yield secondary("Archive", "archive")
-            if s.cfg:
-                with Horizontal(id="render-options"):
-                    yield select("default-panels", PANELS.keys(), s.panels_for())
-                    yield Checkbox("Trim idle", s.trim_for(), id="default-trim", compact=True)
-                    yield Checkbox("Render on import", s.auto_render, id="auto-render", compact=True)
-                    yield button("Add tracks", "add-music", disabled="music" in s.working)
-            if r and r.sync_error and r.trace:
+    def paint_flights(self):
+        table = self.query_one("#flights", Rows)
+        rows, widths = self.flight_rows(), NARROW_WIDTHS if self.narrow else WIDE_WIDTHS
+        resized = table.widths != widths
+        if resized:
+            table.widths, table.headings = widths, ("",) * len(widths)
+        if resized or table.names != [key for key, _ in rows]:
+            table.replace(rows, columns=resized)
+        else:
+            self.paint_rows("flights", [cells for _, cells in rows])
+        r = self.record
+        name = r.name if r else IMPORT_ROW
+        if name in table.names and table.names.index(name) != table.cursor_row:
+            table.move_cursor(row=table.names.index(name))
+
+    def paint_rows(self, id, rows):
+        table = self.query_one("#" + id, Rows)
+        for row, cells in enumerate(rows):
+            for col, (before, value) in enumerate(zip(table.get_row_at(row), cells)):
+                if before != value:
+                    table.update_cell_at(Coordinate(row, col), value, update_width=table.widths[col] is None)
+
+    # The panel on the right: one *_view method for each mode
+
+    def config_view(self):
+        s = self.station
+        yield line(Text(s.config_error, RED) if s.config_error else "Loading configuration…")
+        if s.config_error:
+            yield button("Reload", "reload", classes="gap")
+
+    def empty_view(self):
+        yield line("Plug in the drone or the SD card to import a flight.", classes="muted")
+
+    def clips_view(self):
+        yield line("ON THE SD CARD", classes="section")
+        yield Rows(("", "Clip", "Time", "Size", "Status"), self.clip_rows(), widths=(1, 12, 5, 7, 8), id="clips")
+        yield Thumbnail(id="picture", classes="gap")
+
+    def clip_rows(self):
+        return [(str(c.path), (checked(c.selected), c.name, duration(c.seconds), f"{c.size / 1e6:.0f} MB",
+                               self.station.clip_status(c))) for c in self.station.clips]
+
+    def importing_view(self):
+        yield line(id="flight-title")
+        yield line(id="flight-info", classes="gap")
+        yield Horizontal(button("Cancel import", "stop-import"), classes="buttons")
+
+    def settings_view(self):
+        s = self.station
+        yield line("YOUTUBE", classes="section")
+        yield button(s.youtube.identity or "Sign in to YouTube", "authorize", disabled="account" in s.working)
+        yield line(s.youtube.detail, classes="muted")
+        playlists = {"": "Choose a playlist", **s.playlists}
+        if s.cfg.playlist_id:
+            playlists.setdefault(s.cfg.playlist_id, s.playlist_label)
+        yield line("PLAYLIST", classes="section gap")
+        yield select("default-playlist", playlists, s.cfg.playlist_id or "")
+        yield button("Title and description templates", "templates", classes="gap")
+        yield line("RENDER", classes="section gap")
+        yield select("default-panels", PANELS.keys(), s.panels_for())
+        yield Checkbox("Trim idle", s.trim_for(), id="default-trim", compact=True)
+        yield Checkbox("Render on import", s.auto_render, id="auto-render", compact=True)
+        yield button("Add tracks", "add-music", classes="gap", disabled="music" in s.working)
+        yield button("Close", "close-panel", classes="gap")
+
+    def review_view(self):
+        """Show what the next G uploads, with the number that each video should get."""
+        yield line(id="review-title", classes="section")
+        for i, _ in enumerate(self.publish_batch):
+            yield Horizontal(Thumbnail(id=f"review-image-{i}"), line(id=f"review-{i}"), classes="review")
+        yield line("Space leaves a flight out. Esc goes back.", classes="muted gap")
+
+    def flight_view(self):
+        r = self.record
+        yield line(id="flight-title")
+        if r.status == Status.RENDERING:
+            yield line(id="pipeline", classes="live")
+            if self.show_preview(r):
+                yield RenderPreview(r, id="render-preview")
+            elif r.trace:
                 yield SyncScope(r, id="sync-scope")
+            yield Horizontal(secondary("Stop render", "stop-render"), button("v  Full width", "watch"), classes="buttons")
+            return
+        if r.status == Status.PUBLISHING:
+            yield line(id="pipeline", classes="gap")
+            yield button("Stop publication", "stop-publish", classes="gap")
+            return
+        if r.status in (Status.FAILED, Status.PROBLEM, Status.LINK):
+            yield line(self.trouble(r), classes="gap")
+            if r.status == Status.FAILED:
+                yield line(id="pipeline", classes="gap")
+            yield from self.remedies(r)
+            if r.sync_error and r.trace:
+                yield SyncScope(r, id="sync-scope", classes="gap")
+            return
+        if r.publish and r.publish.error:
+            yield line(Text(r.publish.error, RED))
+        if r.status == Status.RENDERED and r.preview:
+            if r.review_number is not None:
+                yield line(Text(f"Flight number changed from {r.review_number} to {r.number}. Review your edits.", AMBER))
+            yield from self.publish_form(r)
+        yield Thumbnail(id="picture")
+        if r.saved_render and r.saved_render.timeline and r.status != Status.PUBLISHED:
+            yield line(id="timeline")
+        if not (r.status == Status.RENDERED and r.preview):
+            yield line(id="flight-info", classes="gap")
+        with Horizontal(classes="buttons"):
+            if r.status == Status.PUBLISHED:
+                yield secondary("o  Open", "open")
+                yield secondary("Copy link", "copy")
+            elif "reroll" in self.offered:
+                yield secondary("r  Render again", "reroll")
+            if r.trace.has_replay:
+                yield button("v  Watch sync", "watch")
+
+    def publish_form(self, r):
+        s = self.station
+        with Horizontal(classes="field"):
+            yield line(id="title-label")
+            yield button("Reset", "reset-title")
+        yield Input(s.text(r, True), id="title", compact=True, select_on_focus=False)
+        with Horizontal(classes="field"):
+            yield line("VISIBILITY", classes="section")
+            yield select("visibility", VISIBILITIES, r.visibility)
+        with Horizontal(classes="field"):
+            yield line(id="description-label")
+            yield button("Reset", "reset-description")
+        yield TextArea(s.text(r, False), id="description", compact=True)
+
+    @staticmethod
+    def trouble(r):
+        if r.status == Status.LINK:
+            return "This folder has several clips and one blackbox dump. Link the logs to the clips."
+        return Text(r.problem if r.status == Status.PROBLEM else r.render.error, RED)
+
+    def remedies(self, r):
+        """The useful actions for a flight that cannot go on, the best one first."""
+        s = self.station
+        actions = [("k  Link logs to the clips" if r.status == Status.LINK else "k  Link other logs", "link", s.can_link(r)),
+                   ("v  Watch where the sync fails", "watch", r.trace.has_replay),
+                   ("n  Render without telemetry", "plain", r.sync_failed),
+                   ("d  Archive", "archive", self.archive_target is r)]
+        if any(shown for _, _, shown in actions):
+            yield line("WHAT YOU CAN DO", classes="section gap")
+            for label, name, shown in actions:
+                if shown:
+                    yield button(label, name)
 
     def link_rows(self):
         links = self.station.links
@@ -616,315 +957,133 @@ class GroundStationApp(App[None]):
                     i, name = linked[0]
                     tag = Text(f"{i + 1}  {name}", CLIP_COLORS[i % len(CLIP_COLORS)])
                 elif linked:
-                    # Numbers only: the names are listed beside the table.
+                    # Numbers only: the names are listed above the table.
                     tag = Text("+").join(Text(str(i + 1), CLIP_COLORS[i % len(CLIP_COLORS)]) for i, _ in linked)
                 rows.append((str(log.number), (str(log.number), duration(log.seconds), log.throttle, tag)))
         return rows
 
     def link_view(self):
         s = self.station
-        left = [line("LINK LOGS", classes="section")]
+        yield line("LINK LOGS", classes="section")
         if s.links:
             for i, clip in enumerate(s.links.clips):
-                left.append(line(Text(f"{i + 1}  {clip.name}  {duration(clip.seconds)}", CLIP_COLORS[i % len(CLIP_COLORS)])))
-            left.append(line("Click or Space cycles. Digits assign the highlighted log or boot. "
-                             "B gives it to all clips. X unassigns. U undoes the last change.", classes="muted gap"))
+                yield line(Text(f"{i + 1}  {clip.name}  {duration(clip.seconds)}", CLIP_COLORS[i % len(CLIP_COLORS)]))
+            hint = "Press a clip number on a log or a boot. Space cycles, B gives it to all clips, X unassigns, U undoes."
             if len(s.links.clips) > 9:
-                left.append(line("Cycle with Space or click to reach clips after 9.", classes="muted"))
+                hint += " Use Space to reach clips after 9."
+            yield line(hint, classes="muted gap")
         if s.link_error:
-            left.append(line(Text(s.link_error, RED), classes="gap"))
+            yield line(Text(s.link_error, RED), classes="gap")
         elif "link" in s.working:
-            left.append(line("Working on the logs…"))
-        left.append(button("Back to render queue", "close-link", classes="gap"))
-        rows = self.link_rows()
-        right = [Rows(("Log", "Time", "Throttle", "Clip"), rows, id="logs", widths=(6, 5, 8, 15))] if rows else []
-        return split(left, right, id="link-layout")
+            yield line("Working on the logs…")
+        if rows := self.link_rows():
+            yield Rows(("Log", "Time", "Thr", "Clip"), rows, id="logs", widths=(6, 5, 4, 13), classes="gap")
+        yield button("Back", "close-link", classes="gap")
 
-    def publish_view(self):
-        s, r = self.station, self.publish_record
-        if not s.cfg:
-            yield line(s.config_error or "Loading configuration…")
-            return
-        if s.batch:
-            yield line(f"Publishing {s.batch_total - len(s.batch) + 1} / {s.batch_total}  ·  {self.flight_name(r)}")
-            if r.status == Status.PUBLISHING:
-                yield line(id="pipeline")
+    def paint_detail(self):
+        s, mode = self.station, self.mode
+        if mode == "clips":
+            table = self.query_one("#clips", Rows)
+            rows = self.clip_rows()
+            if table.names != [key for key, _ in rows]:
+                table.replace(rows)
             else:
-                yield line("Preparing upload…")
-            yield button("Stop publication", "stop-publish", classes="gap")
-            return
-        playlists = {"": "Choose a playlist", **s.playlists}
-        if s.cfg.playlist_id:
-            playlists.setdefault(s.cfg.playlist_id, s.playlist_label)
-        with Horizontal(id="publish-options"):
-            yield button(s.youtube.identity or "Sign in to YouTube", "authorize", disabled="account" in s.working)
-            yield select("default-playlist", playlists, s.cfg.playlist_id or "")
-            yield button("Templates", "templates")
-        if not s.authorized:
-            yield line(s.youtube.detail, classes="muted")
-        if not r:
-            if s.last_upload:
-                yield line(Text(f"✓  {s.last_upload.upload.title}", GREEN))
-                yield Horizontal(secondary("Copy link", "copy"), button("Open", "open"), classes="chips")
-            else:
-                yield line("✓  Publish queue empty", classes="muted")
-            return
-        rows = [(item.name, (self.flight_name(item), item.status)) for item in self.publish_records]
-        left = [Rows(("Flight", "Status"), rows, id="publish-list", widths=(22, 9))]
-        if r.status == Status.RENDERED and not s.auto:
-            left.append(button("Render again", "reroll"))
-        left += watch_buttons(r)
-        if r.status == Status.PUBLISHING:
-            right = [line(s.text(r, True) or r.name, classes="section"), line(id="pipeline"),
-                     button("Stop publication", "stop-publish", classes="gap")]
-        else:
-            right = []
+                self.paint_rows("clips", [cells for _, cells in rows])
+            self.query_one("#picture", Thumbnail).show(s.clip_picture(s.clips[min(table.cursor_row, len(s.clips) - 1)]))
+        elif mode == "importing":
+            job = s.import_job
+            self.set_text("flight-title", Text(time_label(job.started, True), "bold").append("  ").append_text(self.import_state()))
+            self.set_text("flight-info", "\n".join(
+                [clip.name for clip in job.plan.clips] + ([f"{job.plan.flash_size / 1e6:.1f} MB blackbox"] if job.plan.flash_size else [])))
+            self.query_one("#stop-import").display = s.importing and not s.erasing and not s.stopping
+        elif mode == "link":
+            if self.query_one_optional("#logs"):
+                self.paint_rows("logs", [cells for _, cells in self.link_rows()])
+        elif mode == "review":
+            self.paint_review()
+        elif mode == "flight":
+            self.paint_flight(self.record)
+
+    def paint_review(self):
+        s, records = self.station, self.publish_batch
+        self.set_text("review-title", f"PUBLISH {count_label(len(records), 'VIDEO')} TO {s.playlist_label}")
+        numbered = [r for r in records if r.status == Status.RENDERED]
+        first = numbered[0].number if numbered else None
+        for i, r in enumerate(records):
+            info = [duration(r.saved_render.output_duration)] if r.saved_render else []
             if r.status == Status.RESUME:
-                right += [line(s.text(r, True)), line(f"Resume · {r.pending} pending.", classes="gap")]
+                title, visibility = s.text(r, True), Text(f"Resume · {r.pending} pending", AMBER)
             else:
-                left.append(Thumbnail(r.image, id="preview-image"))
-                if r.preview is None:
-                    right.append(line(r.name, classes="section"))
-                    right.append(line(id="preview-status", classes="muted"))
-                else:
-                    right += [
-                        line(id="title-label"), Input(s.text(r, True), id="title", compact=True, select_on_focus=False),
-                        button("Reset to template", "reset-title"),
-                        line("VISIBILITY", classes="section"), select("visibility", VISIBILITIES, r.visibility),
-                    ]
-                    if r.review_number is not None:
-                        right.append(line(Text(f"Flight number changed from {r.review_number} to {r.number}. "
-                                               "Review your edits.", AMBER)))
-                if r.preview:
-                    right += [line(id="description-label"), TextArea(s.text(r, False), id="description", compact=True),
-                              button("Reset to template", "reset-description")]
-                if r.saved_render and r.saved_render.timeline:
-                    left.append(line(id="timeline"))
-            if r.publish and r.publish.error:
-                right.append(line(Text(r.publish.error, RED), classes="gap"))
-        yield split(left, right, id="publish-layout")
+                title = r.title
+                if title is None:
+                    title = render_title(s.cfg, first + numbered.index(r)) if first else "Loading flight number…"
+                visibility = Text(f"● {r.visibility}", GREEN if r.visibility == "Public" else AMBER)
+                chapters = len(r.saved_render.chapters.splitlines())
+                info += [count_label(chapters, "chapter")] if chapters else []
+            self.set_text(f"review-{i}", Text(title, "bold").append(
+                "\n" + " · ".join([self.flight_name(r), *info]), f"not bold {MUTED}").append("\n").append_text(visibility))
+            self.query_one(f"#review-image-{i}", Thumbnail).show(s.flight_picture(r))
 
-    def paint_rows(self, id, rows):
-        table = self.query_one("#" + id, Rows)
-        for row, cells in enumerate(rows):
-            for col, (before, value) in enumerate(zip(table.get_row_at(row), cells)):
-                if before != value:
-                    table.update_cell_at(Coordinate(row, col), value, update_width=table.widths[col] is None)
-
-    def paint_view(self):
+    def paint_flight(self, r):
         s = self.station
-        if self.stage == 1:
-            self.paint_import()
-        elif self.stage == 2:
-            if self.linking:
-                if self.query_one_optional("#logs"):
-                    self.paint_rows("logs", [cells for _, cells in self.link_rows()])
-                return
-            r = self.render_record
-            if self.query_one_optional("#recordings"):
-                self.paint_rows("recordings", [cells for _, cells in self.render_rows()])
-            if self.query_one_optional("#pipeline"):
-                self.paint_pipeline(r.render)
-            if scope := self.query_one_optional(SyncScope):
-                self.paint_scope(scope, r)
-            if preview := self.query_one_optional(RenderPreview):
-                preview.paint()
-            if add := self.query_one_optional("#add-music"):
-                add.disabled = "music" in s.working
-        elif self.stage == 3 and (r := self.publish_record):
-            if ruler := self.query_one_optional("#timeline"):
-                if ruler.size.width:
-                    self.set_text("timeline", timeline(r.saved_render, ruler.size.width))
-            if self.query_one_optional("#pipeline"):
-                self.paint_pipeline(r.publish)
-            if self.query_one_optional("#preview-status"):
-                message = ("Sign in to load the flight number." if not s.authorized else
-                           "Choose a playlist." if not s.cfg.playlist_id else
-                           "Preview failed. Press G to retry." if s.preview_failed(r) else "Loading flight number…")
-                self.set_text("preview-status", message)
-            if self.query_one_optional("#title-label"):
-                title, desc = s.text(r, True), s.text(r, False)
-                for name, length, limit, edited, unit, error in (
-                    ("title", len(title), TITLE_LIMIT, r.title is not None, "", metadata_error(title)),
-                    ("description", len(desc.encode()), DESCRIPTION_LIMIT, r.description is not None, " bytes",
-                     metadata_error(description=desc)),
-                ):
-                    number = f" · FLIGHT #{r.number}" if name == "title" else ""
-                    label = Text(f"{name.upper()}  {length} / {limit}{unit}{number}", RED if error else MUTED)
-                    if edited:
-                        label.append("  edited", AMBER)
-                    self.set_text(name + "-label", label)
-                    self.query_one("#reset-" + name).display = edited
+        title = Text(self.flight_name(r, True), "bold")
+        if r.status != Status.RENDERING:  # its gauge says it
+            title.append("  ").append_text(self.flight_state(r))
+        self.set_text("flight-title", title)
+        if picture := self.query_one_optional("#picture", Thumbnail):
+            picture.show(s.flight_picture(r))
+        if self.query_one_optional("#pipeline"):
+            self.paint_pipeline(r.render if r.status in (Status.RENDERING, Status.FAILED) else r.publish)
+        if scope := self.query_one_optional(SyncScope):
+            scope.play(s.clock(), error=r.sync_error, synced=not r.sync_running)
+        if preview := self.query_one_optional(RenderPreview):
+            preview.paint()
+        if (ruler := self.query_one_optional("#timeline")) and ruler.size.width:
+            self.set_text("timeline", timeline(r.saved_render, ruler.size.width))
+        if self.query_one_optional("#flight-info"):
+            self.set_text("flight-info", self.flight_info(r))
+        if self.query_one_optional("#title-label"):
+            title, desc = s.text(r, True), s.text(r, False)
+            for name, length, limit, edited, unit, error in (
+                ("title", len(title), TITLE_LIMIT, r.title is not None, "", metadata_error(title)),
+                ("description", len(desc.encode()), DESCRIPTION_LIMIT, r.description is not None, " bytes",
+                 metadata_error(description=desc)),
+            ):
+                label = Text(f"{name.upper()}  {length} / {limit}{unit}", RED if error else MUTED)
+                if edited:
+                    label.append("  edited", AMBER)
+                self.set_text(name + "-label", label)
+                self.query_one("#reset-" + name).display = edited
 
-    def paint_scope(self, scope, record):
-        scope.play(self.station.clock(), error=record.sync_error, synced=not record.sync_running)
-
-    @property
-    def shows_clips(self):
-        clips = self.station.clips
-        return len(clips) > 1 or any(c.imported for c in clips)
-
-    def import_icon_mode(self):
-        """Reserve five table rows and their margin before spending space on the device art."""
+    def flight_info(self, r):
         s = self.station
-        available = self.size.height - (13 if self.log_open else 8)
-        text_rows = 5  # device state, detail and action, options, and outcome
-        table = 6 if self.shows_clips else 0
-        if self.size.width >= 2 * RING_COLUMNS + 4 and available >= RING_ROWS + text_rows + table:
-            return "ring"
-        if self.size.width >= 48 and available >= 10 + text_rows + table:
-            return "sprite"
-        return "gauge"
-
-    def paint_source(self, device, mode=None):
-        s = self.station
-        key = device.name.lower()
-        control = self.query_one_optional(f"#{key}-ring", SyncControl)
-        if control is None or not control.is_mounted:
-            return
-        mode = mode or self.import_icon_mode()
-        lane = s.lanes[device]
-        card = device == ImportDevice.CARD
-        lamp = s.card if card else s.drone
-        live, active, action = s.connected(device), s.syncing(device), s.sync_action(device)
-        control.available = bool(action)
-        ejecting = card and "eject" in s.working
-        job = s.import_job
-        committing = bool(s.committing and job and (job.plan.clips if card else job.plan.flash_size) and not active)
-        if card:
-            meter, verified, wanted = s.card_meter
-            synced = bool(wanted and verified == wanted) or bool(s.staged_clips and not wanted)
-            if live or s.staged_clips:
-                detail = f"{verified} / {wanted} clips" if wanted else f"{len(s.clips)} clips"
-            else:
-                detail = lamp.detail
-        else:
-            meter = lane.meter
-            synced = s.staged_flash is not None
-            size = s.staged_flash.size if synced else s.flash
-            detail = f"{size / 1e6:.1f} MB blackbox" if size else lamp.detail or "Empty"
-        percent = meter.percent or 0
-        fraction = percent / 100
-        spin = False
-        if lane.phase == Phase.ERASING:
-            state, color, fraction = "Erasing", RED, 1
-        elif committing and lane.phase in (Phase.SAFE, Phase.EJECT_REQUIRED):
-            # This device is done, even if the import still works on the other one.
-            state, color, fraction = "Imported", GREEN, 1
-            detail = ("Eject it before removing it" if lane.phase == Phase.EJECT_REQUIRED else
-                      "Safe to remove" if card else "Safe to unplug")
-        elif ejecting or committing:
-            state, color, spin = ("Ejecting…" if ejecting else "Importing…"), AMBER, True
-        elif active and lane.cancelled.is_set() and live:
-            state, color = "Pausing…", MUTED
-        elif lane.error and live:
-            state, color, fraction = lane.error, RED, max(.12, fraction)
-        elif live and lane.stopped:
-            state, color = "Paused", MUTED
-            detail = "Eject it before removing it" if card else "Safe to unplug"
-        elif active:
-            checking = lane.phase == Phase.VERIFYING
-            state, color = "Checking" if checking else f"Syncing {percent}%", AMBER
-            spin = checking and (not card or percent == 100)
-            detail += transfer(meter).replace("  ", " · ") if meter.rate else ""
-        elif synced:
-            state, color, fraction = "Synced", GREEN, 1
-            if not live:
-                detail = "Safe to unplug · Copies kept" if lamp.lamp == "safe" else "Not connected · Copies kept"
-            elif not card:
-                detail = "Safe to unplug"
-            elif lamp.lamp == "attention":
-                detail = "Eject it before removing it"
-        elif not live:
-            state, color = ("Safe to unplug" if card and lamp.lamp == "safe" else "Not connected"), MUTED
-        elif not card and lamp.lamp == "attention":
-            state, color, spin = lamp.short_detail or "Checking", AMBER, not lamp.short_detail
-        elif card and not s.card_loaded:
-            state, color, spin = "Checking", AMBER, True
-        else:
-            state, color = ("Eject it before removing it" if card else "Safe to unplug"), MUTED
-        if lane.error:
-            control.tooltip = lane.error
-        else:
-            control.tooltip = None
-        icon = CARD if card else DRONE
-        icon_live = live and not lane.stopped
-        if action and (control.is_mouse_over or control.has_focus):
-            icon, icon_live = SYNC_SYMBOLS[action], True
-        start = (int(s.clock() * 12) % 48) / 48 if spin else 0
-        width = 18
-        if mode == "ring":
-            art = ring(icon, icon_live, color, start, start + (.16 if spin else fraction))
-        else:
-            bar = gauge(fraction, width, color)
-            if spin:
-                at = int(start * width)
-                bar = Text.assemble(*[("█", color) if (col - at) % width < 3 else ("░", MUTED)
-                                      for col in range(width)])
-            if mode == "sprite":
-                art = sprite(icon, icon_live).copy()
-                art.append("\n" * (10 - len(art.split("\n")))).append_text(bar)
-            else:
-                art = bar
-        self.set_text(f"{key}-ring", art, layout=False)
-        self.set_text(f"{key}-state", Text(DEVICE_NAMES[device], "bold").append(f"  {state}", color))
-        self.set_text(f"{key}-detail", detail)
-        eject = card and s.can_eject  # also while paused, which is the way to take the card out early
-        self.set_text(f"{key}-hint", f"Click to {action}" if action else "")
-        if card:
-            self.query_one("#eject", Button).display = eject
-            self.query_one("#card-hint").display = bool(action) or not eject
-
-    def paint_import(self):
-        s = self.station
-        mode = self.import_icon_mode()
-        sources = self.query_one("#sources")
-        for name in ("ring", "sprite"):
-            sources.set_class(name == mode, name)
-        for device in ImportDevice:
-            self.paint_source(device, mode)
-        table = self.query_one("#clips", Rows)
-        show_table = self.shows_clips
-        rows = [(str(c.path), self.clip_cells(c)) for c in s.clips] if show_table else []
-        if [key for key, _ in table.cells] != [key for key, _ in rows]:
-            table.replace(rows)
-        elif rows:
-            self.paint_rows("clips", [cells for _, cells in rows])
-        if table.display != show_table:
-            table.display = show_table
-        if self.focus_import and not isinstance(self.focused, SyncControl):
-            go = self.query_one("#go", Button)
-            if show_table or not go.disabled:
-                (table if show_table else go).focus(scroll_visible=False)
-                self.focus_import = False
-        has_flash = bool(s.flash or s.staged_flash)
-        frozen = s.auto or s.importing
-        for key, value, disabled in (
-            ("default-erase", s.auto or s.erase, frozen or not s.cfg),
-            ("download", has_flash and (s.auto or s.download), frozen or not has_flash),
-        ):
-            option = self.query_one("#" + key, Checkbox)
-            with option.prevent(Checkbox.Changed):
-                option.value = value
-            option.disabled = disabled
-        job = s.import_job
-        result = s.config_error or (job and (job.error or job.result)) or ""
-        if s.armed:
-            result = "Waiting for verified copies."
-        self.set_text("import-result", Text(result, RED if s.config_error or (job and job.error) else
-                                            AMBER if s.armed else GREEN))
-        self.query_one("#stop-import", Button).display = s.importing and not s.erasing and not s.stopping
-        self.query_one("#reload", Button).display = bool(s.config_error)
+        rows = []
+        if r.source:
+            logs = len(r.source.logs)
+            rows.append(("Telemetry", f"Blackbox, {count_label(logs, 'file')}" if logs else "None, video only"))
+        if r.clip:
+            rows.append(("Video", f"{duration(r.clip.seconds)}, {r.clip.size / 1e6:.0f} MB"))
+        if r.status in (Status.READY, Status.QUEUED):
+            rows.append(("Render", f"{s.panels_for(r)}{', trim idle' if s.trim_for(r) else ''}"))
+        if r.upload:
+            rows += [("Title", r.upload.title), ("Uploaded", r.upload.uploaded_at[:10] or "Unknown"), ("Link", r.link)]
+        if r.status == Status.RESUME:
+            rows.append(("Pending", r.pending))
+        if r.status == Status.RENDERED:
+            rows.append(("Publish", "Sign in to YouTube in Settings." if not s.authorized else
+                         "Choose a playlist in Settings." if not s.cfg.playlist_id else
+                         "Preview failed. Press G to retry." if s.preview_failed(r) else "Loading flight number…"))
+        return Text("\n").join(Text(f"{name:<11}", MUTED).append(value, OSD_WHITE) for name, value in rows)
 
     def paint_pipeline(self, job):
-        # Step results fit on one line each. An error must stay readable in full.
-        self.query_one("#pipeline").styles.text_wrap = "wrap" if job and job.error else "nowrap"
-        if job and not job.done and self.stage == 2:
+        # Step results fit on one line each. An error is above them, in full.
+        if job and not job.done and self.record.status == Status.RENDERING:
             step = job.step
             percent = step.meter.percent
-            label = Text(step.name + "  ", AMBER)
+            label = Text(step_name(step) + "  ", AMBER)
             if percent is not None:
-                label.append_text(gauge(percent / 100, min(52, self.size.width - 30), detail=f" {percent}%"))
+                width = self.query_one("#pipeline").size.width - len(label) - 22
+                label.append_text(gauge(percent / 100, max(4, width), detail=f" {percent}%{time_left(step.meter)}"))
             else:
                 label.append(step.result)
             self.set_text("pipeline", label)
@@ -939,7 +1098,7 @@ class GroundStationApp(App[None]):
         for step in job.steps:
             active = step is job.step
             if active and job.error:
-                row = Text(f"× {step.name:<13} {job.error}", RED)
+                row = Text(f"× {step.name}", RED)
             elif active and not job.done:
                 row = Text("› ", AMBER).append(f"{step.name:<13}")
                 if step.meter.percent is not None:
@@ -953,117 +1112,123 @@ class GroundStationApp(App[None]):
             lines.append(row)
         return Text("\n", no_wrap=True, overflow="ellipsis").join(lines)
 
+    # Actions
+
     def go_state(self):
-        s = self.station
+        """The next step of the flight on screen, or of all ticked flights at the same step."""
+        s, r, mode = self.station, self.record, self.mode
         if s.stopping:
             return "WAITING FOR JOBS TO STOP", None
+        if mode == "config":
+            return "CHECK CONFIGURATION" if s.config_error else "LOADING", None
         if s.batch:
             return f"PUBLISHING  {s.batch_total - len(s.batch) + 1} / {s.batch_total}", None
-        if self.stage == 1 and s.importing:
-            return ("IMPORTING WHEN SYNC ENDS" if s.armed else "IMPORT IN PROGRESS"), None
         if s.auto:
             return (s.auto_wait or "AUTO READY") if not s.auto_job else "AUTO IN PROGRESS", None
-        if self.stage == 1:
-            plan = s.plan
-            return import_caption(s, plan), partial(self.begin_import, plan) if s.can_import else None
-        if self.stage == 2:
-            r = self.render_record
-            if self.linking and s.links:
-                return f"LINK {len(s.links.clips)} CLIPS", self.accept_links if "link" not in s.working else None
-            if self.linking or (r and r.status == Status.LINK):
-                return "LINK LOGS", self.open_links if s.can_link(r) else None
-            selected = [rec for rec in self.render_queue if rec.selected and rec.status == Status.READY]
-            if r and r.status == Status.FAILED:
-                return "RETRY RENDER", partial(self.begin_render, [r])
-            if selected and not s.config_error:
-                count = len(selected)
-                return f"RENDER {count} {'RECORDING' if count == 1 else 'RECORDINGS'}", partial(self.begin_render, selected)
-            if any(x.status in (Status.RENDERING, Status.QUEUED) for x in s.recordings):
-                return "RENDERING", None
-            if self.render_target:
-                return "GO TO PUBLISH", partial(self.go_to_publish, self.render_target)
-            if self.render_queue:
-                return "RENDER RECORDINGS", None
-            return "GO TO IMPORT", partial(self.show_stage, 1)
-        if not s.authorized:
-            return "SIGN IN", self.sign_in if s.cfg and "account" not in s.working else None
-        if not s.cfg.playlist_id:
-            return "CHOOSE A PLAYLIST", None
-        r = self.publish_record
-        if not r:
-            return "GO TO IMPORT", partial(self.show_stage, 1)
-        if not s.can_publish(r):
+        if self.linking:
+            ready = s.links and "link" not in s.working
+            return f"LINK {len(s.links.clips)} CLIPS" if s.links else "LINK LOGS", self.accept_links if ready else None
+        if mode == "review":
+            return self.review_state()
+        if r is None:
+            return ("IMPORTING" if self.import_row else "NOTHING TO DO"), None
+        if r.status == Status.LINK:
+            return f"LINK LOGS {self.batch_label([r])}", self.open_links if s.can_link(r) else None
+        if r.status == Status.FAILED and r.sync_failed:
+            # The same sync would fail again.
+            return ((f"LINK OTHER LOGS {self.batch_label([r])}", self.open_links) if s.can_link(r)
+                    else (f"RENDER WITHOUT TELEMETRY {self.batch_label([r])}", self.render_plain))
+        if r.status == Status.FAILED:
+            return f"RETRY RENDER {self.batch_label([r])}", partial(self.begin_render, [r])
+        if r.status in RENDERABLE:
+            records = self.batch(RENDERABLE)
+            return f"RENDER {self.batch_label(records, 'FLIGHT')}", partial(self.begin_render, records)
+        if r.status in PUBLISHABLE:
+            if not s.authorized:
+                return "SIGN IN TO YOUTUBE", self.open_settings
+            if not s.cfg.playlist_id:
+                return "CHOOSE A PLAYLIST", self.open_settings
+            if s.preview_failed(r):
+                return "RETRY PREVIEW", partial(s.retry_preview, r)
+            return f"PUBLISH {self.batch_label(self.publish_batch, 'VIDEO')}…", self.open_review
+        if r.status == Status.PUBLISHED:
+            return "OPEN ON YOUTUBE", partial(s.open, r.link)
+        return {Status.PROBLEM: "CHECK THE FLIGHT"}.get(r.status, r.status.upper()), None
+
+    def batch_label(self, records, noun=""):
+        if len(records) == 1:
+            return f"· {self.flight_name(records[0]).strip().upper()}"
+        return count_label(len(records), noun)
+
+    def review_state(self):
+        s, records = self.station, self.publish_batch
+        if not records:
+            return "TICK A FLIGHT TO PUBLISH", None
+        first = next((r for r in records if r.status == Status.RENDERED), None)
+        if not s.can_publish(records[0]):
             return "PUBLISH UNAVAILABLE", None
-        if r.status == Status.RENDERED and r.preview is None:
-            return ("RETRY PREVIEW", partial(s.retry_preview, r)) if s.preview_failed(r) else (
-                "LOADING PUBLISH PREVIEW", None)
-        records = self.publish_records
-        if len(records) == 1 and r.status == Status.RESUME:
-            return "RESUME PUBLISH", partial(s.start_batch, records)
-        count = len(records)
-        visibility = ", ".join(sorted({item.visibility.upper() for item in records if item.status == Status.RENDERED}))
-        label = f"PUBLISH {count} VIDEO{'S' if count > 1 else ''}" + (f" · {visibility}" if visibility else "")
-        if any(item.preview and metadata_error(s.text(item, True), s.text(item, False)) for item in records):
+        if first and first.preview is None:
+            return ("RETRY PREVIEW", partial(s.retry_preview, first)) if s.preview_failed(first) else (
+                "LOADING FLIGHT NUMBER", None)
+        if any(r.preview and metadata_error(s.text(r, True), s.text(r, False)) for r in records):
             return "CHECK VIDEO METADATA", None
-        return label, partial(self.publish_videos, records)
+        counts = [(name, sum(r.visibility == name and r.status == Status.RENDERED for r in records)) for name in VISIBILITIES]
+        detail = " · ".join(f"{count} {name.upper()}" for name, count in counts if count)
+        return (f"PUBLISH {count_label(len(records), 'VIDEO')}" + (f" · {detail}" if detail else ""),
+                partial(self.publish_videos, records))
 
     def context_actions(self):
-        s, r = self.station, self.render_record
+        s, r, mode = self.station, self.record, self.mode
         actions = {}
-        if self.stage == 1 and not s.auto and not s.importing and self.shows_clips:
-            actions.update(space=("Toggle", "toggle"), all=("Select all", "all"))
-        if self.stage == 2 and self.linking and s.links and "link" not in s.working:
-            actions.update(space=("Cycle assignment", "toggle"), b=("All clips", "every"),
-                           x=("Unassign", "unassign"), u=("Undo", "undo"))
-        if self.stage == 2 and r and not self.linking:
-            if r.status == Status.READY:
-                actions["space"] = ("Toggle", "toggle")
+        if mode == "link":
+            if s.links and "link" not in s.working:
+                actions.update(space=("Cycle assignment", "toggle"), b=("All clips", "every"),
+                               x=("Unassign", "unassign"), u=("Undo", "undo"))
+            return actions
+        if mode == "clips":
+            if not s.auto and not s.importing:
+                actions.update(space=("Toggle", "toggle"), all=("Select all", "all"))
+        elif mode in ("flight", "review") and r and r.status in TICKABLE and not s.batch:
+            actions["space"] = ("Select", "toggle")
+        if mode == "flight":
             if s.can_link(r):
                 actions["k"] = ("Link logs", "link")
-        if self.watched_record is not None:
-            actions["v"] = ("Watch sync", "watch")
-        if self.archive_target is not None:
-            actions["d"] = ("Archive", "archive")
-        if self.stage == 3 and not s.batch and s.cfg and not s.config_error:
-            actions["t"] = ("Templates", "templates")
-        if self.stage == 3 and not self.publish_record and s.last_upload:
-            actions["o"] = ("Open", "open")
+            if r.status == Status.FAILED and r.sync_failed:
+                actions["n"] = ("Render without telemetry", "plain")
+            if r.status == Status.RENDERED and not s.auto and not s.batch:
+                if r.preview:
+                    actions["e"] = ("Edit title", "edit")
+                if not s.conflict(r):
+                    actions["r"] = ("Render again", "reroll")
+            if r.link:
+                actions["o"] = ("Open on YouTube", "open")
+            if self.live_record or r.trace.has_replay:
+                actions["v"] = ("Watch", "watch")
+            if self.archive_target is not None:
+                actions["d"] = ("Archive", "archive")
+        if s.cfg and not s.config_error and not s.batch:
+            actions["s"] = ("Settings", "settings")
         return actions
 
     @property
-    def watched_record(self):
-        """The recording on screen, if its sync trace is still in memory."""
-        record = (self.render_record if self.stage == 2 and not self.linking else
-                  self.publish_record if self.stage == 3 else None)
-        return record if record and record.trace.has_replay else None
-
-    @property
     def archive_target(self):
-        """The recording on screen, if it can leave the queues for archive/."""
+        """The flight on screen, if it can leave the list for archive/."""
         s = self.station
-        if s.auto or s.batch or self.linking:
-            return None
-        record = self.render_record if self.stage == 2 else self.publish_record if self.stage == 3 else None
-        return record if s.can_archive(record) else None
+        return self.record if not (s.auto or s.batch or self.linking) and s.can_archive(self.record) else None
 
     def archive(self):
         record = self.archive_target
         if record is None:
             return
-        self.leave_flow()
+        self.follow_import = False
 
         def accept(yes):
             if yes:
                 self.station.archive(record)
 
-        self.push_screen(Confirm("ARCHIVE", f"Move {self.flight_name(record)} to {self.station.cfg.archive_dir.name}/?\n\n"
-                                 "It leaves the queues and is never published. Move it back to the videos folder "
+        self.push_screen(Confirm("ARCHIVE", f"Move {self.flight_name(record).strip()} to {self.station.cfg.archive_dir.name}/?\n\n"
+                                 "It leaves the list and is never published. Move it back to the videos folder "
                                  "to process it again.", "Archive"), accept)
-
-    def watch_sync(self):
-        # The replay leaves the flow as it is: Publish opens once it closes, if the render has finished.
-        if record := self.watched_record:
-            self.push_screen(SyncReplay(record))
 
     def check_action(self, action, parameters):
         if isinstance(self.screen, ModalScreen):
@@ -1071,61 +1236,76 @@ class GroundStationApp(App[None]):
             return action in ("focus_next", "focus_previous")
         if self.station.stopping:
             return action == "log"
-        if isinstance(self.focused, FIELDS) and action in ("stage", "assign", "go", "log", "help", "context", "auto"):
+        if isinstance(self.focused, FIELDS) and action in ("import", "assign", "go", "log", "help", "context", "auto"):
             return False
+        if action == "import":
+            return not self.linking
         if action == "leave":
-            return isinstance(self.focused, FIELDS) or self.linking or self.escape_job() is not None
+            return isinstance(self.focused, FIELDS) or bool(self.panel or self.wide) or self.escape_job() is not None
         if action == "assign":
             return self.linking
         if action == "context":
-            if parameters[0] == "toggle" and isinstance(self.focused, SyncControl):
+            if parameters[0] == "toggle" and isinstance(self.focused, (SyncControl, Checkbox, Select)):
                 return False
-            return any(parameters[0] == name for _, name in self.context_actions().values())
+            return parameters[0] in self.offered
         return True
-
-    async def action_stage(self, index):
-        await self.show_stage(index)
 
     async def action_assign(self, digit):
         await self.assign_logs(digit)
 
-    async def show_stage(self, index):
-        if self.station.auto_job:
-            return
-        if index != self.stage:
-            self.leave_flow()
-        self.stage, self.linking = index, False
+    async def action_import(self):
+        """Import, but only once the section has shown what the import takes and erases."""
+        s = self.station
+        if not self.import_open:
+            self.panel = ""
+            if self.wide:
+                self.set_wide(False)
+            self.open_import()
+        elif s.can_import and not s.auto and monotonic() >= self.go_guard:
+            self.begin_import(s.plan)
         await self.redraw()
-
-    async def go_to_publish(self, record):
-        self.publish_focus = record.name
-        await self.show_stage(3)
 
     async def action_go(self):
         if monotonic() < self.go_guard:
             return
-        action = self.import_action if self.stage == 1 else self.go_state()[1]
-        if action is None or self.station.stopping or self.station.auto or self.station.batch:
+        action = self.go_state()[1]
+        if action is None:
             return
-        if self.stage == 3 and self.publish_record:
-            self.publish_focus = self.publish_record.name
         result = action()
         if isawaitable(result):
             await result
         await self.redraw()
 
-    async def stage_go(self, index):
-        await self.show_stage(index)
-        await self.action_go()
-
     def begin_import(self, plan):
         if self.station.start_import(plan):
-            self.follow_import = True
+            self.show_import_row()
 
     def begin_render(self, records):
+        if self.import_open:
+            self.fold_import()
         self.station.start_render(records)
-        if records and records[0].status == Status.QUEUED:
-            self.render_focus = self.handoff = records[0].name
+        if not self.station.active(Status.RENDERING):
+            self.focus_name = records[0].name  # the first in the queue, to show it live
+
+    def render_plain(self):
+        self.record.panels = "Off"
+        self.begin_render([self.record])
+
+    def open_review(self):
+        for r in self.publish_batch:
+            r.selected = True
+        self.panel = "review"
+        self.go_guard = monotonic() + GO_GUARD_SECONDS
+
+    def open_settings(self):
+        self.panel = "settings"
+
+    @property
+    def linking(self):
+        return self.panel == "link"
+
+    def close_panel(self):
+        self.panel = ""
 
     def accept_links(self):
         links = self.station.links
@@ -1146,10 +1326,11 @@ class GroundStationApp(App[None]):
     def publish_videos(self, records):
         s = self.station
         current = next((r for r in records if r.status == Status.RENDERED and r.review_number is not None), None)
+        self.panel = ""
         if current is None:
             s.start_batch(records)
             return
-        self.publish_focus = current.name
+        self.focus_name = current.name
         if current.preview is None:  # tick loads the new number for the focused recording
             return
         copy = f"{s.text(current, True)}\nFlight #{current.number} · {current.visibility}\nCheck the new number."
@@ -1160,66 +1341,88 @@ class GroundStationApp(App[None]):
                 s.start_batch(records)
         self.push_screen(Confirm("REVIEW FLIGHT NUMBER", copy, "Publish queue"), reviewed)
 
+    @property
+    def offered(self):
+        return {action for _, action in self.context_actions().values()}
+
     async def action_context(self, action):
-        s = self.station
+        """Do an action of a key, a button or the palette, if context_actions offers it."""
+        s, r = self.station, self.record
+        if action not in self.offered:
+            return
         if action == "toggle":
-            table = self.query_one_optional(Rows)
-            if table and table.row_count:
-                await self.activate_row(table, table.cells[table.cursor_row][0])
+            if self.linking:
+                await self.assign_logs()
+            elif self.mode == "clips":
+                self.toggle_clip(self.query_one("#clips", Rows).cursor_row)
+            else:
+                r.selected = not r.selected
         elif action == "all":
             selected = not all(c.selected for c in s.clips)
             for clip in s.clips:
                 clip.selected = selected
         elif action == "link":
             await self.open_links()
+        elif action == "plain":
+            self.render_plain()
+        elif action == "edit":
+            self.query_one("#title").focus()
         elif action == "watch":
-            self.watch_sync()
+            if self.live_record:
+                self.set_wide(not self.wide)
+            else:
+                self.push_screen(SyncReplay(r))
         elif action == "archive":
             self.archive()
-        elif action == "reroll" and not s.auto:
-            record = self.publish_record
-            if record and record.status == Status.RENDERED and not s.conflict(record) and not s.batch:
-                self.stage = 2
-                record.panels, record.trim = s.panels_for(), s.trim_for()
-                self.begin_render([record])
+        elif action == "reroll":
+            r.panels, r.trim = s.panels_for(), s.trim_for()
+            self.begin_render([r])
         elif action == "every":
             await self.assign_logs(ALL_CLIPS)
         elif action == "unassign":
             await self.assign_logs(0)
-        elif action == "undo" and s.links:
+        elif action == "undo":
             s.links.undo_assignment()
-        elif action == "open" and s.last_upload:
-            s.open(s.last_upload.link)
-        elif action == "templates":
-            record = self.publish_record or next((r for r in s.recordings if r.source), None)
-            if record and s.cfg:
-                self.leave_flow()
-                self.push_screen(TemplateDialog(s, record), self.save_templates)
-            else:
-                self.notify("Import a recording to preview the templates.")
+        elif action == "open":
+            s.open(r.link)
+        elif action == "settings":
+            self.panel = "" if self.panel == "settings" else "settings"
         await self.redraw()
+
+    def open_templates(self):
+        s = self.station
+        record = self.record or next((r for r in s.recordings if r.source), None)
+        if record:
+            self.push_screen(TemplateDialog(s, record), self.save_templates)
+        else:
+            self.notify("Import a flight to preview the templates.")
 
     def save_templates(self, draft):
         if draft:
             self.station.change_config(title_template=draft.title, description_template=draft.description)
 
     async def open_links(self):
-        if self.station.can_link(self.render_record):
-            self.linking = True
-            self.station.inspect_links(self.render_record)
+        if self.station.can_link(self.record):
+            self.panel = "link"
+            self.station.inspect_links(self.record)
             await self.redraw()
+
+    def close_links(self):
+        self.close_panel()
+        self.follow_import = False
 
     async def assign_logs(self, digit=None):
         s = self.station
         if s.links and "link" not in s.working:
             table = self.query_one_optional("#logs", Rows)
             if table and table.row_count:
-                s.links.assign(table.cells[table.cursor_row][0], digit)
+                s.links.assign(table.names[table.cursor_row], digit)
                 await self.redraw()
 
-    def sign_in(self):
-        self.leave_flow()
-        self.station.account(sign_in=True)
+    def toggle_clip(self, row):
+        s = self.station
+        if row < len(s.clips) and not s.auto and not s.importing:
+            s.clips[row].selected = not s.clips[row].selected
 
     def action_log(self):
         self.log_open = not self.log_open
@@ -1240,12 +1443,7 @@ class GroundStationApp(App[None]):
         self.log_count = count
 
     def action_help(self):
-        self.leave_flow()
-        self.push_screen(Confirm("GROUND STATION KEYS",
-                                 "I / R / P  Go to Import, Render or Publish\nA  Auto: verify, erase clips + flash, render and publish publicly\nG  GO for this stage\nL  Open or close the job log\n"
-                                 "Tab / Shift+Tab  Move focus\nArrows  Move through rows or choices\n"
-                                 "Ctrl+A  Select all clips\nSpace  Toggle a row\nV  Watch the sync of a render\nB  Give a log to all clips\nEsc  Leave a field, go back or stop the current job\n"
-                                 "Ctrl+P  Commands\nCtrl+Q  Quit", cancel=False))
+        self.push_screen(Confirm("GROUND STATION KEYS", HELP, cancel=False))
 
     def action_quit(self):
         s = self.station
@@ -1271,7 +1469,6 @@ class GroundStationApp(App[None]):
         def stop(yes):
             if not yes:
                 return
-            self.leave_flow()
             if auto:
                 s.stop_flow()
             if cancel() is False:
@@ -1284,71 +1481,58 @@ class GroundStationApp(App[None]):
         self.push_screen(Confirm(f"STOP {what.upper()}", f"Stop the running {what}?", "Stop"), stop)
 
     def escape_job(self):
-        s = self.station
-        if self.stage == 1 and (job := s.import_job):
-            if not job.done and not s.erasing:
-                return "import"
-            if s.imported_record(job, Status.RENDERING):
-                return "render"
-        if self.stage == 2 and any(r.status == Status.RENDERING for r in s.recordings):
+        """The job of the flight on screen."""
+        s, r = self.station, self.record
+        if r is None:
+            return "import" if s.importing and not s.erasing else None
+        if r.status == Status.RENDERING:
             return "render"
-        if self.stage == 3 and (s.batch or s.active(Status.PUBLISHING)):
-            return "publication"
-        return None
+        return "publication" if s.batch or r.status == Status.PUBLISHING else None
 
     async def action_leave(self):
         if isinstance(self.focused, FIELDS):
-            (self.query_one_optional(Rows) or self.query_one("#go")).focus(scroll_visible=False)
+            self.query_one("#flights").focus(scroll_visible=False)
         elif self.linking:
-            self.linking = False
-            self.leave_flow()
-            await self.redraw()
+            self.close_links()
+        elif self.panel:
+            self.close_panel()
+        elif self.wide:
+            self.set_wide(False)
         elif what := self.escape_job():
-            if what == "import" and self.station.armed:
-                self.station.stop_import()
-                self.leave_flow()
-                await self.redraw()
-            else:
-                self.confirm_stop(what)
+            self.stop_job(what)
+        await self.redraw()
 
-    @on(DataTable.RowHighlighted)
+    def stop_job(self, what):
+        if what == "import" and self.station.armed:
+            self.station.stop_import()
+        else:
+            self.confirm_stop(what)
+
+    @on(DataTable.RowHighlighted, "#flights")
     async def row_highlighted(self, event):
-        table = event.data_table
-        key = event.row_key.value
-        if (table is self.query_one_optional(Rows) and table.clicked_column is None
-                and table.cursor_row == event.cursor_row and key):
-            if table.id == "recordings" and key != getattr(self.render_record, "name", None):
-                self.leave_flow()
-                self.render_focus = key
-                await self.redraw()
-            elif table.id == "publish-list" and key != getattr(self.publish_record, "name", None):
-                self.publish_focus = key
-                await self.redraw()
+        table, key = event.data_table, event.row_key.value
+        if table.cursor_row != event.cursor_row or key not in table.names or key == self.focus_name:
+            return
+        if key.startswith(SECTION):
+            table.step(1 if event.cursor_row == 0 else -1)
+        elif table.has_focus:
+            self.focus_name, self.follow_import = key, False
+            await self.redraw()
 
     @on(DataTable.RowSelected)
     async def row_selected(self, event):
-        if event.data_table is self.query_one_optional(Rows):
-            await self.activate_row(event.data_table, event.row_key.value)
-
-    async def activate_row(self, table, key):
-        s = self.station
+        """A click selects a row, and so does Enter, which leaves no column."""
+        table, row = event.data_table, event.cursor_row
         column, table.clicked_column = table.clicked_column, None
-        if table.id == "clips" and not s.auto and not s.importing:
-            clip = next((c for c in s.clips if str(c.path) == key), None)
-            if clip:
-                clip.selected = not clip.selected
+        if table.id == "clips":
+            self.toggle_clip(row)
         elif table.id == "logs":
             await self.assign_logs()
-        elif table.id == "recordings" and key:
-            self.leave_flow()
-            self.render_focus = key
-            r = self.render_record
-            if column is not None and table.headings[column] == "Telemetry" and s.can_link(r):
-                await self.open_links()
-            elif r.status == Status.READY:
-                r.selected = not r.selected
-        elif table.id == "publish-list" and key:
-            self.publish_focus = key
+        elif column is None:
+            if self.panel == "review":
+                await self.action_go()
+        elif column == 0 and (r := self.station.get(event.row_key.value)) and r.status in TICKABLE:
+            r.selected = not r.selected
         await self.redraw()
 
     @on(Button.Pressed)
@@ -1356,42 +1540,25 @@ class GroundStationApp(App[None]):
         name, s = event.button.id, self.station
         if s.stopping:
             return
-        if name.startswith("stage-"):
-            await self.show_stage(int(name[-1]))
-        elif name == "go":
-            await self.action_go()
-        elif name == "auto":
-            await self.action_auto()
-        elif name in ("templates", "link", "open", "reroll", "archive"):
+        actions = {
+            "go": self.action_go, "auto": self.action_auto, "import-now": self.action_import,
+            "import-title": self.fold_import if self.import_open else self.open_import,
+            "templates": self.open_templates, "authorize": partial(s.account, sign_in=True), "add-music": s.add_music,
+            "eject": s.eject_card, "close-link": self.close_links, "close-panel": self.close_panel,
+            "reload": s.reload, "stop-import": partial(self.stop_job, "import"),
+            "stop-render": partial(self.stop_job, "render"), "stop-publish": partial(self.stop_job, "publication"),
+        }
+        if name in ("link", "plain", "watch", "open", "reroll", "archive"):
             await self.action_context(name)
-        elif name == "watch-sync":
-            self.watch_sync()
-        elif name == "authorize":
-            self.sign_in()
-        elif name == "add-music":
-            s.add_music()
-        elif name == "eject":
-            s.eject_card()
-        elif name == "stop-import" and s.armed:
-            s.stop_import()
-            self.leave_flow()
-        elif name == "close-link":
-            self.linking = False
-            self.leave_flow()
-        elif name == "plain":
-            r = self.render_record
-            r.panels = "Off"
-            self.begin_render([r])
         elif name in ("reset-title", "reset-description"):
-            setattr(self.publish_record, name.removeprefix("reset-"), None)
+            setattr(self.record, name.removeprefix("reset-"), None)
             self.body_key = None
-        elif name.startswith("stop-"):
-            self.confirm_stop(name.removeprefix("stop-").replace("publish", "publication"))
         elif name == "copy":
-            self.copy_to_clipboard(s.last_upload.link)
+            self.copy_to_clipboard(self.record.link)
             self.notify("Link copied.")
-        elif name == "reload":
-            s.reload()
+        elif name in actions:  # the presses in a dialog come here too
+            if isawaitable(result := actions[name]()):
+                await result
         await self.redraw()
 
     @on(Checkbox.Changed)
@@ -1404,8 +1571,6 @@ class GroundStationApp(App[None]):
         elif name == "default-erase" and not s.auto:
             s.erase = event.value
             s.change_config(import_erase=event.value)
-        elif name == "download" and not s.auto:
-            s.download = event.value
         elif name == "auto-render":
             s.auto_render = event.value
 
@@ -1418,8 +1583,8 @@ class GroundStationApp(App[None]):
             s.change_config(playlist_id=value or None)
         elif name == "default-panels":
             s.change_config(overlay_style=PANELS[value])
-        elif name == "visibility" and self.publish_record:
-            self.publish_record.visibility = value
+        elif name == "visibility" and self.record:
+            self.record.visibility = value
 
     @on(Input.Changed)
     @on(TextArea.Changed)
@@ -1427,7 +1592,7 @@ class GroundStationApp(App[None]):
         widget = event.control
         if isinstance(self.screen, ModalScreen) or not widget.is_mounted:
             return
-        if widget.id in ("title", "description") and (r := self.publish_record):
+        if widget.id in ("title", "description") and (r := self.record):
             value = widget.value if isinstance(widget, Input) else widget.text
             if value != self.station.text(r, widget.id == "title"):
                 setattr(r, widget.id, value)

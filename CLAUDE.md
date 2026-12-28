@@ -37,7 +37,10 @@ The launchers at the root (`fpv-ground-station.cmd`/`.ps1` for Windows, `fpv-gro
 `cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
 
 **Ground station (`tui/`).** `station.py` runs the CLI backend in workers and applies queued updates in
-`Station.tick`. The views only display station state. Config and saved state arrive before the library
+`Station.tick`. The views only display station state. `app.py` has one screen: the foldable IMPORT section and the
+list of flights on the left, the flight under the cursor on the right. `app.mode` picks one `*_view` method for that panel,
+`layout_key` says when to build it again, and the `paint_*` methods update it on each tick. `go_state` gives the next step
+of the flight, and publishing always goes through the recap (`review_view`). Config and saved state arrive before the library
 scan so device detection and sign-in can start while sources are hashed. Source digests and durations
 are cached by device, inode, size and modification time, including across link renames. The card has
 a separate revision for changes to the imported-video index. The card and drone have independent sync
@@ -45,14 +48,14 @@ workers that keep verified files in a hidden cache. Polling checks only the moun
 is reading it. Confirmation freezes the import membership and erase permissions. The station waits for
 any copies still needed by that plan before committing. Quitting cancels and joins the sync workers
 before removing the cache. Import, render and publish can run together, with exclusive render, link and
-publish access to each recording. Import handoff follows the imported folders through linking.
+publish access to each recording. The cursor follows the imported folders through linking.
 Use the stub station in
-`scripts/tui_screenshots.py` to capture the ten review views.
+`scripts/tui_screenshots.py` to capture the review views.
 
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
 `sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
 `tui/scope.py` draws log decoding, frame timestamps and optical flow live, then the other scenes in slow motion, paced by
-their arrival times. The replay (**V**) puts optical flow after the voltage. The last five traces stay on their recordings, in memory only.
+their arrival times. `widgets.stacked` puts the pictures above the plots in a tall panel and beside them in a wide one. The replay (**V**) puts optical flow after the voltage. The last five traces stay on their recordings, in memory only.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
 - `sources.scan` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`). It returns usable sources, notes, folders ready for linking, and errors by path. The CLI uses `sources.discover` to require all folders to be usable before processing.
