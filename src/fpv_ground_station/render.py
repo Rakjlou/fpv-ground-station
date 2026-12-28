@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 from .config import Config
 from .console import JobObserver
 from .errors import FpvError
-from .media import count_video_packets, media_duration, probe
+from .media import count_video_packets, media_duration, probe, process_stdout
 from .tracks import Track
 
 if TYPE_CHECKING:
@@ -213,8 +213,7 @@ def _run_with_frames(command: list[str], source: Path, frames: FrameSource, obse
                 break  # ffmpeg stopped. Check its exit code and the rendered file to find out why.
             observer.check()
             observer.progress(k + 1, frames.n_frames)
-            if observer.wants_preview:
-                observer.preview(ffmpeg, source, k / frames.fps, frames)
+            observer.preview(ffmpeg, source, k / frames.fps, frames)
     except BaseException:
         proc.kill()
         raise
@@ -234,34 +233,21 @@ def render_path(cfg: Config, name: str) -> Path:
 
 
 def _run_copy(command: list[str], source: Path, duration: float, observer: JobObserver) -> None:
-    # A stream copy has no frame callback. Sample ffmpeg's progress pipe only for the TUI.
+    # A stream copy has no frame callback, so follow the report that ffmpeg writes every 0.5 s.
+    # Read the pipe as it fills: on Windows, Popen.communicate gives no partial output on a timeout.
     ffmpeg = Path(command[0])
-    output = subprocess.DEVNULL
-    if observer.wants_preview:
-        command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
-        output = subprocess.PIPE
-        observer.preview(ffmpeg, source, 0)
+    command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
+    observer.preview(ffmpeg, source, 0)
     last = 0
-    with subprocess.Popen(command, stdout=output, stderr=subprocess.PIPE,
-                          encoding="utf-8", errors="replace") as proc:
-        try:
-            while True:
-                observer.check()
-                try:
-                    _, stderr = proc.communicate(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired as pending:
-                    # TimeoutExpired carries the accumulated bytes, possibly ending mid-line.
-                    value, newline, _ = (pending.output or b"").rpartition(b"out_time_us=")[2].partition(b"\n")
-                    if newline and value.strip().isdigit() and (position := int(value)) > last:
-                        last = position
-                        observer.progress(position, round(duration * 1_000_000))
-                        observer.preview(ffmpeg, source, position / 1_000_000)
-        except BaseException:
-            proc.kill()
-            raise
-        if proc.returncode:
-            raise subprocess.CalledProcessError(proc.returncode, command, stderr=stderr)
+    with process_stdout(command, encoding="utf-8") as report:
+        for line in report:
+            observer.check()
+            key, _, value = line.strip().partition("=")
+            # The time is N/A until ffmpeg writes the first packet.
+            if key == "out_time_us" and value.isdigit() and (position := int(value)) > last:
+                last = position
+                observer.progress(position, round(duration * 1_000_000))
+                observer.preview(ffmpeg, source, position / 1_000_000)
 
 
 def render_video(

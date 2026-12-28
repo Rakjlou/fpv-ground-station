@@ -30,7 +30,6 @@ class JobObserver:
 
     # The sync builds its trace items only for an observer that shows them.
     wants_sync = False
-    wants_preview = False
 
     def sync(self, item: object) -> None:
         """Receive one item of sync_trace.py."""
