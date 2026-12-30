@@ -692,7 +692,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_saved_render(
         monkeypatch.setattr(sync.cv2, "goodFeaturesToTrack", lambda *args, **kwargs: None)
     else:
         frames = SimpleNamespace(n_frames=30, fps=30, size=(8, 8), video_box=(0, 8, 8),
-                                 ambient=False, timeline=None, render=lambda _: bytes(8 * 8 * 3))
+                                 ambient=False, timeline=None, message_box=None, render=lambda _: bytes(8 * 8 * 3))
         monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args, **kwargs: (frames, ""))
         monkeypatch.setattr(render_module, "probe", lambda *_: {
             "format": {"duration": "1"}, "streams": [{"codec_type": "video", "codec_name": "mjpeg"}],
@@ -739,10 +739,10 @@ def test_publishes_reusable_render_with_current_templates_and_final_number(
     render.assert_called_once()
     assert write.call_args.args[3] == 25
     record = json.loads((cfg.flights_dir / f"{file_sha256(source)}.json").read_text(encoding="utf-8"))
-    assert record.keys() == {"version", "source", "audio_cursor", "sync", "render", "upload"}
+    assert record.keys() == {"version", "source", "audio_cursor", "sync", "render", "upload", "crashes"}
     assert record["source"] == "PICT1.AVI" and record["sync"] is None and record["upload"] is None
     saved = record["render"]
-    assert saved.keys() == {"logs", "tracks", "chapters", "output_duration", "timeline", "size", "settings"}
+    assert saved.keys() == {"logs", "tracks", "chapters", "output_duration", "timeline", "size", "settings", "crashes"}
     assert saved["tracks"] == [{"file": "A.mp3", "title": "A", "artist": "Test"}]
     assert record["audio_cursor"] == 1
     assert saved["size"] == (cfg.output_dir / "PICT1.mov").stat().st_size

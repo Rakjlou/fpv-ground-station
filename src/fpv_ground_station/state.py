@@ -5,7 +5,8 @@ of its upload. It lives apart from the media: a lone video has no folder of its 
 moved by archiving, and the history must survive the deletion of a published video.
 
 The parts are not equally precious. The sync and the render can be computed again, so an unreadable one is ignored.
-Losing an upload would publish the video twice, so any doubt about it is an error.
+Losing an upload would publish the video twice, and only the pilot knows what a crash broke, so any doubt about these is
+an error.
 """
 
 import hashlib
@@ -20,6 +21,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .damage import MAX_LEVEL, PARTS, Crash
 from .errors import FpvError
 
 if TYPE_CHECKING:
@@ -61,6 +63,7 @@ class SavedRender:
     timeline: "Timeline | None"
     size: int
     settings: dict[str, str | bool | float]
+    crashes: list[Crash] = field(default_factory=list)  # as shown in the video
 
     def matches_settings(self, cfg: "Config") -> bool:
         return self.settings == render_settings(cfg)
@@ -96,6 +99,7 @@ class FlightRecord:
     sync: SavedSync | None = None
     render: SavedRender | None = None
     upload: Upload | None = None
+    crashes: list[Crash] = field(default_factory=list)  # entered by the pilot
 
 
 @dataclass
@@ -146,6 +150,18 @@ def _read_sync(data: object) -> SavedSync | None:
     return sync if valid else None
 
 
+def _read_crashes(data: object) -> list[Crash]:
+    """Raise TypeError or ValueError when a crash is not fully readable."""
+    crashes = [Crash(**entry) for entry in data]
+    for crash in crashes:
+        if (type(crash.time) not in (int, float) or not math.isfinite(crash.time) or not isinstance(crash.message, str)
+                or not isinstance(crash.damage, dict)
+                or any(part not in PARTS or type(level) is not int or not 1 <= level <= MAX_LEVEL
+                       for part, level in crash.damage.items())):
+            raise ValueError("Invalid crash")
+    return crashes
+
+
 def _read_timeline(keep: list[list[int]], n_source: int, fps: int) -> "Timeline":
     from .trim import Timeline
 
@@ -165,6 +181,7 @@ def read_render(data: object) -> SavedRender | None:
     try:
         render = SavedRender(**data)
         render.tracks = [RenderTrack(**entry) for entry in render.tracks]
+        render.crashes = _read_crashes(render.crashes)
         if render.timeline is not None:
             render.timeline = _read_timeline(**render.timeline)
         valid = (
@@ -211,6 +228,7 @@ def _load_record(path: Path) -> FlightRecord:
         flight = FlightRecord(**data)
         if not isinstance(flight.source, str) or type(flight.audio_cursor) is not int:
             raise ValueError("Invalid source or audio_cursor")
+        flight.crashes = _read_crashes(flight.crashes)
         if flight.upload is not None:
             flight.upload = read_upload(flight.upload)
     except (TypeError, ValueError) as exc:

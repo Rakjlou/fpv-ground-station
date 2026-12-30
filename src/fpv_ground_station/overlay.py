@@ -5,12 +5,13 @@ The right panel shows the drone's 3D attitude, rotation rate, load factor, all f
 Each frame depends only on its timestamp, so rendering is reproducible.
 """
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .damage import Crash
 from .flightdata import Flight, true_runs
 from .sync import ClockModel
 from .trim import Timeline
@@ -183,8 +184,10 @@ class OverlayRenderer:
     video_box = (PANEL, VIDEO_W, H)
 
     def __init__(self, flights: list[Flight], clock: ClockModel, duration: float, first_pts: float = 0.0,
-                 *, style: str, timeline: Timeline | None = None):
+                 *, style: str, timeline: Timeline | None = None, crashes: Sequence[Crash] = ()):
         self.style = style
+        self.crashes = crashes
+        self.message_box = None  # Only the osd style shows the messages.
         self.n_source = frame_count(duration)
         self.timeline = timeline
         self._source_frames = np.arange(self.n_source) if timeline is None else timeline.source_frames()
@@ -237,11 +240,15 @@ class OverlayRenderer:
             self.ground = _ground_layer(DRONE_SIZE)
             self.background = self._background()
         elif style == "osd":
-            from .overlay_osd import render_panels
+            from .overlay_osd import MESSAGE_BOX, render_panels
 
             self._render_osd = render_panels
-            # Reused output buffer: both side panels, premultiplied RGBA.
-            self._osd_buffer = np.empty((H, 2 * PANEL, 4), dtype=np.uint8)
+            rows = H
+            if crashes:
+                self.message_box = MESSAGE_BOX
+                rows += 2 * MESSAGE_BOX[3]
+            # Reused output buffer: both side panels, then the message box cut in two halves, premultiplied RGBA.
+            self._osd_buffer = np.empty((rows, 2 * PANEL, 4), dtype=np.uint8)
 
     def covered_frames(self) -> int:
         return int(self.covered[TRAIL:].sum())

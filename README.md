@@ -215,6 +215,20 @@ needs the full width. After the render, press **V** to replay the synchronizatio
 If the synchronization fails, the panel shows the step that failed and what you can do: link other logs, replay the
 synchronization, render without telemetry (**N**) or archive the flight.
 
+#### Describe a crash
+
+You can show in the video what a crash broke. Do this after the first render, because the station needs the synchronization.
+The flight must use the OSD style.
+
+1. Select the flight and press **C**. The station lists the shocks that the accelerometer measured. The strongest shock is selected.
+2. Select the shock of the crash. The picture shows the video just before it.
+3. Select the damaged parts. One damage makes a part orange. Two or more make it red.
+4. Write a message of 90 characters or less. The message is optional.
+5. Press **G** to save, then **G** to render the flight again.
+
+The message appears at the moment of the crash. The damaged parts change color in the ATTITUDE and MOTORS views until the end of the video.
+Damage from several crashes adds up. If the idle trimming would cut the message, the tool keeps more of the video.
+
 #### Publish
 
 Press **S** to sign in and to select a playlist in the settings. Select a rendered flight to check its thumbnail, title, description

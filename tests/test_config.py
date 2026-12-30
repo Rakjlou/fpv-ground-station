@@ -204,7 +204,7 @@ def test_thumbnail_title_wraps_and_uppercases() -> None:
 
 @pytest.mark.parametrize(
     ("title", "message"),
-    [("WHOOP!", "cannot draw"), ("ABCDEFGHIJK", "10 characters"), ("SEVEN EIGHT ELEVEN", "2 lines")],
+    [("WHOOP&", "cannot draw"), ("ABCDEFGHIJK", "10 characters"), ("SEVEN EIGHT ELEVEN", "2 lines")],
 )
 def test_thumbnail_title_rejects_unsupported_text(tmp_path: Path, title: str, message: str) -> None:
     path = tmp_path / "config.yaml"

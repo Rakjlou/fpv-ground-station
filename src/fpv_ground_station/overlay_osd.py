@@ -10,20 +10,24 @@ reuses it with the outline, the wireframe view and the analog damage.
 """
 
 import math
+import textwrap
+import unicodedata
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageColor, ImageDraw, ImageFilter
 
+from .damage import LEVEL_COLORS, levels_at, message_at
 from .overlay import (
     ARM, BODY_BOX, BOX_FRONT_FACE, CAMERA_BOX, DUCT_R, DUCT_TOP, EL, GRAPH_BOTTOM, GRAPH_TICK_FRACTIONS, GRAPH_TOP,
     GRAPH_X0, GRAPH_X1, GRAPHS, H, LENS_BOX, MOTOR_DISPLAY, PANEL, PROPS, RPM_FULL_SCALE, STICK_R, STICK_REACH,
     STICKS_Y, TRAIL, W, OverlayRenderer, _box, attitude_matrix, finite_runs,
 )
-from .osd_font import FONT
+from .osd_font import ACCENTS, FONT
 
 WHITE = (245, 245, 245, 255)
 GREY = (150, 150, 150, 255)
 GHOST = (255, 255, 255, 34)
+DAMAGE_COLORS = {level: ImageColor.getcolor(color, "RGBA") for level, color in LEVEL_COLORS.items()}
 
 # The layout uses full-resolution pixels. Font and digit dimensions are in layer pixels.
 SCALE = 2
@@ -79,6 +83,16 @@ REC_HALO_RADIUS_PX = 3 * REC_HALO_SIGMA_PX
 REC_MIN, REC_MAX = 0.15, 0.85  # Light intensity at the pulse trough and peak.
 REC_PERIOD_FRAMES = 60
 
+# The antenna only appears once it is damaged.
+ANTENNA_EDGES = (((-0.32, 0.05, 0.06), (-0.52, 0.18, 0.40)), ((-0.32, -0.05, 0.06), (-0.52, -0.18, 0.40)))
+
+# The top of the picture stays clear of the goggles OSD, even when it shows its end-of-flight statistics.
+MESSAGE_BOX = (480, 72, 960, 160)  # x, y, width and height on the canvas.
+MESSAGE_SCALE = 4  # Output pixels per font pixel.
+MESSAGE_LINE_PX = 12  # Font pixels between two lines, with room for accents.
+MESSAGE_COLUMNS = 39
+MESSAGE_LINES = 3
+
 TOP_SCALE_PX = 108  # Pixels per model unit.
 RING_WIDTH_PX = 10
 RING_DOTS = 32
@@ -104,6 +118,12 @@ FONT_POINTS = {
 }
 # The graph scales have room for a three-digit dBm value with its sign.
 FONT_ADVANCE = {char: (3 if char in ".-:" else FONT_WIDTH) + FONT_GAP for char in FONT}
+for _base in FONT:
+    for _mark, _points in ACCENTS.items():
+        # Only the pairs with a character of their own, such as É.
+        if len(_char := unicodedata.normalize("NFC", _base + _mark)) == 1:
+            FONT_POINTS[_char] = [*FONT_POINTS[_base], *_points]
+            FONT_ADVANCE[_char] = FONT_ADVANCE[_base]
 SEGMENTS = {
     "0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg", "5": "acdfg",
     "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg", "-": "g", " ": "",
@@ -199,19 +219,20 @@ class OsdLayer:
         layer.alpha_composite(fills)
         return layer
 
-    def flush(self, x: int) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
-        """Return the full-resolution mono panel, its binary coverage mask, and the top-left corners of the
-        REC sprites in panel pixels."""
+    def flush(self, x: int, *, colored: bool) -> tuple[list[np.ndarray], np.ndarray, list[tuple[int, int]]]:
+        """Return the full-resolution panel as one mono channel or as red, green and blue, its binary coverage
+        mask, and the top-left corners of the REC sprites in panel pixels."""
         # The video area is empty, so only rasterize the part that will be composited.
         layer = self.outlined(outline_ghosts=True, box=(x // SCALE, 0, (x + PANEL) // SCALE, H // SCALE))
         # Every drawn pixel lies inside its own dilation, so the outlined alpha is the binary coverage.
         coverage = layer.getchannel("A")
         # Mask the grey channel at layer resolution. Nearest-neighbor scaling just duplicates those pixels.
-        panel = Image.new("L", layer.size)
-        panel.paste(layer.getchannel("G"), mask=coverage)
+        black = Image.new("L", layer.size)
+        panel = [_upscale(Image.composite(layer.getchannel(name), black, coverage))
+                 for name in ("RGB" if colored else "G")]
         corners = [(cx - x - REC_HALO_RADIUS_PX, cy - REC_HALO_RADIUS_PX) for cx, cy in self.rec_lights
                    if -REC_SPRITE.shape[2] < cx - x - REC_HALO_RADIUS_PX < PANEL]
-        return _upscale(panel), _upscale(coverage), corners
+        return panel, _upscale(coverage), corners
 
 
 def _upscale(image: Image.Image) -> np.ndarray:
@@ -293,9 +314,17 @@ def _draw_graphs(osd: OsdLayer, renderer: OverlayRenderer, i: int):
 
 
 def _wire_edges():
-    edges = []
+    """Return the edges of the wireframe and the part that each one belongs to."""
+    parts = {}
+
+    def add(part, edges):
+        for edge in edges:
+            parts.setdefault(tuple(sorted(edge)), part)
+
+    names = dict(MOTOR_DISPLAY)
     circle = [(math.cos(a), math.sin(a)) for a in np.linspace(0, math.tau, RING_EDGES + 1)]
-    for px, py in PROPS:
+    for index, (px, py) in enumerate(PROPS):
+        edges = []
         sx, sy = px / ARM, py / ARM
         ring = [(px + DUCT_R * x, py + DUCT_R * y, DUCT_TOP) for x, y in circle]
         edges.extend(zip(ring, ring[1:]))
@@ -303,15 +332,17 @@ def _wire_edges():
         edges.append(((sx * ARM_ROOT_X, sy * ARM_ROOT_Y, 0), (px - sx * arm_end, py - sy * arm_end, 0)))
         edges.append(((px - HUB_RADIUS, py, HUB_Z), (px + HUB_RADIUS, py, HUB_Z)))
         edges.append(((px, py - HUB_RADIUS, HUB_Z), (px, py + HUB_RADIUS, HUB_Z)))
-    for bounds in (BODY_BOX, CAMERA_BOX):
+        add(names[index], edges)
+    for part, bounds in (("body", BODY_BOX), ("camera", CAMERA_BOX)):
         for face in _box(*bounds):
-            edges.extend(zip(face, face[1:] + face[:1]))
+            add(part, zip(face, face[1:] + face[:1]))
     lens = _box(*LENS_BOX)[BOX_FRONT_FACE]
-    edges.extend(zip(lens, lens[1:] + lens[:1]))
-    return np.array(list(dict.fromkeys(tuple(sorted(edge)) for edge in edges)))
+    add("camera", zip(lens, lens[1:] + lens[:1]))
+    add("antenna", ANTENNA_EDGES)
+    return np.array(list(parts)), list(parts.values())
 
 
-WIRE_EDGES = _wire_edges()
+WIRE_EDGES, WIRE_PARTS = _wire_edges()
 
 
 def roll_pitch(quat) -> tuple[float, float]:
@@ -331,7 +362,8 @@ def _project_view(vertices, rotation, cx, cy, *, rear):
     return np.stack((cx + horizontal * scale, cy - up * scale), axis=-1), depth
 
 
-def draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
+def draw_view(osd: OsdLayer, cx, cy, angle, *, rear, colors: dict[str, tuple] | None = None):
+    colors = colors or {}
     c, s = math.cos(angle), math.sin(angle)
     if rear:
         rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -346,19 +378,23 @@ def draw_view(osd: OsdLayer, cx, cy, angle, *, rear):
         osd.line([(xx, cy), (xx + HORIZON_DASH_PX, cy)], GREY)
     mid = depth.mean(1)
     for edge in np.argsort(-mid):
-        osd.line(points[edge], GREY if mid[edge] > FAR_DEPTH else WHITE)
+        part = WIRE_PARTS[edge]
+        if part in colors:
+            osd.line(points[edge], colors[part])
+        elif part != "antenna":
+            osd.line(points[edge], GREY if mid[edge] > FAR_DEPTH else WHITE)
 
     (px, py), _ = _project_view(REC_POINT, rotation, cx, cy, rear=rear)
     osd.rec_light(px, py)
 
 
-def _draw_attitude(osd: OsdLayer, renderer: OverlayRenderer, i: int, cx: int):
+def _draw_attitude(osd: OsdLayer, renderer: OverlayRenderer, i: int, cx: int, colors: dict[str, tuple]):
     quat = renderer.data["quat"][i]
     valid = np.isfinite(quat).all()
     roll, pitch = roll_pitch(quat) if valid else (0.0, 0.0)
     osd.text(cx, ATTITUDE_TITLE_Y, "ATTITUDE")
-    draw_view(osd, cx, REAR_Y, roll, rear=True)
-    draw_view(osd, cx, SIDE_Y, -pitch, rear=False)
+    draw_view(osd, cx, REAR_Y, roll, rear=True, colors=colors)
+    draw_view(osd, cx, SIDE_Y, -pitch, rear=False, colors=colors)
     for x, label, angle in ((W - PANEL + ROLL_X, "ROLL", roll), (W - PANEL + PITCH_X, "PITCH", pitch)):
         text = (str(round(math.degrees(angle))) if valid else "--").rjust(3)
         width = osd.seven_width(text)
@@ -390,7 +426,7 @@ def _draw_values(osd: OsdLayer, renderer: OverlayRenderer, i: int, cx: int):
         osd.seven(unit_x + PEAK_GAP_PX, y + PEAK_OFFSET_PX, peak_text, DIGIT_SMALL, GREY)
 
 
-def _draw_motors(osd: OsdLayer, rpm: np.ndarray, cx: int):
+def _draw_motors(osd: OsdLayer, rpm: np.ndarray, cx: int, colors: dict[str, tuple]):
     def project(x, y):
         return cx - TOP_SCALE_PX * y, TOP_VIEW_Y - TOP_SCALE_PX * x
 
@@ -406,27 +442,30 @@ def _draw_motors(osd: OsdLayer, rpm: np.ndarray, cx: int):
         bx, by = project(px / ARM * ARM_ROOT_X, py / ARM * ARM_ROOT_Y)
         direction = math.atan2(y - by, x - bx)
         end = radius + ARM_GAP_PX
-        osd.line([(bx, by), (x - end * math.cos(direction), y - end * math.sin(direction))])
+        osd.line([(bx, by), (x - end * math.cos(direction), y - end * math.sin(direction))], colors.get(name, WHITE))
         value = rpm[index]
         valid = math.isfinite(value)
         fraction = min(1.0, max(0.0, value / RPM_FULL_SCALE)) if valid else 0.0
         for k in range(math.ceil(RING_DOTS * fraction), RING_DOTS):
-            osd.dot(*circle(x, y, radius - RING_WIDTH_PX / 2, k / RING_DOTS))
+            osd.dot(*circle(x, y, radius - RING_WIDTH_PX / 2, k / RING_DOTS), colors.get(name, GREY))
         if fraction > 0:
             count = math.ceil(ARC_SEGMENTS * fraction)
             arc = [fraction * k / count for k in range(count + 1)]
             band = [circle(x, y, radius, turn) for turn in arc]
             band.extend(circle(x, y, radius - RING_WIDTH_PX, turn) for turn in reversed(arc))
-            osd.polygon(band)
-        osd.text(x, y + MOTOR_NAME_OFFSET_PX, name, fill=GREY)
+            osd.polygon(band, colors.get(name, WHITE))
+        osd.text(x, y + MOTOR_NAME_OFFSET_PX, name, fill=colors.get(name, GREY))
         text = f"{value / RPM_PER_DISPLAY_UNIT:.0f}" if valid else "--"
         osd.seven(x - osd.seven_width(text, DIGIT_SMALL) / 2, y + MOTOR_VALUE_OFFSET_PX, text, DIGIT_SMALL)
 
-    for x0, x1, y0, y1, *_ in (BODY_BOX, CAMERA_BOX):
+    for part, (x0, x1, y0, y1, *_) in (("body", BODY_BOX), ("camera", CAMERA_BOX)):
         box = [project(x0, y0), project(x0, y1), project(x1, y1), project(x1, y0)]
-        osd.line(box + box[:1])
+        osd.line(box + box[:1], colors.get(part, WHITE))
     _, x, y0, y1, *_ = LENS_BOX
-    osd.line([project(x, y0), project(x, y1)])
+    osd.line([project(x, y0), project(x, y1)], colors.get("camera", WHITE))
+    if "antenna" in colors:
+        for start, tip in ANTENNA_EDGES:
+            osd.line([project(*start[:2]), project(*tip[:2])], colors["antenna"])
     osd.text(cx, RPM_CAPTION_Y, "RPM X1000", fill=GREY)
 
 
@@ -480,6 +519,12 @@ def _jitter(rng: np.random.Generator, height: int) -> tuple[np.ndarray, np.ndarr
     return rows, shifts
 
 
+def _slip(image: np.ndarray, rows, shifts):
+    """Shift the rows that lost horizontal sync, with the rows on the first axis and the columns on the second."""
+    for row, shift in zip(rows, shifts):
+        image[row] = np.roll(image[row], shift, axis=0)
+
+
 def _shift_colors(rgb: np.ndarray, red, green, blue):
     """Offset red and blue inside the image, like a misaligned chroma signal."""
     rgb[0, :, RED_SHIFT_PX:] = red[:, :-RED_SHIFT_PX]
@@ -495,16 +540,17 @@ def _add_noise(rgb: np.ndarray, rng: np.random.Generator):
 
 
 def _analog_damage(
-    panel: np.ndarray, coverage: np.ndarray, lights: list[tuple[int, int]], sprite: np.ndarray,
+    panel: list[np.ndarray], coverage: np.ndarray, lights: list[tuple[int, int]], sprite: np.ndarray,
     rng: np.random.Generator, rows, shifts, row_gain: np.ndarray,
 ) -> np.ndarray:
     """Return the damaged panel as channel-first float RGBA, premultiplied, ready to cast to uint8."""
-    smear = _smear(panel)
+    smears = [_smear(channel) for channel in panel]
+    red, green, blue = smears if len(smears) == 3 else smears * 3
     # Keep channels contiguous and smear coverage independently of the color shifts.
-    rgba = np.zeros((4, *smear.shape), dtype=np.float32)
+    rgba = np.zeros((4, *green.shape), dtype=np.float32)
     rgb, alpha = rgba[:3], rgba[3]
     alpha[:] = _smear(coverage)
-    _shift_colors(rgb, smear, smear, smear)
+    _shift_colors(rgb, red, green, blue)
     # Add the REC light after the color shifts so it stays red, clipped to the panel.
     for left, top in lights:
         x0, x1 = max(0, left), min(PANEL, left + sprite.shape[2])
@@ -516,8 +562,7 @@ def _analog_damage(
     rgb *= gain
     alpha[:] = 255 - gain * (255 - alpha)
     _add_noise(rgb, rng)
-    for row, shift in zip(rows, shifts):
-        rgba[:, row] = np.roll(rgba[:, row], shift, axis=1)
+    _slip(rgba.transpose(1, 2, 0), rows, shifts)
     np.clip(rgb, 0, 255, out=rgb)
     # FFmpeg's overlay skips pixels with alpha 0, which would drop the additive light and noise there.
     np.clip(alpha, 1, 255, out=alpha)
@@ -531,28 +576,77 @@ def _image_damage(image: np.ndarray, rng: np.random.Generator, rows, shifts, sca
     _shift_colors(rgb, red, green, blue)
     rgb[:, 1::2] *= scanline_gain
     _add_noise(rgb, rng)
-    for row, shift in zip(rows, shifts):
-        rgb[:, row] = np.roll(rgb[:, row], shift, axis=1)
+    _slip(rgb.transpose(1, 2, 0), rows, shifts)
     np.clip(rgb, 0, 255, out=rgb)
     return rgb.astype(np.uint8).transpose(1, 2, 0)
 
 
+def _capitals(text: str) -> str:
+    return unicodedata.normalize("NFC", text.upper())
+
+
+def unsupported(text: str) -> str:
+    """Return the characters of a message that the font cannot draw."""
+    return "".join(dict.fromkeys(char for char in _capitals(text) if char not in FONT_POINTS))
+
+
+def message_lines(text: str) -> list[str]:
+    """Wrap a message in as few lines as possible, then narrow them so the last line is not a lone word."""
+    lines = textwrap.wrap(text, MESSAGE_COLUMNS)
+    for width in range(MESSAGE_COLUMNS - 1, 0, -1):
+        narrower = textwrap.wrap(text, width)
+        if len(narrower) > len(lines):
+            break
+        lines = narrower
+    return lines[:MESSAGE_LINES]
+
+
+def _message(text: str, typed: int, k: int) -> np.ndarray:
+    """Return the message with the panels' analog damage, as premultiplied RGBA that is clear around the text."""
+    width, height = MESSAGE_BOX[2] // MESSAGE_SCALE, MESSAGE_BOX[3] // MESSAGE_SCALE
+    osd = OsdLayer((width, height))
+    lines = message_lines("".join(char if char in FONT_POINTS else " " for char in _capitals(text)))
+    top = (height - (len(lines) - 1) * MESSAGE_LINE_PX) // 2
+    for n, line in enumerate(lines):
+        # Typing must not move the line, so place it by its full width. OsdLayer takes canvas coordinates.
+        left = (width * SCALE - osd.text_width(line)) / 2
+        osd.text(left, (top + n * MESSAGE_LINE_PX) * SCALE, line[:max(0, typed)], "left")
+        typed -= len(line)
+    pixels = np.asarray(osd.outlined(outline_ghosts=True)).repeat(MESSAGE_SCALE, axis=0).repeat(MESSAGE_SCALE, axis=1)
+    rng = np.random.default_rng(k)
+    rows, shifts = _jitter(rng, MESSAGE_BOX[3])
+    rgb = _image_damage(pixels[..., :3], rng, rows, shifts, SCANLINE_GAIN)
+    alpha = _smear(pixels[..., 3:])
+    _slip(alpha, rows, shifts)
+    # Premultiplying also removes the noise from the picture around the text.
+    return np.concatenate((rgb * (alpha / 255), alpha), axis=2)
+
+
 def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
-    """Return premultiplied RGBA bytes with the left and right panels side by side."""
+    """Return premultiplied RGBA bytes with the left and right panels side by side.
+
+    For a flight with crashes, the two halves of the message box follow below, one under the other.
+    """
+    k = i - TRAIL
+    seconds = k / renderer.fps
+    colors = {part: DAMAGE_COLORS[level] for part, level in levels_at(renderer.crashes, seconds).items()}
     osd = OsdLayer()
     _draw_sticks(osd, renderer, i)
     _draw_graphs(osd, renderer, i)
     cx = W - PANEL // 2
-    _draw_attitude(osd, renderer, i, cx)
+    _draw_attitude(osd, renderer, i, cx, colors)
     _draw_values(osd, renderer, i, cx)
-    _draw_motors(osd, renderer.data["rpm"][i], cx)
+    _draw_motors(osd, renderer.data["rpm"][i], cx, colors)
 
-    k = i - TRAIL
     row_gain = _row_gain(k)
     sprite = _rec_level(k) * REC_SPRITE
     rng = np.random.default_rng(k)
     rows, shifts = _jitter(rng, H)
     for n, x in enumerate((0, W - PANEL)):
         # Assigning the clipped floats truncates them like astype(np.uint8), without an intermediate array.
-        buf[:, n * PANEL:(n + 1) * PANEL] = _analog_damage(*osd.flush(x), sprite, rng, rows, shifts, row_gain)
+        buf[:H, n * PANEL:(n + 1) * PANEL] = _analog_damage(*osd.flush(x, colored=bool(colors)), sprite, rng, rows, shifts, row_gain)
+    if renderer.message_box is not None:
+        buf[H:] = 0
+        if (message := message_at(renderer.crashes, seconds)) is not None:
+            buf[H:] = np.concatenate(np.split(_message(*message, k), 2, axis=1))
     return buf.tobytes()

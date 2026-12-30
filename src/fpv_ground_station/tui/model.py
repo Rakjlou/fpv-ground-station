@@ -12,6 +12,7 @@ import numpy as np
 from PIL.Image import Image
 
 from ..config import validate_metadata
+from ..damage import MAX_LEVEL, SHOCK_GAP_S, Crash, Shock
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..pipeline import PublishPreview
@@ -349,6 +350,51 @@ class Links:
         if self.undo:
             for log, clips in zip(self.logs, self.undo.pop()):
                 log.clips = clips
+
+
+@dataclass
+class CrashDraft:
+    """A shock of the flight and what the pilot says about it."""
+
+    time: float
+    gforce: float | None = None  # None for a saved crash that the logs no longer show
+    message: str = ""
+    damage: dict[str, int] = field(default_factory=dict)
+
+    def cycle(self, part):
+        """Go from no damage to orange, red and back."""
+        level = (self.damage.pop(part, 0) + 1) % (MAX_LEVEL + 1)
+        if level:
+            self.damage[part] = level
+
+
+@dataclass
+class DamageDraft:
+    name: str  # of the recording
+    crashes: list[CrashDraft]
+    index: int = 0
+
+    @classmethod
+    def build(cls, name: str, shocks: list[Shock], saved: list[Crash]):
+        crashes = [CrashDraft(shock.time, shock.gforce) for shock in shocks]
+        for crash in saved:
+            # A new sync can move the shock a little. Keep the saved time, which the render shows.
+            draft = min(crashes, key=lambda c: abs(c.time - crash.time), default=None)
+            if draft is None or abs(draft.time - crash.time) >= SHOCK_GAP_S:
+                crashes.append(draft := CrashDraft(crash.time))
+            draft.time, draft.message, draft.damage = crash.time, crash.message, dict(crash.damage)
+        crashes.sort(key=lambda crash: crash.time)
+        # A crash usually ends the flight, so start from the strongest shock rather than the first.
+        strongest = max(range(len(crashes)), key=lambda i: crashes[i].gforce or 0, default=0)
+        return cls(name, crashes, strongest)
+
+    @property
+    def current(self):
+        return self.crashes[self.index] if self.crashes else None
+
+    @property
+    def result(self):
+        return [Crash(c.time, c.message.strip(), dict(c.damage)) for c in self.crashes if c.damage or c.message.strip()]
 
 
 @dataclass(frozen=True)

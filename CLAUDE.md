@@ -72,9 +72,9 @@ published source still pending archive. Reuse also requires the same logs and ma
 soundtrack cursor of a new render is the highest one in the records.
 
 **Flight records (`state.py`).** `flights/<SHA-256 of the video>.json` is the only saved state of a flight: `sync`
-(the clock of each power cycle), `render` and `upload`. It stays apart from the media, so links, moves and
+(the clock of each power cycle), `render`, `upload` and `crashes`. It stays apart from the media, so links, moves and
 deleting a published video cannot lose it. `State.update` writes the given parts and reads the others from
-disk. An unreadable `sync` or `render` is ignored, an unreadable `upload` is an error. The clock is saved as soon as it is
+disk. An unreadable `sync` or `render` is ignored, an unreadable `upload` or `crashes` is an error. The clock is saved as soon as it is
 found and reused while the logs and `sync.SYNC_VERSION` are the same. **Raise `SYNC_VERSION` with any change that can
 move a clock or reject one.** `scripts/migrate_to_flights.py` converts the older `state.json`.
 
@@ -89,6 +89,7 @@ move a clock or reject one.** `scripts/migrate_to_flights.py` converts the older
 - Flight folders: `OverlayRenderer` (`overlay.py`, Pillow + numpy, Barlow font in `assets/`) generates raw frames and Python pipes them to ffmpeg's stdin. With the `current` style, the frames are opaque RGB 1920×1080 and ffmpeg overlays the scaled 4:3 video on them. With the `osd` style, the frames are only the two side panels in premultiplied RGBA. ffmpeg composites them over a blurred black-and-white mirror of the video edges (`overlay=alpha=premultiplied:format=rgb`, which skips pixels with alpha 0, so the panels never use alpha 0) and stacks the video in the middle. libx264 encodes the result. The output is meant to be deterministic on a given machine.
 
 **Telemetry chain for flight folders**:
+- `damage.py` holds what the pilot says about each crash (`FlightRecord.crashes`, times in source video seconds) and finds the shocks that the station proposes. `render_panels` colors the parts. The message box travels below the panels in the same ffmpeg pipe. Only the `osd` style shows crashes, and a render is out of date once they change (`_reusable_render`).
 - `overlay_osd.py` draws the analog OSD panels from the telemetry prepared by `overlay.py`: pixel glyphs, a pulsing red REC light on the camera of the two attitude views, analog damage and a rolling dark band, all seeded by the frame index.
 - `blackbox.py` is a pure-Python Betaflight blackbox decoder. `split_logs` splits a file into logs, and `decode_file` decodes them.
 - `flightdata.py` turns the decoded logs into `Flight` arrays. It removes duplicates and uses flash order to group armings by power cycle. Each cycle must independently match the full video in chronological order.
