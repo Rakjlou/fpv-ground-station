@@ -18,6 +18,12 @@ def format_clock(seconds: int) -> str:
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 
+def format_hours(seconds: float) -> str:
+    """Format a long total as 5 h 42 min, or 42 min below one hour."""
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    return f"{hours} h {minutes:02d} min" if hours else f"{minutes} min"
+
+
 def parse_clock(stamp: str) -> int | None:
     units = stamp.split(":")
     if 2 <= len(units) <= 3 and all(unit.isdecimal() and len(unit) <= 3 for unit in units):

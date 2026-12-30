@@ -150,7 +150,7 @@ class TemplateDialog(ModalScreen[Templates | None]):
             yield line(f"PREVIEW · {self.recording.name}", classes="section gap")
             yield VerticalScroll(line(id="template-preview"), id="template-sample")
             with Horizontal(classes="chips"):
-                for name in ("n", "tracklist", "chapters"):
+                for name in ("n", "tracklist", "flight_time", "chapters"):
                     yield secondary("{" + name + "}", "chip-" + name)
             yield line(id="template-error")
             with Horizontal(classes="dialog-buttons"):

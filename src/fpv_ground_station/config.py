@@ -12,6 +12,7 @@ from typing import Protocol, get_type_hints
 import yaml
 from yaml import tokens
 
+from .console import format_hours
 from .errors import FpvError
 from .osd_font import FONT
 from .state import write_text_atomic
@@ -47,6 +48,7 @@ class Config:
     thumbnail_title: str = "Tiny Whoop Sessions"
     description_template: str = "Music:\n{tracklist}\n"
     tracklist_line: str = "- {title} — {artist}"
+    flight_time_line: str = "Total flight time: {time}"
     chapters_heading: str = "Chapters:"
     chapter_intro: str = "Intro"
     chapter_template: str = "Flight {k}"
@@ -175,7 +177,9 @@ def _load_yaml(path: Path, text: str) -> Config:
 
     _format_template(cfg.title_template, "title_template", n=cfg.start_index)
     title_lines(cfg)
-    _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="", chapters="")
+    _format_template(cfg.description_template, "description_template", n=cfg.start_index, tracklist="", chapters="",
+                     flight_time="")
+    _format_template(cfg.flight_time_line, "flight_time_line", time="")
     _format_template(cfg.tracklist_line, "tracklist_line", title="", artist="")
     _format_template(cfg.chapter_template, "chapter_template", k=1)
     return cfg
@@ -336,17 +340,26 @@ def render_chapter_title(cfg: Config, k: int) -> str:
     return _format_template(cfg.chapter_template, "chapter_template", k=k)
 
 
-def render_description(cfg: Config, n: int, tracks: Sequence[_Track], chapters: str = "") -> str:
-    """Build a YouTube description. Replace {chapters} with the chapters or append them if the placeholder is absent."""
+def render_description(
+    cfg: Config, n: int, tracks: Sequence[_Track], chapters: str = "", flight_seconds: float | None = None,
+) -> str:
+    """Build a YouTube description.
+
+    The total flight time and the chapters replace their placeholders, or go at the end without one.
+    The total is left out while it is unknown, because only the playlist gives it.
+    """
     tracklist = "\n".join(
         _format_template(cfg.tracklist_line, "tracklist_line", title=track.title, artist=track.artist)
         for track in tracks
     )
-    block = f"{cfg.chapters_heading}\n{chapters}" if chapters and cfg.chapters_heading else chapters
-    description = _format_template(
-        cfg.description_template, "description_template", n=n, tracklist=tracklist, chapters=block
-    )
-    if block and "{chapters}" not in cfg.description_template:
-        description = description.rstrip("\n") + "\n\n" + block + "\n"
+    blocks = {
+        "flight_time": "" if flight_seconds is None else _format_template(
+            cfg.flight_time_line, "flight_time_line", time=format_hours(flight_seconds)),
+        "chapters": f"{cfg.chapters_heading}\n{chapters}" if chapters and cfg.chapters_heading else chapters,
+    }
+    description = _format_template(cfg.description_template, "description_template", n=n, tracklist=tracklist, **blocks)
+    for name, block in blocks.items():
+        if block and f"{{{name}}}" not in cfg.description_template:
+            description = description.rstrip("\n") + "\n\n" + block + "\n"
     validate_metadata(description=description)
     return description

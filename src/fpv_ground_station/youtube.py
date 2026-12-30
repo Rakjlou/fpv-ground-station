@@ -3,10 +3,13 @@
 import json
 import os
 import random
+import re
 import tempfile
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from http.client import HTTPException
+from itertools import batched
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +37,9 @@ _TRANSIENT_HTTP = (500, 502, 503, 504)
 _NETWORK_ERRORS = (httplib2.HttpLib2Error, OSError, HTTPException)
 _UPLOAD_ATTEMPTS = 10
 _WRITE_ATTEMPTS = 3
+_VIDEO_IDS_PER_CALL = 50  # limit of the id parameter of videos.list
+# videos.list gives ISO 8601 durations, such as PT4M13S or P1DT2H, and P0D before a video is processed.
+_ISO_DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?")
 
 
 class AuthorizationNeeded(FpvError):
@@ -42,6 +48,21 @@ class AuthorizationNeeded(FpvError):
 
 class UploadError(FpvError):
     """Uploading a video to YouTube failed."""
+
+
+@dataclass(frozen=True)
+class PlaylistVideo:
+    id: str
+    title: str
+    seconds: int  # 0 while YouTube does not know the duration
+
+
+def _parse_duration(text: str) -> int:
+    match = _ISO_DURATION.fullmatch(text)
+    if match is None:
+        raise FpvError(f"YouTube returned an unknown video duration ({text!r}).")
+    days, hours, minutes, seconds = (int(value or 0) for value in match.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
 def _load_credentials(path: Path, notice: Callable[[str], None] | None) -> Credentials | None:
@@ -290,14 +311,22 @@ class YouTubeClient:
             raise FpvError("YouTube returned no playlist item ID after adding the video.")
         return response["id"]
 
-    def playlist_titles(self, playlist_id: str) -> list[str]:
+    def playlist_videos(self, playlist_id: str) -> list[PlaylistVideo]:
+        """List each video of a playlist once. This costs 2 quota units for every 50 videos, out of 10,000 per day."""
         items = _paged_items(
             lambda page_token: self._service.playlistItems().list(
                 part="snippet", playlistId=playlist_id, maxResults=50, pageToken=page_token
             ),
             "Listing playlist items",
         )
-        return [item["snippet"]["title"] for item in items]
+        titles = {item["snippet"]["resourceId"]["videoId"]: item["snippet"]["title"] for item in items}
+        durations: dict[str, int] = {}
+        # Playlist items carry no duration.
+        for group in batched(titles, _VIDEO_IDS_PER_CALL):
+            request = self._service.videos().list(part="contentDetails", id=",".join(group))
+            for item in _execute_read(request, "Reading video durations").get("items", []):
+                durations[item["id"]] = _parse_duration(item["contentDetails"].get("duration", "P0D"))
+        return [PlaylistVideo(video_id, title, durations.get(video_id, 0)) for video_id, title in titles.items()]
 
     def list_my_playlists(self) -> list[dict[str, str | int]]:
         items = _paged_items(

@@ -34,6 +34,7 @@ For example, import and render to get the telemetry video without YouTube.
   - [Synchronization](#synchronization)
   - [Idle phases](#idle-phases)
 - [Flight numbers and playlist](#flight-numbers-and-playlist)
+- [Total flight time](#total-flight-time)
 - [Thumbnails](#thumbnails)
 - [Resume after an interruption](#resume-after-an-interruption)
 - [Configuration](#configuration)
@@ -366,6 +367,15 @@ Thus two computers that publish to the same playlist share the same numbers.
 The `render` command does not read the playlist, so its numbers are provisional.
 
 The new video goes to position 0 of the playlist. Set the playlist sort order to **Manual** in YouTube Studio.
+
+## Total flight time
+
+The description of each new video gives your total flight time, for example `Total flight time: 5 h 42 min`.
+It is the sum of the durations of all the videos in the playlist and of the new video.
+The tool calculates it before each upload. It does not change the descriptions of older videos.
+
+The line goes at the end of the description, before the chapters. To put it in a different position, add `{flight_time}` to `description_template`. To change the text, set `flight_time_line`. Set it to `""` to remove the line.
+The `render` command does not read the playlist, so it does not show this line.
 
 ## Thumbnails
 

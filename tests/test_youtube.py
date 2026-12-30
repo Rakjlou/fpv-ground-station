@@ -312,14 +312,32 @@ def playlist_item(playlist_id: str, title: str, privacy: str, *, count: int | No
     return item
 
 
-def test_playlist_titles_paginates() -> None:
-    items = FakeResource(
-        FakeRequest({"items": [{"snippet": {"title": "Flight #25"}}], "nextPageToken": "next"}),
-        FakeRequest({"items": [{"snippet": {"title": "Private video"}}, {"snippet": {"title": "Flight #30"}}]}),
-    )
-    client = YouTubeClient(FakeService(playlist_items=items))
+def test_playlist_videos_paginates_and_reads_durations_in_groups_of_50() -> None:
+    def entry(video_id: str) -> dict[str, Any]:
+        return {"snippet": {"title": f"Flight {video_id}", "resourceId": {"videoId": video_id}}}
 
-    assert client.playlist_titles("PL-id") == ["Flight #25", "Private video", "Flight #30"]
+    def details(video_id: str, duration: str) -> dict[str, Any]:
+        return {"id": video_id, "contentDetails": {"duration": duration}}
+
+    ids = [f"v{k}" for k in range(52)]
+    items = FakeResource(
+        FakeRequest({"items": [entry(video_id) for video_id in ids[:50]], "nextPageToken": "next"}),
+        FakeRequest({"items": [entry("v0"), *(entry(video_id) for video_id in ids[50:])]}),  # v0 is there twice
+    )
+    # v3 and the following ones are missing, like deleted videos.
+    videos = FakeResource(
+        FakeRequest({"items": [details("v0", "PT4M13S"), details("v1", "PT1H2S"), details("v2", "P0D")]}),
+        FakeRequest({"items": [details("v50", "P1DT1M"), {"id": "v51", "contentDetails": {}}]}),
+    )
+    client = YouTubeClient(FakeService(playlist_items=items, videos=videos))
+
+    result = client.playlist_videos("PL-id")
+
+    assert [(video.id, video.title) for video in result] == [(video_id, f"Flight {video_id}") for video_id in ids]
+    assert {video.id: video.seconds for video in result if video.seconds} == {"v0": 253, "v1": 3602, "v50": 86460}
+    assert videos.calls == [
+        {"part": "contentDetails", "id": ",".join(group)} for group in (ids[:50], ids[50:])
+    ]
     assert items.calls == [
         {"part": "snippet", "playlistId": "PL-id", "maxResults": 50, "pageToken": token}
         for token in (None, "next")

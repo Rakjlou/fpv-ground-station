@@ -14,6 +14,7 @@ description_template: |
   Music:
   {tracklist}
 tracklist_line: "- {title} — {artist}"
+flight_time_line: "Total flight time: {time}"  # total of the playlist (at {flight_time} or the end of the description)
 chapters_heading: "Chapters:"      # YouTube chapters for flight folders (at {chapters} or the end of the description)
 chapter_intro: Intro
 chapter_template: "Flight {k}"
