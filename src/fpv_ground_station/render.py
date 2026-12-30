@@ -44,6 +44,7 @@ class FrameSource(Protocol):
     size: tuple[int, int]        # full canvas
     video_box: tuple[int, int, int]  # x position, width, and height of the video on the canvas
     ambient: bool
+    message_box: tuple[int, int, int, int] | None  # x, y, width and height of the text over the video, ambient only
     timeline: "Timeline | None"
 
     def render(self, k: int) -> bytes: ...
@@ -120,11 +121,30 @@ def build_overlay_command(
     scaled = f"[0:v]{timing},scale={video_w}:{video_h}:flags=lanczos,setsar=1"
     if not frames.ambient:
         pixel_format = "rgb24"
-        pipe_width = width
+        pipe_width, pipe_height = width, height
         video = f"{scaled}[scaled];[{pipe_index}:v][scaled]overlay={x}:0:shortest=1,format=yuv420p[vout]"
     else:
         pixel_format = "rgba"
-        pipe_width = 2 * x
+        pipe_width, pipe_height = 2 * x, height
+        panels, message, middle = f"[{pipe_index}:v]", "", "[mid]format=yuv420p[M]"
+        if frames.message_box is not None:
+            # One pipe carries everything: the message box comes below the panels, its right half under its left half.
+            mx, my, mw, mh = frames.message_box
+            if mw != pipe_width * 2:
+                raise RenderError("The message box must be twice as wide as the two panels.")
+            pipe_height += 2 * mh
+            panels = "[panels]"
+            message = (
+                f"[{pipe_index}:v]split=3[p][m1][m2];[p]crop={pipe_width}:{height}:0:0[panels];"
+                f"[m1]crop={pipe_width}:{mh}:0:{height}[ml];[m2]crop={pipe_width}:{mh}:0:{height + mh}[mr];"
+                "[ml][mr]hstack[message];"
+            )
+            # Only the strip under the message goes through RGB: converting the whole picture took three times the CPU.
+            middle = (
+                f"[mid]format=yuv420p,split[whole][under];[under]crop={mw}:{mh}:{mx - x}:{my}[strip];"
+                "[strip][message]overlay=alpha=premultiplied:format=rgb:shortest=1,format=yuv420p[written];"
+                f"[whole][written]overlay={mx - x}:{my}:format=yuv420:shortest=1[M]"
+            )
         # Blur each edge strip on its own so the two never bleed into each other, then blend both panels at once.
         # Verified on ffmpeg 7.0 with a 4x4 RGBA test: the premultiplied blend with format=rgb computes exactly
         # top + bottom * (1 - alpha/255), while format=gbrp and yuv444 gave wrong values.
@@ -134,12 +154,12 @@ def build_overlay_command(
             f"[l0]crop={x}:{height}:0:0,hflip,{AMBIENT_FILTER}[lb];"
             f"[r0]crop={x}:{height}:{video_w - x}:0,hflip,{AMBIENT_FILTER}[rb];"
             f"[lb][rb]hstack[backdrop];"
-            f"[backdrop][{pipe_index}:v]overlay=alpha=premultiplied:format=rgb:shortest=1,format=yuv420p,split[p1][p2];"
+            f"{message}[backdrop]{panels}overlay=alpha=premultiplied:format=rgb:shortest=1,format=yuv420p,split[p1][p2];"
             f"[p1]crop={x}:{height}:0:0[L];[p2]crop={x}:{height}:{x}:0[R];"
-            "[mid]format=yuv420p[M];[L][M][R]hstack=inputs=3:shortest=1[vout]"
+            f"{middle};[L][M][R]hstack=inputs=3:shortest=1[vout]"
         )
     command.extend([
-        "-f", "rawvideo", "-pix_fmt", pixel_format, "-s", f"{pipe_width}x{height}", "-r", str(frames.fps), "-i", "-",
+        "-f", "rawvideo", "-pix_fmt", pixel_format, "-s", f"{pipe_width}x{pipe_height}", "-r", str(frames.fps), "-i", "-",
     ])
     audio = build_filtergraph(len(track_paths), duration, cfg.crossfade_seconds, cfg.fade_out_seconds)
     command.extend([

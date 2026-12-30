@@ -718,6 +718,45 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
 
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
+def test_pilot_describe_a_crash_and_render_again(rig, monkeypatch, size):
+    from fpv_ground_station.damage import Crash, Shock
+    from fpv_ground_station.state import SavedSync, file_sha256, load_state
+    from fpv_ground_station.tui import GroundStationApp
+
+    monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
+    monkeypatch.setattr(pipeline, "flight_shocks", lambda *_: [Shock(12.5, 6.0), Shock(40.25, 14.0)])
+    rig.ports, rig.card = [], None  # nothing opens the import section
+    folder = rig.cfg.videos_dir / "flight"
+    folder.mkdir()
+    (folder / "PICT1.AVI").write_bytes(b"video")
+    (folder / "blackbox.bbl").write_bytes(b"log")
+    digest = file_sha256(folder / "PICT1.AVI")
+    State(rig.cfg.flights_dir).update(digest, source="flight/PICT1.AVI", sync=SavedSync(1, "", []))
+
+    async def drive():
+        s = rig.station
+        app = GroundStationApp(rig.config, station=s)
+        async with app.run_test(size=size) as pilot:
+            await until(pilot, lambda: "damage" in app.offered)
+            app.query_one("#flights").focus()
+            await pilot.press("c")
+            await until(pilot, lambda: (part := app.query_one_optional("#part-FL")) and part.region)
+            assert s.damage.current.time == 40.25
+            await pilot.click("#part-FL")
+            await pilot.click("#part-FL")
+            await pilot.click("#part-camera")
+            await pilot.click("#message")
+            await pilot.press("m", "&")
+            assert app.go_state() == ("SAVE DAMAGE", None)
+            await pilot.press("backspace", "escape", "g")
+            await until(pilot, lambda: s.recordings and not s.damage and s.crashes(s.recordings[0]))
+            assert load_state(rig.cfg.flights_dir).flights[digest].crashes == [Crash(40.25, "m", {"FL": 2, "camera": 1})]
+            assert app.mode == "flight" and not rig.renders
+
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 def test_pilot_quit_during_import_waits_for_worker(rig, monkeypatch, size):
     from fpv_ground_station.tui import GroundStationApp
     from fpv_ground_station.tui.app import Confirm

@@ -26,6 +26,7 @@ class PanelFrames:
     n_frames: int = 0
     frame: bytes = b""
     timeline: Timeline | None = None
+    message_box: tuple[int, int, int, int] | None = None
 
     def render(self, k: int) -> bytes:
         return self.frame

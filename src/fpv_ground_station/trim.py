@@ -6,11 +6,13 @@ gyro proves a landing. Bridge brief throttle chops, discard short attempts, and
 keep enough footage around each run to show takeoff and landing or crash. Keep
 footage after an incomplete log until another arming gives us evidence again.
 """
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .damage import Crash
 from .flightdata import Flight, true_runs
 
 if TYPE_CHECKING:
@@ -115,7 +117,8 @@ def may_keep(flights: list[Flight]) -> bool:
     )
 
 
-def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fps: int) -> Timeline | None:
+def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fps: int,
+                   crashes: Sequence[Crash] = ()) -> Timeline | None:
     """Return the footage to keep, or None if no flying run qualified."""
     fc = np.asarray(clock.to_fc(np.arange(n_source) / fps))
     flying = np.zeros(n_source, dtype=bool)
@@ -144,6 +147,11 @@ def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fp
             end = int(np.searchsorted(fc, flights[i + 1].start)) if i + 1 < len(flights) else n_source
             if start < end:
                 keep.append((start, end))
+
+    # Leave the time to read what broke, whatever the length of the flight.
+    for crash in crashes:
+        start, end = (round(seconds * fps) for seconds in (crash.time - LEAD_IN, crash.message_end))
+        keep.append((max(0, start), min(n_source, end)))
 
     # The zero-length edge ranges fill short gaps at the start and end too.
     joined = _join([(0, 0), *sorted(keep), (n_source, n_source)], MIN_CUT * fps)

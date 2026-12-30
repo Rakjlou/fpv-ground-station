@@ -27,6 +27,7 @@ from textual.widgets import Button, DataTable, Footer, Input, RichLog, Select, S
 
 from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT, render_title
 from ..console import format_clock
+from ..damage import LEVEL_COLORS, MESSAGE_LIMIT, PARTS
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from .model import (ALL_CLIPS, PANELS, PUBLISHABLE, RENDERABLE, TICKABLE, VISIBILITIES, Status, Templates,
@@ -58,7 +59,7 @@ G  Do the next step of the flight, or of all ticked flights
 Arrows  Move through the flights
 Space  Tick a flight or a clip   Ctrl+A  Tick all clips
 V  Watch the render in full width, or replay its sync
-K  Link logs   N  Render without telemetry
+K  Link logs   N  Render without telemetry   C  Crash damage
 E  Edit the title   R  Render again   D  Archive
 O  Open on YouTube   S  Settings   L  Job log
 A  Auto: verify, erase clips + flash, render and publish publicly
@@ -83,6 +84,12 @@ def button(text, id, **kwargs):
 
 def secondary(text, id):
     return button(text, id, classes="secondary")
+
+
+def part_button(part):
+    widget = button(part, f"part-{part}", classes="part")
+    widget.active_effect_duration = 0  # Textual ignores clicks during the effect, so a double click would count once
+    return widget
 
 
 def split(left, right, id=None):
@@ -252,7 +259,7 @@ class GroundStationApp(App[None]):
         *(Binding(key, f"context('{action}')", label) for key, label, action in (
             ("space", "Select", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
             ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
-            ("n", "No telemetry", "plain"), ("e", "Edit title", "edit"), ("r", "Render again", "reroll"),
+            ("n", "No telemetry", "plain"), ("c", "Crash damage", "damage"), ("e", "Edit title", "edit"), ("r", "Render again", "reroll"),
             ("o", "Open", "open"), ("v", "Watch", "watch"), ("s", "Settings", "settings"),
             ("d", "Archive", "archive"),
         )),
@@ -269,7 +276,8 @@ class GroundStationApp(App[None]):
         self.station = station if station is not None else Station(config_path)
         self.register_theme(Theme("osd", AMBER, warning=AMBER, error=RED, success=GREEN,
                                   accent=AMBER, foreground=OSD_WHITE, background="#121315",
-                                  surface=SURFACE, panel="#24272B", variables={"text-muted": MUTED}))
+                                  surface=SURFACE, panel="#24272B", variables={
+                                      "text-muted": MUTED, **{f"damage-{n}": c for n, c in LEVEL_COLORS.items()}}))
         self.theme = "osd"
         self.log_open = False
         self.draw_lock = Lock()
@@ -278,7 +286,7 @@ class GroundStationApp(App[None]):
         self.focus_name = ""       # the flight on screen, or IMPORT_ROW
         self.import_open = False
         self.connected = set()     # devices seen on the last tick, to notice a new one
-        self.panel = ""            # "link", "settings" or "review" while one of them covers the flight
+        self.panel = ""            # "link", "damage", "settings" or "review" while one of them covers the flight
         self.wide = False          # the live view of a render covers the list
         self.saving_links = False
         self.follow_import = False
@@ -488,6 +496,8 @@ class GroundStationApp(App[None]):
             return mode, s.config_error
         if mode == "link":
             return mode, id(s.links), s.link_error, "link" in s.working
+        if mode == "damage":
+            return mode, s.damage and (s.damage.name, len(s.damage.crashes)), s.damage_error, "damage" in s.working
         if mode == "settings":
             return (mode, s.authorized, s.youtube.detail, s.playlist_label, tuple(s.playlists.items()),
                     s.cfg.overlay_style, s.cfg.trim_idle, s.auto_render, "account" in s.working)
@@ -497,7 +507,7 @@ class GroundStationApp(App[None]):
             r = self.record
             return (mode, r.name, r.status, r.sync_failed, bool(r.trace), r.trace.has_replay, self.show_preview(r),
                     id(r.preview), r.pending, bool(s.batch), s.auto, s.can_link(r), self.archive_target is r,
-                    r.publish.error if r.publish else "")
+                    s.can_damage(r), len(s.crashes(r)), r.publish.error if r.publish else "")
         return mode,
 
     def set_text(self, id, value, *, layout=False):
@@ -543,8 +553,10 @@ class GroundStationApp(App[None]):
             detail.scroll_home(animate=False)
             for id in [id for id in self.painted if id not in STATIC_LINES]:
                 del self.painted[id]
-            target = {"link": "#logs", "clips": "#clips", "settings": "#authorize"}.get(key[0])
+            target = {"link": "#logs", "damage": "#crashes", "clips": "#clips", "settings": "#authorize"}.get(key[0])
             if target and (table := self.query_one_optional(target)) and (key[0] != "clips" or len(self.station.clips) > 1):
+                if key[0] == "damage":
+                    table.move_cursor(row=self.station.damage.index)
                 table.focus(scroll_visible=False)
         self.paint_header()
         self.paint_import()
@@ -867,7 +879,7 @@ class GroundStationApp(App[None]):
         yield line("Space leaves a flight out. Esc goes back.", classes="muted gap")
 
     def flight_view(self):
-        r = self.record
+        s, r = self.station, self.record
         yield line(id="flight-title")
         if r.status == Status.RENDERING:
             yield line(id="pipeline", classes="live")
@@ -906,6 +918,9 @@ class GroundStationApp(App[None]):
                 yield secondary("Copy link", "copy")
             elif "reroll" in self.offered:
                 yield secondary("r  Render again", "reroll")
+            if s.can_damage(r):
+                count = len(s.crashes(r))
+                yield secondary("c  Crash damage" + (f" ({count})" if count else ""), "damage")
             if r.trace.has_replay:
                 yield button("v  Watch sync", "watch")
 
@@ -980,6 +995,62 @@ class GroundStationApp(App[None]):
             yield Rows(("Log", "Time", "Thr", "Clip"), rows, id="logs", widths=(6, 5, 4, 13), classes="gap")
         yield button("Back", "close-link", classes="gap")
 
+    def crash_rows(self):
+        def summary(crash):
+            text = Text("+").join(Text(part, LEVEL_COLORS[crash.damage[part]]) for part in PARTS if part in crash.damage)
+            return text.append("  " if text and crash.message else "").append(crash.message)
+
+        damage = self.station.damage
+        return [(str(i), (duration(c.time), f"{c.gforce:.1f} g" if c.gforce else "—", summary(c)))
+                for i, c in enumerate(damage.crashes if damage else [])]
+
+    def damage_view(self):
+        s = self.station
+        yield line("CRASH DAMAGE", classes="section")
+        if s.damage_error:
+            yield line(Text(s.damage_error, RED), classes="gap")
+        elif "damage" in s.working:
+            yield line("Looking for shocks in the logs…", classes="gap")
+        elif s.damage and not s.damage.crashes:
+            yield line("The logs show no shock in this video.", classes="gap")
+        if s.damage and s.damage.crashes:
+            yield Rows(("Time", "Shock", "Damage"), self.crash_rows(), id="crashes", widths=(5, 7, 60))
+            with Horizontal(id="crash", classes="gap"):
+                yield Thumbnail(id="picture")
+                with Vertical(id="drone"):
+                    # The drone from above, as in the video.
+                    for row in (("FL", "camera", "FR"), ("", "body", ""), ("RL", "antenna", "RR")):
+                        with Horizontal():
+                            for part in row:
+                                yield part_button(part) if part else line(classes="part")
+                    yield line("Select a part: once for orange, twice for red.", classes="muted gap")
+            yield line(id="message-label", classes="section gap")
+            yield Input(s.damage.current.message, id="message", compact=True, select_on_focus=False,
+                        max_length=MESSAGE_LIMIT, placeholder="What broke, as shown in the video")
+        yield button("Back", "close-panel", classes="gap")
+
+    def message_error(self):
+        from ..overlay_osd import unsupported
+
+        for crash in self.station.damage.crashes:
+            if missing := unsupported(crash.message):
+                return f"The OSD font cannot draw {missing}"
+        return ""
+
+    def paint_damage(self):
+        damage = self.station.damage
+        if not self.query_one_optional("#crashes"):
+            return
+        self.paint_rows("crashes", [cells for _, cells in self.crash_rows()])
+        self.query_one("#picture", Thumbnail).show(self.station.crash_picture(self.record))
+        for part in PARTS:
+            level = damage.current.damage.get(part, 0)
+            for n in LEVEL_COLORS:
+                self.query_one(f"#part-{part}").set_class(level == n, f"level-{n}")
+        error = self.message_error()
+        self.set_text("message-label", Text(f"MESSAGE  {error or f'{len(damage.current.message)} / {MESSAGE_LIMIT}'}",
+                                            RED if error else MUTED))
+
     def paint_detail(self):
         s, mode = self.station, self.mode
         if mode == "clips":
@@ -999,6 +1070,8 @@ class GroundStationApp(App[None]):
         elif mode == "link":
             if self.query_one_optional("#logs"):
                 self.paint_rows("logs", [cells for _, cells in self.link_rows()])
+        elif mode == "damage":
+            self.paint_damage()
         elif mode == "review":
             self.paint_review()
         elif mode == "flight":
@@ -1128,6 +1201,9 @@ class GroundStationApp(App[None]):
         if self.linking:
             ready = s.links and "link" not in s.working
             return f"LINK {len(s.links.clips)} CLIPS" if s.links else "LINK LOGS", self.accept_links if ready else None
+        if mode == "damage":
+            ready = s.damage and s.damage.crashes and "damage" not in s.working and not self.message_error()
+            return "SAVE DAMAGE", self.save_damage if ready else None
         if mode == "review":
             return self.review_state()
         if r is None:
@@ -1185,6 +1261,8 @@ class GroundStationApp(App[None]):
                 actions.update(space=("Cycle assignment", "toggle"), b=("All clips", "every"),
                                x=("Unassign", "unassign"), u=("Undo", "undo"))
             return actions
+        if mode == "damage":
+            return actions
         if mode == "clips":
             if not s.auto and not s.importing:
                 actions.update(space=("Toggle", "toggle"), all=("Select all", "all"))
@@ -1193,6 +1271,8 @@ class GroundStationApp(App[None]):
         if mode == "flight":
             if s.can_link(r):
                 actions["k"] = ("Link logs", "link")
+            if s.can_damage(r) and not s.auto and not s.batch:
+                actions["c"] = ("Crash damage", "damage")
             if r.status == Status.FAILED and r.sync_failed:
                 actions["n"] = ("Render without telemetry", "plain")
             if r.status == Status.RENDERED and not s.auto and not s.batch:
@@ -1363,6 +1443,9 @@ class GroundStationApp(App[None]):
                 clip.selected = selected
         elif action == "link":
             await self.open_links()
+        elif action == "damage":
+            self.panel, self.focus_name, self.follow_import = "damage", r.name, False
+            s.inspect_damage(r)
         elif action == "plain":
             self.render_plain()
         elif action == "edit":
@@ -1410,6 +1493,10 @@ class GroundStationApp(App[None]):
     def close_links(self):
         self.close_panel()
         self.follow_import = False
+
+    def save_damage(self):
+        self.station.save_damage(self.record)
+        self.close_panel()
 
     async def assign_logs(self, digit=None):
         s = self.station
@@ -1517,6 +1604,16 @@ class GroundStationApp(App[None]):
             table.step(1 if event.cursor_row == 0 else -1)
         elif table.has_focus:
             self.focus_name, self.follow_import = key, False
+            if self.panel == "damage":  # the crashes of the other flight
+                self.close_panel()
+            await self.redraw()
+
+    @on(DataTable.RowHighlighted, "#crashes")
+    async def crash_highlighted(self, event):
+        damage = self.station.damage
+        if damage and event.cursor_row == event.data_table.cursor_row != damage.index:
+            damage.index = event.cursor_row
+            self.query_one("#message", Input).value = damage.current.message
             await self.redraw()
 
     @on(DataTable.RowSelected)
@@ -1548,8 +1645,10 @@ class GroundStationApp(App[None]):
             "reload": s.reload, "stop-import": partial(self.stop_job, "import"),
             "stop-render": partial(self.stop_job, "render"), "stop-publish": partial(self.stop_job, "publication"),
         }
-        if name in ("link", "plain", "watch", "open", "reroll", "archive"):
+        if name in ("link", "damage", "plain", "watch", "open", "reroll", "archive"):
             await self.action_context(name)
+        elif name.startswith("part-"):
+            s.damage.current.cycle(name.removeprefix("part-"))
         elif name in ("reset-title", "reset-description"):
             setattr(self.record, name.removeprefix("reset-"), None)
             self.body_key = None
@@ -1592,7 +1691,9 @@ class GroundStationApp(App[None]):
         widget = event.control
         if isinstance(self.screen, ModalScreen) or not widget.is_mounted:
             return
-        if widget.id in ("title", "description") and (r := self.record):
+        if widget.id == "message" and self.station.damage:
+            self.station.damage.current.message = widget.value
+        elif widget.id in ("title", "description") and (r := self.record):
             value = widget.value if isinstance(widget, Input) else widget.text
             if value != self.station.text(r, widget.id == "title"):
                 setattr(r, widget.id, value)

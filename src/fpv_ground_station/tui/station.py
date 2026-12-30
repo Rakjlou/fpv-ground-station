@@ -29,7 +29,7 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
-from .model import (PANELS, TICKABLE, Clip, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording,
+from .model import (PANELS, TICKABLE, Clip, DamageDraft, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording,
                     Status, SyncTrace, Templates, metadata_error)
 
 POLL_SECONDS = 1
@@ -39,6 +39,7 @@ PROGRESS_INTERVAL = 0.1
 EVENT_LIMIT = 2000
 TRACE_LIMIT = 5  # recordings that keep their sync trace in memory
 PICTURES_KEPT = 30
+CRASH_LEAD = .7  # seconds from the picture of a crash to its shock, to recognize the place
 PICTURE_AT = .4  # part of a video before its picture: past the takeoff, before the landing
 SYNC_WORKERS = {ImportDevice.CARD: "sync-card", ImportDevice.DRONE: "sync-drone"}
 SYNC_NAMES = {ImportDevice.CARD: "SD card", ImportDevice.DRONE: "Drone"}
@@ -111,6 +112,8 @@ class Station:
         self._probe_used = self._consumed_flash = None
         self.links: Links | None = None
         self.link_error = ""
+        self.damage: DamageDraft | None = None
+        self.damage_error = ""
         self.playlists: dict[str, str] = {}
         self.events = deque(["Watching USB and card reader."], maxlen=EVENT_LIMIT)
         self.event_count = len(self.events)
@@ -1035,35 +1038,36 @@ class Station:
             self.syncing(device) or erased[device]
             and not (self.committing and self.lanes[device].phase in released))]
 
-    def picture(self, path, seconds):
-        """Return a small picture of a video, or None while it is being read and if it cannot be."""
-        if path not in self._pictures and self.cfg and not self.importing and "picture" not in self.working:
+    def picture(self, path, at):
+        """Return a small picture of a video at that second, or None while it is being read and if it cannot be."""
+        key = path, at
+        if key not in self._pictures and self.cfg and not self.importing and "picture" not in self.working:
             cfg = self.cfg
 
             def work():
                 from .preview import read_picture
 
                 with suppress(FpvError):
-                    return read_picture(media.resolve_binaries(cfg)[0], path, PICTURE_AT * (seconds or 0))
+                    return read_picture(media.resolve_binaries(cfg)[0], path, at)
 
             def finished(image, _):
-                self._pictures[path] = image
+                self._pictures[key] = image
                 if len(self._pictures) > PICTURES_KEPT:
                     del self._pictures[next(iter(self._pictures))]  # the oldest
 
             self._submit("picture", work, finished)
-        return self._pictures.get(path)
+        return self._pictures.get(key)
 
     def flight_picture(self, record):
         """The thumbnail of a rendered flight, or a picture of its video, even after it moved to done/."""
         if record.image is not None:
             return record.image
         path = record.clip.path if record.clip else self.cfg.done_dir / record.source_name if record.source_name else None
-        return self.picture(path, record.seconds) if path else None
+        return self.picture(path, PICTURE_AT * (record.seconds or 0)) if path else None
 
     def clip_picture(self, clip):
         """A picture of a clip on the card, read from its verified copy to leave the card alone."""
-        return self.picture(self.staged_clips[clip.path].path, clip.seconds) if self._clip_staged(clip) else None
+        return self.picture(self.staged_clips[clip.path].path, PICTURE_AT * (clip.seconds or 0)) if self._clip_staged(clip) else None
 
     @property
     def can_eject(self):
@@ -1194,6 +1198,50 @@ class Station:
         return bool(record and not self.conflict(record) and not self.config_error and "link" not in self.working
                     and (record.status == Status.LINK
                          or (record.sync_failed and record.source and len(record.source.logs) == 1)))
+
+    def crashes(self, record):
+        flight = self.state.flights.get(record.digest)
+        return flight.crashes if flight else []
+
+    def can_damage(self, record):
+        """The crashes need the clock of the flight, so it was synchronized once. Only the osd style shows them."""
+        flight = self.state.flights.get(record.digest) if record else None
+        return bool(flight and flight.sync and record.source and record.source.logs and not record.upload
+                    and record.status in (Status.READY, Status.FAILED, Status.RENDERED)
+                    and PANELS[self.panels_for(record)] == "osd"
+                    and not self.config_error and not self.conflict(record) and "damage" not in self.working)
+
+    def inspect_damage(self, record):
+        """Look for the shocks of a flight, unless its draft is still open."""
+        if not self.can_damage(record) or (self.damage and self.damage.name == record.name):
+            return
+        self.damage, self.damage_error = None, ""
+        flight = self.state.flights[record.digest]
+
+        def finished(shocks, error):
+            self.damage_error = _error_text(error)
+            if not error:
+                self.damage = DamageDraft.build(record.name, shocks, flight.crashes)
+
+        self._submit("damage", partial(pipeline.flight_shocks, record.source, record.seconds, flight.sync), finished)
+
+    def crash_picture(self, record):
+        crash = self.damage and self.damage.current
+        return self.picture(record.clip.path, max(0, crash.time - CRASH_LEAD)) if crash else None
+
+    def save_damage(self, record):
+        """Save the crashes. The reload then finds that a render without them is out of date."""
+        if not self.damage or self.damage.name != record.name or not self.can_damage(record):
+            return
+        cfg, crashes = self.cfg, self.damage.result
+
+        def finished(_, error):
+            self.damage_error = _error_text(error)
+            if not error:
+                self.damage = None
+            self.reload()
+
+        self._submit("damage", lambda: load_state(cfg.flights_dir).update(record.digest, crashes=crashes), finished)
 
     def can_archive(self, record):
         """Unpublished sources and unusable folders can leave the queues. Saved uploads cannot."""

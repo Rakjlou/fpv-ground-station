@@ -12,6 +12,7 @@ from pathlib import Path
 from . import youtube
 from .config import Config, parse_title_number, render_chapter_title, render_description, render_title, validate_metadata
 from .console import ConsoleObserver, JobObserver, format_clock
+from .damage import Crash, Shock
 from .errors import FpvError
 from .media import is_hidden, resolve_binaries, video_duration
 from .render import render_path, render_video
@@ -41,8 +42,12 @@ def _shown_logs(item: Source, overlay_style: str) -> list[Path]:
     return item.logs if overlay_style != "off" else []
 
 
+def _shown_crashes(flight: FlightRecord, item: Source, overlay_style: str) -> list[Crash]:
+    return flight.crashes if item.logs and overlay_style == "osd" else []
+
+
 def _reusable_render(cfg: Config, flight: FlightRecord | None, item: Source) -> SavedRender | None:
-    """Return the saved render while its MOV is in place and the blackbox logs that it shows are the same."""
+    """Return the saved render while its MOV is in place and the blackbox logs and crashes that it shows are the same."""
     saved = flight.render if flight is not None else None
     if saved is None:
         return None
@@ -52,8 +57,11 @@ def _reusable_render(cfg: Config, flight: FlightRecord | None, item: Source) -> 
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_size != saved.size:
         return None
+    style = saved.settings["overlay_style"]
+    if saved.crashes != _shown_crashes(flight, item, style):
+        return None
     # A link can give other logs to the same video.
-    return saved if saved.logs == logs_digest(_shown_logs(item, saved.settings["overlay_style"])) else None
+    return saved if saved.logs == logs_digest(_shown_logs(item, style)) else None
 
 
 def source_status(cfg: Config, state: State, item: Source, digest: str) -> SourceStatus:
@@ -188,18 +196,39 @@ def _find_clocks(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, cycl
     return find_clocks(flow, cycles, observer, voltage=voltage)
 
 
+def _saved_clocks(sync: SavedSync | None, logs: str, cycles: list) -> list | None:
+    """Return the clocks found by an earlier render, unless the logs or the sync have changed since."""
+    from .sync import SYNC_VERSION, ClockModel
+
+    if sync is None or (sync.version, sync.logs, len(sync.clocks)) != (SYNC_VERSION, logs, len(cycles)):
+        return None
+    return [clock and ClockModel(**clock) for clock in sync.clocks]
+
+
+def flight_shocks(item: Source, duration: float, sync: SavedSync | None) -> list[Shock]:
+    """Return the shocks of a synchronized flight, where the pilot may have crashed."""
+    from .damage import find_shocks
+    from .flightdata import load_cycles
+    from .sync import align
+
+    cycles = load_cycles(item.logs, out=lambda _: None)
+    clocks = _saved_clocks(sync, logs_digest(item.logs), cycles)
+    if clocks is None:
+        raise FpvError("Render this flight once to synchronize it, then describe its crashes.")
+    return find_shocks(*align(cycles, clocks), duration)
+
+
 def _clocks(
     item: Source, digest: str, duration: float, cycles: list, *,
     state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
 ) -> list:
     """Return the clock of each power cycle, saved by an earlier render of the same logs or found now."""
-    from .sync import SYNC_VERSION, ClockModel
+    from .sync import SYNC_VERSION
 
     logs = logs_digest(item.logs)
-    sync = state.flights[digest].sync
-    if not resync and sync is not None and (sync.version, sync.logs, len(sync.clocks)) == (SYNC_VERSION, logs, len(cycles)):
+    if not resync and (saved := _saved_clocks(state.flights[digest].sync, logs, cycles)) is not None:
         observer.message("  Already synchronized, using the saved clock")
-        return [clock and ClockModel(**clock) for clock in sync.clocks]
+        return saved
     clocks = _find_clocks(*binaries, item.video, duration, cycles, observer)
     # Save the clock now: a render stopped or failed later must not cost the analysis again.
     state.update(digest, sync=SavedSync(SYNC_VERSION, logs, [clock and asdict(clock) for clock in clocks]))
@@ -208,7 +237,7 @@ def _clocks(
 
 def _prepare_overlay(
     cfg: Config, item: Source, digest: str, duration: float, *,
-    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
+    state: State, binaries: tuple[Path, Path], resync: bool, crashes: list[Crash], observer: JobObserver,
 ):
     """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
@@ -232,7 +261,7 @@ def _prepare_overlay(
     timeline = None
     if cfg.trim_idle:
         observer.stage("TRIM")
-        plan = build_timeline(flights, clock, frame_count(duration), FPS)
+        plan = build_timeline(flights, clock, frame_count(duration), FPS, crashes)
         if plan is None:
             observer.message("    Warning: no flight detected, keeping the whole video")
         elif plan.has_cuts:
@@ -244,7 +273,7 @@ def _prepare_overlay(
             observer.message("    No idle phase to trim")
 
     observer.stage("PANELS")
-    renderer = OverlayRenderer(flights, clock, duration, style=cfg.overlay_style, timeline=timeline)
+    renderer = OverlayRenderer(flights, clock, duration, style=cfg.overlay_style, timeline=timeline, crashes=crashes)
     covered = renderer.covered_frames() / max(1, renderer.n_source)
     observer.message(f"    Flight data covers {covered * 100:.0f}% of the video")
     chapters = build_chapters(
@@ -349,7 +378,8 @@ def render_source(
     """Save a verified render and, when numbered, its provisional thumbnail. `resync` ignores the saved clock."""
     observer.check()
     audio_cursor = state.audio_cursor
-    state.update(digest, source=item.relative, render=None)
+    flight = state.update(digest, source=item.relative, render=None)
+    crashes = _shown_crashes(flight, item, cfg.overlay_style)
 
     label = item.relative if label is None else label
     ffmpeg, ffprobe = binaries
@@ -360,7 +390,7 @@ def render_source(
     if logs:
         observer.message(f"{label} ({format_clock(round(duration))}): flight folder")
         overlay, chapters = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
-                                             resync=resync, observer=observer)
+                                             resync=resync, crashes=crashes, observer=observer)
     timeline = overlay.timeline if overlay is not None else None
     output_duration = timeline.duration if timeline is not None else duration
     observer.stage("SOUNDTRACK")
@@ -379,7 +409,7 @@ def render_source(
     saved = SavedRender(
         logs=logs_digest(logs), chapters=chapters,
         tracks=[RenderTrack(track.file, track.title, track.artist) for track in selected],
-        output_duration=output_duration, timeline=timeline, size=size, settings=render_settings(cfg),
+        output_duration=output_duration, timeline=timeline, size=size, settings=render_settings(cfg), crashes=crashes,
     )
     state.update(digest, render=saved, audio_cursor=cursor)
 
