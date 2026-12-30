@@ -1027,7 +1027,7 @@ def test_saved_clock_skips_the_analysis_until_the_logs_or_the_sync_change(mock_m
     analyse = Mock(return_value=[None, clock])
     aligned = Mock(side_effect=lambda cycles, clocks: (cycles, clocks[-1]))
     monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)] for _ in cycles])
-    monkeypatch.setattr(pipeline, "_find_clocks", analyse)
+    monkeypatch.setattr(pipeline, "measure_clocks", analyse)
     monkeypatch.setattr(sync, "align", aligned)
     overlay = SimpleNamespace(timeline=None, covered_frames=lambda: 1, n_source=1)
     monkeypatch.setattr("fpv_ground_station.overlay.OverlayRenderer", lambda *args, **kwargs: overlay)

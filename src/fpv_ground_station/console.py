@@ -59,7 +59,7 @@ class JobObserver:
 class ConsoleObserver(JobObserver):
     BARS = {"DECODE LOGS": ("Decoding logs", "logs"), "FRAME TIMES": ("Frame times", ""),
             "OPTICAL FLOW": ("Optical flow", "frames"), "FRAMES": ("Rendering", "frames"),
-            "UPLOAD": ("YouTube upload", "B")}
+            "UPLOAD": ("YouTube upload", "B"), "CLIP": ("Rendering clip", "")}
 
     def __init__(self, message: Callable[[str], None] = print) -> None:
         self._message = message

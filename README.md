@@ -35,6 +35,7 @@ For example, import and render to get the telemetry video without YouTube.
   - [Idle phases](#idle-phases)
 - [Flight numbers and playlist](#flight-numbers-and-playlist)
 - [Total flight time](#total-flight-time)
+- [Shorts](#shorts)
 - [Thumbnails](#thumbnails)
 - [Resume after an interruption](#resume-after-an-interruption)
 - [Configuration](#configuration)
@@ -271,6 +272,8 @@ uv run fpv-ground-station publish --unlisted
 | `publish` | Publish finished renders and resume pending steps. |
 | `run --unlisted` | Render as needed and publish as unlisted. |
 | `run` | Render as needed and publish as public. |
+| `shorts FLIGHT` | Cut the highlights of a flight into short videos. |
+| `compilation FLIGHT ...` | Join the best moments of several flights into one short video. |
 | `tracks sync` | Add the new files in `tracks/` to `tracks.yaml`. |
 | `auth` | Authorize the access to YouTube. |
 | `playlists` | List the YouTube playlists and their IDs. |
@@ -279,7 +282,7 @@ uv run fpv-ground-station publish --unlisted
 Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--flights DIR` (on `render`, `publish`, `run`, and `archive`) selects a different folder for the flight records. Use it for tests.
+- `--flights DIR` (on `render`, `publish`, `run`, `archive`, `shorts` and `compilation`) selects a different folder for the flight records. Use it for tests.
 - `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
 - `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
 - `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
@@ -390,6 +393,31 @@ The tool calculates it before each upload. It does not change the descriptions o
 
 The line goes at the end of the description, before the chapters. To put it in a different position, add `{flight_time}` to `description_template`. To change the text, set `flight_time_line`. Set it to `""` to remove the line.
 The `render` command does not read the playlist, so it does not show this line.
+
+## Shorts
+
+The tool can find the best moments of a flight and cut them into short videos. The flight must be a flight folder with blackbox logs.
+Give the name of the folder. The tool looks in `videos/`, `done/` and `archive/`. It does not change the flights and it uploads nothing.
+
+```sh
+uv run fpv-ground-station shorts flight_2026-12-25_162038_1
+uv run fpv-ground-station compilation "flight_2026-12-25*"
+```
+
+- `shorts` makes one video for each *sequence*: a part of the flight without cuts, from the start of the action to its end. A flight can have no sequence that is good enough.
+- `compilation` makes one video with the best moments of several flights, in the order of the flights.
+
+The videos go to `output/shorts/`. They have no sound and keep the 4:3 picture. The first run on a flight takes some minutes. The tool keeps the measurements in `output/shorts/cache/`, so the next runs are fast.
+
+| Option | Action |
+| --- | --- |
+| `--min-score SCORE` | Set the score that a sequence needs. The default is 3. A higher score gives fewer videos. |
+| `--crashes` (on `shorts`) | Show the crash that ends a sequence. By default, the video stops before the crash. |
+| `--length SECONDS` (on `compilation`) | Set the target length. The default is 75. The result is often a little longer, because the tool does not cut an action. |
+| `--name NAME` (on `compilation`) | Set the name of the video. |
+
+Each video has a JSON file with the same name. It gives the source flight, the position in the source video, and the events that the tool found. `flight` is the name of the record in `flights/`. `youtube_id` is the full flight on YouTube, if this computer has the record of its upload.
+See [how the tool finds highlights](docs/shorts.md) for the method and its limits.
 
 ## Thumbnails
 

@@ -6,12 +6,14 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
 from typing import Any
 
 from .config import Config
+from .console import JobObserver
 from .errors import FpvError
 
 
@@ -88,6 +90,30 @@ def process_stdout(command: list[Path | str], *, encoding: str | None = None):
     if code != 0:
         stderr = "".join(errors) if encoding else b"".join(errors).decode("utf-8", "replace")
         raise subprocess.CalledProcessError(code, command, stderr=stderr)
+
+
+def ffmpeg_error(source: Path, exc: subprocess.CalledProcessError) -> FpvError:
+    stderr = "\n".join((exc.stderr or "").splitlines()[-20:])
+    return FpvError(f"ffmpeg failed for {source} (exit code {exc.returncode}).\n{stderr}")
+
+
+def run_ffmpeg(command: list[str], duration: float, observer: JobObserver,
+               on_position: Callable[[float], None] = lambda seconds: None) -> None:
+    """Run ffmpeg and report its position in the output, in seconds."""
+    # Follow the report that ffmpeg writes every 0.5 s, because it has no frame callback.
+    # Read the pipe as it fills: on Windows, Popen.communicate gives no partial output on a timeout.
+    command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
+    on_position(0)
+    last = 0
+    with process_stdout(command, encoding="utf-8") as report:
+        for line in report:
+            observer.check()
+            key, _, value = line.strip().partition("=")
+            # The time is N/A until ffmpeg writes the first packet.
+            if key == "out_time_us" and value.isdigit() and (position := int(value)) > last:
+                last = position
+                observer.progress(position, round(duration * 1_000_000))
+                on_position(position / 1_000_000)
 
 
 def run_ffprobe(ffprobe: Path, path: Path, options: list[str], output_format: str) -> str:

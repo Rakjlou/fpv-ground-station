@@ -65,6 +65,12 @@ class ScanResult:
     errors: dict[Path, FpvError] = field(default_factory=dict)
 
 
+def flight_source(folder: Path, extensions: set[str]) -> Source | None:
+    """Return the source of a flight folder: exactly one video plus its blackbox logs."""
+    videos, logs, _ = flight_files(folder, extensions)
+    return Source(videos[0], folder, logs) if len(videos) == 1 and logs else None
+
+
 def _link_required(folder: Path) -> str:
     return f"The blackbox logs in {folder.name} must be linked to its videos. Run fpv-ground-station link {folder.name}."
 

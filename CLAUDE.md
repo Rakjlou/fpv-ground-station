@@ -20,6 +20,8 @@ uv run fpv-ground-station import --no-blackbox  # import DVR videos without open
 uv run fpv-ground-station link FOLDER           # list videos and number the usable blackbox logs
 uv run fpv-ground-station link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
 uv run fpv-ground-station archive flight_x      # move a recording that will never be published to archive/
+uv run fpv-ground-station shorts flight_x       # cut the highlights of a flight into output/shorts/
+uv run fpv-ground-station compilation "flight_2026-12-25*"  # join the best moments of several flights
 uv run fpv-ground-station tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-ground-station auth                  # authorize YouTube access
 uv run fpv-ground-station playlists             # list YouTube playlists
@@ -116,6 +118,11 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 **`link` (`link.py`)**:
 - `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
 - `apply_links` validates the complete mapping and checks the target folders. It writes the selected raw log bytes in flash order, renames the videos into numbered folders, then archives the full dump in `done/<folder>/`. If a step fails, it reverses the moves. It removes the original folder only when it has no visible entries left.
+
+**Shorts (`signals.py` → `highlights.py` → `shorts.py`)**, full CLI, no TUI and no upload. Read `docs/shorts.md` before changing them.
+- `signals.py` measures one value per frame from the logs, the points tracked by `compute_flow(tracks=...)` and the picture. `shorts.py` caches it in `output/shorts/cache/`. **Raise `SIGNALS_VERSION` with any change that can move a value.**
+- `highlights.py` is pure computation on these signals: events, interest, sequences with a score, clips and moments. It has no cache, so a change of threshold is quick to try. Its results must not depend on hash order.
+- `shorts.py` finds the flight folders, renders the clips and writes a JSON file beside each one. It reads the flight records and never writes them. `Part.flight` is the SHA-256 of the video, so it names the flight record.
 
 **YouTube (`youtube.py`)** uses the OAuth desktop flow with `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. `authorization` checks saved credentials and can refresh them without opening the browser. The explicit OAuth flow runs through `get_credentials`. Upload progress reports bytes sent and total bytes. The pipeline saves the returned video ID before forwarding the completion update. Tests mock the API.
 

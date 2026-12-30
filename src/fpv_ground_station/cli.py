@@ -77,6 +77,13 @@ def _link(cfg: Config, folder: Path, assignments: list[str]) -> None:
             print(f"    {log.number}: power cycle {log.power_cycle}, {log.duration:.2f} s{throttle}")
 
 
+def _positive(text: str) -> float:
+    value = float(text)
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     # Redirected output on Windows uses the ANSI code page by default.
     for stream in (sys.stdout, sys.stderr):
@@ -115,10 +122,23 @@ def main(argv: list[str] | None = None) -> int:
     archive.add_argument("names", nargs="+", metavar="NAME", help="A video or folder: a path or a name in the videos folder.")
     archive.add_argument("--flights", type=Path, metavar="DIR")
 
+    shorts = commands.add_parser("shorts", help="Cut the highlights of a flight into short videos.")
+    shorts.add_argument("flight", metavar="FLIGHT", help="A flight folder: a path or a name in videos, done or archive.")
+    shorts.add_argument("--crashes", action="store_true", help="Show the crash that ends a sequence.")
+    compilation = commands.add_parser("compilation", help="Join the best moments of several flights into one short video.")
+    compilation.add_argument("names", nargs="+", metavar="FLIGHT", help="Flight folders, or patterns such as 'flight_2026-12-25*'.")
+    compilation.add_argument("--length", type=_positive, default=75, metavar="SECONDS",
+                             help="Target length. The result is often a little longer (default: %(default)s).")
+    compilation.add_argument("--name", metavar="NAME", help="Name of the output file, without extension.")
+    for command in (shorts, compilation):
+        command.add_argument("--min-score", type=_positive, default=3.0, metavar="SCORE",
+                             help="Score that a sequence needs (default: %(default)s).")
+        command.add_argument("--flights", type=Path, metavar="DIR")
+
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     tui = commands.add_parser("tui", help="Open the interactive ground station.")
-    for command in (run, render, publish, importer, link, archive, sync, auth, playlists, tui):
+    for command in (run, render, publish, importer, link, archive, shorts, compilation, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -161,6 +181,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "archive":
             for path in pipeline.archive(cfg, args.names):
                 print(f"Archived {path.relative_to(cfg.videos_dir)} in {cfg.archive_dir}")
+            return 0
+        if args.command == "shorts":
+            from .shorts import make_shorts, shorts_dir
+
+            outputs = make_shorts(cfg, args.flight, min_score=args.min_score, crashes=args.crashes, observer=ConsoleObserver())
+            print(f"Wrote {len(outputs)} short(s) to {shorts_dir(cfg)}")
+            return 0
+        if args.command == "compilation":
+            from .shorts import make_compilation
+
+            print(f"Wrote {make_compilation(cfg, args.names, length=args.length, min_score=args.min_score, name=args.name,
+                                            observer=ConsoleObserver())}")
             return 0
         if args.command == "auth":
             print(f"Connected to channel: {connect(cfg).channel_title()}")

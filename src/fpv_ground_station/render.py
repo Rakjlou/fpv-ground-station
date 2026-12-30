@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 from .config import Config
 from .console import JobObserver
 from .errors import FpvError
-from .media import count_video_packets, media_duration, probe, process_stdout
+from .media import count_video_packets, ffmpeg_error, media_duration, probe, run_ffmpeg
 from .tracks import Track
 
 if TYPE_CHECKING:
@@ -252,24 +252,6 @@ def render_path(cfg: Config, name: str) -> Path:
     return cfg.output_dir / f"{name}.mov"
 
 
-def _run_copy(command: list[str], source: Path, duration: float, observer: JobObserver) -> None:
-    # A stream copy has no frame callback, so follow the report that ffmpeg writes every 0.5 s.
-    # Read the pipe as it fills: on Windows, Popen.communicate gives no partial output on a timeout.
-    ffmpeg = Path(command[0])
-    command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
-    observer.preview(ffmpeg, source, 0)
-    last = 0
-    with process_stdout(command, encoding="utf-8") as report:
-        for line in report:
-            observer.check()
-            key, _, value = line.strip().partition("=")
-            # The time is N/A until ffmpeg writes the first packet.
-            if key == "out_time_us" and value.isdigit() and (position := int(value)) > last:
-                last = position
-                observer.progress(position, round(duration * 1_000_000))
-                observer.preview(ffmpeg, source, position / 1_000_000)
-
-
 def render_video(
     ffmpeg: Path,
     ffprobe: Path,
@@ -314,7 +296,7 @@ def render_video(
         cfg.output_dir.mkdir(parents=True, exist_ok=True)
         if overlay is None:
             command = build_command(ffmpeg, source, track_paths, duration, cfg, output_part)
-            _run_copy(command, source, duration, observer)
+            run_ffmpeg(command, duration, observer, on_position=lambda seconds: observer.preview(ffmpeg, source, seconds))
         else:
             command = build_overlay_command(ffmpeg, source, track_paths, duration, cfg, output_part, overlay)
             _run_with_frames(command, source, overlay, observer)
@@ -331,8 +313,7 @@ def render_video(
         observer.check()
         os.replace(output_part, output)
     except subprocess.CalledProcessError as exc:
-        stderr = "\n".join((exc.stderr or "").splitlines()[-20:])
-        raise RenderError(f"ffmpeg failed for {source} (exit code {exc.returncode}).\n{stderr}") from exc
+        raise RenderError(str(ffmpeg_error(source, exc))) from exc
     except OSError as exc:
         raise RenderError(f"Cannot render {source} to {output}: {exc}") from exc
     finally:
