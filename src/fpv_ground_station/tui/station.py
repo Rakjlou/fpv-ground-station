@@ -1325,7 +1325,7 @@ class Station:
             state = load_state(cfg.flights_dir)
             client = youtube.connect(cfg, interactive=False)
             preview = pipeline.preview_with_thumbnail(
-                cfg, source, saved, client.playlist_titles(cfg.playlist_id), state,
+                cfg, source, saved, client.playlist_videos(cfg.playlist_id), state,
                 thumbnail_index=thumbnail_index if image is not None else None,
             )
             path = pipeline.thumbnail_path(pipeline.render_path(cfg, source.output_name))
@@ -1434,7 +1434,8 @@ class Station:
         saved = record.saved_render
         if title:
             return render_title(cfg, number)
-        return render_description(cfg, number, saved.tracks if saved else [], saved.chapters if saved else "")
+        return render_description(cfg, number, saved.tracks if saved else [], saved.chapters if saved else "",
+                                  record.preview.flight_seconds if record.preview else None)
 
     def panels_for(self, record=None):
         default = record.saved_render.settings["overlay_style"] if record and record.saved_render else self.cfg.overlay_style

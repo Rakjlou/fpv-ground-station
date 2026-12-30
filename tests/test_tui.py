@@ -161,15 +161,15 @@ class Rig:
     def list_my_playlists(self):
         return [{"id": "flights", "title": "Test Flights"}]
 
-    def playlist_titles(self, playlist):
+    def playlist_videos(self, playlist):
         assert playlist == "flights"
-        return self.titles
+        return [youtube.PlaylistVideo(title, title, 3600) for title in self.titles]
 
     def publish(self, cfg, item, digest, *, state, privacy, preview, observer, **kw):
         if record := state.uploads.get(digest):
             self.resumes.append(record.pending)
         else:
-            index = pipeline.preview_publish(cfg, state.flights[digest].render, self.titles, state).index
+            index = pipeline.preview_publish(cfg, state.flights[digest].render, self.playlist_videos("flights"), state).index
             if index != preview.index:
                 raise pipeline.StalePublishPreview(f"Flight number changed from {preview.index} to {index}.")
             observer.stage("UPLOAD")

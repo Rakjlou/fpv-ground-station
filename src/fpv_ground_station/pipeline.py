@@ -3,7 +3,7 @@
 import random
 import shutil
 import stat
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -71,6 +71,7 @@ class PublishPreview:
     index: int
     title: str
     description: str
+    flight_seconds: float | None = None  # total of the playlist with this flight
 
 
 class StalePublishPreview(FpvError):
@@ -254,13 +255,13 @@ def _prepare_overlay(
     return renderer, format_chapters(chapters)
 
 
-def next_index(cfg: Config, state: State, playlist_titles: Iterable[str]) -> int:
+def next_index(cfg: Config, state: State, playlist: Iterable[youtube.PlaylistVideo]) -> int:
     """Use the playlist as the shared source of truth for flight numbers across computers.
 
     Local records count because videos with pending playlist additions are absent from the playlist.
     """
     playlist_numbers = (
-        number for title in playlist_titles if (number := parse_title_number(cfg, title)) is not None
+        number for video in playlist if (number := parse_title_number(cfg, video.title)) is not None
     )
     taken = (upload.index for upload in state.uploads.values())
     return max([cfg.start_index - 1, *taken, *playlist_numbers]) + 1
@@ -291,16 +292,32 @@ def _sources(cfg: Config, out: Callable[[str], None]) -> list[Source]:
     return sources
 
 
-def _flight_text(cfg: Config, index: int, saved: SavedRender) -> tuple[str, str]:
-    return render_title(cfg, index), render_description(cfg, index, saved.tracks, saved.chapters)
+def _flight_text(
+    cfg: Config, index: int, saved: SavedRender, flight_seconds: float | None = None,
+) -> tuple[str, str]:
+    return render_title(cfg, index), render_description(cfg, index, saved.tracks, saved.chapters, flight_seconds)
+
+
+def total_flight_seconds(saved: SavedRender, playlist: Iterable[youtube.PlaylistVideo], state: State) -> float:
+    """Add the duration of a new flight to those of the videos in the playlist.
+
+    YouTube does not know the duration of a video that it still processes, such as the previous one of a batch.
+    The record of its render gives it.
+    """
+    rendered = {
+        flight.upload.youtube_id: flight.render.output_duration
+        for flight in state.flights.values() if flight.upload is not None and flight.render is not None
+    }
+    return saved.output_duration + sum(video.seconds or rendered.get(video.id, 0) for video in playlist)
 
 
 def preview_publish(
-    cfg: Config, saved: SavedRender, playlist_titles: Iterable[str], state: State,
+    cfg: Config, saved: SavedRender, playlist: Sequence[youtube.PlaylistVideo], state: State,
 ) -> PublishPreview:
-    """Build the publish metadata using the supplied playlist titles and local state."""
-    index = next_index(cfg, state, playlist_titles)
-    return PublishPreview(index, *_flight_text(cfg, index, saved))
+    """Build the publish metadata using the supplied playlist videos and local state."""
+    index = next_index(cfg, state, playlist)
+    flight_seconds = total_flight_seconds(saved, playlist, state)
+    return PublishPreview(index, *_flight_text(cfg, index, saved, flight_seconds), flight_seconds)
 
 
 def _report_flight(label: str, title: str, saved: SavedRender, out: Callable[[str], None]) -> None:
@@ -374,15 +391,15 @@ def render_source(
 
 
 def preview_with_thumbnail(
-    cfg: Config, item: Source, saved: SavedRender, playlist_titles: Iterable[str], state: State,
+    cfg: Config, item: Source, saved: SavedRender, playlist: Sequence[youtube.PlaylistVideo], state: State,
     *, thumbnail_index: int | None = None, edited: PublishPreview | None = None,
     label: str | None = None, observer: JobObserver = JobObserver(),
 ) -> PublishPreview:
     """Preview the metadata and number the thumbnail for the same flight."""
     if edited is None:
-        preview = preview_publish(cfg, saved, playlist_titles, state)
+        preview = preview_publish(cfg, saved, playlist, state)
     else:
-        index = next_index(cfg, state, playlist_titles)
+        index = next_index(cfg, state, playlist)
         if edited.index != index:
             raise StalePublishPreview(f"Flight number changed from {edited.index} to {index}. Preview the video again.")
         validate_metadata(edited.title, edited.description)
@@ -424,7 +441,7 @@ def publish_source(
         if privacy not in ("public", "unlisted", "private"):
             raise FpvError(f"Unknown YouTube privacy setting {privacy!r}.")
         rendered = render_path(cfg, item.output_name)
-        preview = preview_with_thumbnail(cfg, item, saved, client.playlist_titles(_playlist_id(cfg)), state,
+        preview = preview_with_thumbnail(cfg, item, saved, client.playlist_videos(_playlist_id(cfg)), state,
                                          edited=preview, label=label, observer=observer)
         observer.check()
         observer.stage("UPLOAD")

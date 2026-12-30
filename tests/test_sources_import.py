@@ -131,6 +131,18 @@ def test_description_places_chapters() -> None:
     assert render_description(cfg, 25, []) == "\n---\n"
 
 
+def test_description_places_flight_time() -> None:
+    cfg = Config()
+    seconds = 5 * 3600 + 42 * 60 + 59
+    assert render_description(cfg, 25, [], "0:00 Intro", seconds).endswith(
+        "\n\nTotal flight time: 5 h 42 min\n\nChapters:\n0:00 Intro\n")
+    cfg.description_template = "{flight_time}\n{tracklist}"
+    assert render_description(cfg, 25, [], flight_seconds=150) == "Total flight time: 2 min\n"
+    assert render_description(cfg, 25, []) == "\n"
+    cfg.description_template, cfg.flight_time_line = "{tracklist}", ""
+    assert render_description(cfg, 25, [], flight_seconds=seconds) == ""
+
+
 def test_macos_removable_roots_excludes_system_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

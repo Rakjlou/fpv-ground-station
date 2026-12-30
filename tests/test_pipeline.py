@@ -24,7 +24,7 @@ from fpv_ground_station.state import (
 )
 from fpv_ground_station.tracks import Track
 from fpv_ground_station.trim import Timeline
-from fpv_ground_station.youtube import YouTubeClient
+from fpv_ground_station.youtube import PlaylistVideo, YouTubeClient
 
 
 class FakeYouTubeClient(YouTubeClient):
@@ -36,14 +36,14 @@ class FakeYouTubeClient(YouTubeClient):
         self.uploads: list[tuple[str, str, str]] = []
         self.events: list[tuple[str, str]] = []
         self.titles = list(playlist_titles or [])
-        self.playlist_title_calls: list[str] = []
+        self.playlist_reads: list[str] = []
         self._uploaded_titles: dict[str, str] = {}
         self.fail_upload_at: int | None = None
         self.fail_next_playlist = False
 
-    def playlist_titles(self, playlist_id: str) -> list[str]:
-        self.playlist_title_calls.append(playlist_id)
-        return self.titles.copy()
+    def playlist_videos(self, playlist_id: str) -> list[PlaylistVideo]:
+        self.playlist_reads.append(playlist_id)
+        return [PlaylistVideo(f"old-{k}", title, 60) for k, title in enumerate(self.titles)]
 
     def upload(
         self,
@@ -153,7 +153,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
 
     stems = [Path(name).stem for name in names]
     assert client.uploads == [(stem, f"Air75II - Flight #{i}", "public") for i, stem in enumerate(stems, 25)]
-    assert client.playlist_title_calls == ["PL-fpv"] * len(stems)
+    assert client.playlist_reads == ["PL-fpv"] * len(stems)
     assert client.playlist_calls == [("PL-fpv", f"video-{stem}", 0) for stem in stems]
     assert client.events == [(step, f"video-{stem}") for stem in stems for step in ("upload", "thumbnail", "playlist")]
     state = load_state(cfg.flights_dir)
@@ -178,7 +178,7 @@ def test_real_run_processes_videos_in_order_and_is_idempotent(cfg: Config, add_v
     second_client = FakeYouTubeClient()
     messages.clear()
     assert pipeline.run(cfg, client_factory=lambda _: second_client, observer=ConsoleObserver(messages.append)) == 0
-    assert second_client.uploads == second_client.playlist_calls == second_client.playlist_title_calls == []
+    assert second_client.uploads == second_client.playlist_calls == second_client.playlist_reads == []
     assert any("No videos to process" in message for message in messages)
 
 
@@ -233,7 +233,7 @@ def test_failed_playlist_insertion_resumes_without_upload_or_render(
     assert client.uploads == [("PICT2", "Air75II - Flight #25", "public")]
     assert client.playlist_calls == [("PL-fpv", "video-PICT2", 0)] * 2
     assert client.events.count(("thumbnail", "video-PICT2")) == 1
-    assert client.playlist_title_calls == ["PL-fpv"]
+    assert client.playlist_reads == ["PL-fpv"]
     resumed = load_state(cfg.flights_dir)
     assert resumed.uploads[digest].index == state.uploads[digest].index == 25
     assert resumed.uploads[digest].playlist_item_id == "item-video-PICT2"
@@ -581,7 +581,7 @@ def test_publish_preview_rechecks_number_and_validates_edits(mock_media, capsys,
     saved = pipeline.source_status(cfg, state, item, digest).render
     client = FakeYouTubeClient(["Air75II - Flight #38"])
     client.upload = Mock(wraps=client.upload)
-    preview = pipeline.preview_publish(cfg, saved, client.titles, state)
+    preview = pipeline.preview_publish(cfg, saved, client.playlist_videos("PL-fpv"), state)
     assert preview.index == 41 and preview.title == "Air75II - Flight #41"
     assert "— Test" in preview.description and capsys.readouterr().out == ""
     preview.title = "My edited flight #41"
@@ -612,6 +612,22 @@ def test_publish_preview_rechecks_number_and_validates_edits(mock_media, capsys,
         client.upload.assert_not_called()
         write.assert_not_called()
         assert not load_state(cfg.flights_dir).uploads
+
+
+def test_total_flight_time_adds_the_playlist_and_the_new_flight() -> None:
+    def rendered(seconds: float) -> SavedRender:
+        return SavedRender("", [], "", seconds, None, 1, {})
+
+    batch = Upload(41, "Flight #41", "processing", "entry", [], "today")
+    state = State(Path("unused"), {"digest": FlightRecord("PICT1.AVI", render=rendered(300), upload=batch)})
+    playlist = [
+        PlaylistVideo("done", "Flight #39", 3600),
+        PlaylistVideo("processing", "Flight #41", 0),  # uploaded just before by this computer
+        PlaylistVideo("deleted", "Deleted video", 0),
+    ]
+    preview = pipeline.preview_publish(Config(), rendered(150), playlist, state)
+    assert preview.index == 42 and preview.flight_seconds == 4050
+    assert preview.description.endswith("\n\nTotal flight time: 1 h 07 min\n")
 
 
 def test_cancellation_at_upload_completion_saves_the_video_id_for_resume(mock_media) -> None:
@@ -746,7 +762,8 @@ def test_publishes_reusable_render_with_current_templates_and_final_number(
     render.assert_called_once()
     assert write.call_count == 2
     assert write.call_args.args[2:4] == (source, 41)
-    assert client.upload.call_args.args[1:3] == ("New flight 41", "New description for 41\n- A — Test")
+    assert client.upload.call_args.args[1:3] == (
+        "New flight 41", "New description for 41\n- A — Test\n\nTotal flight time: 1 min\n")
     assert load_state(cfg.flights_dir).audio_cursor == 1
     assert (cfg.done_dir / source.name).is_file()
     assert list(cfg.output_dir.iterdir()) == []
