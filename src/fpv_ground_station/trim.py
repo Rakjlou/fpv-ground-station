@@ -81,7 +81,7 @@ class Timeline:
         return tuple((a, b) for a, b in zip(starts, ends) if a < b)
 
 
-def _join[T: (int, float)](ranges: list[tuple[T, T]], min_gap: float) -> list[tuple[T, T]]:
+def join_ranges[T: (int, float)](ranges: list[tuple[T, T]], min_gap: float) -> list[tuple[T, T]]:
     joined: list[tuple[T, T]] = []
     for start, end in ranges:
         if joined and start - joined[-1][1] < min_gap:
@@ -113,7 +113,7 @@ def may_keep(flights: list[Flight]) -> bool:
     so armings joined the same way bound the longest run. A truncated log keeps the footage after it.
     """
     return any(not f.ended_cleanly for f in flights) or any(
-        b - a >= MIN_FLIGHT for a, b in _join([(f.start, f.end) for f in flights], MAX_THROTTLE_CHOP)
+        b - a >= MIN_FLIGHT for a, b in join_ranges([(f.start, f.end) for f in flights], MAX_THROTTLE_CHOP)
     )
 
 
@@ -132,7 +132,7 @@ def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fp
                 moving &= flight.rpm[nearest].mean(axis=1) > MIN_RPM
             flying[inside] |= _fill_dives(moving, flight.gyro[nearest], fps)
 
-    runs = _join(list(true_runs(flying)), MAX_THROTTLE_CHOP * fps)
+    runs = join_ranges(list(true_runs(flying)), MAX_THROTTLE_CHOP * fps)
     keep = [
         (max(0, a - round(LEAD_IN * fps)), min(n_source, b + round(LEAD_OUT * fps)))
         for a, b in runs if b - a >= MIN_FLIGHT * fps
@@ -154,5 +154,5 @@ def build_timeline(flights: list[Flight], clock: "ClockModel", n_source: int, fp
         keep.append((max(0, start), min(n_source, end)))
 
     # The zero-length edge ranges fill short gaps at the start and end too.
-    joined = _join([(0, 0), *sorted(keep), (n_source, n_source)], MIN_CUT * fps)
+    joined = join_ranges([(0, 0), *sorted(keep), (n_source, n_source)], MIN_CUT * fps)
     return Timeline(tuple((a, b) for a, b in joined if a < b), n_source, fps)

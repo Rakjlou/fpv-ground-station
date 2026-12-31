@@ -5,7 +5,7 @@ from PIL import Image
 from rich.text import Text
 from textual.binding import Binding
 from textual.widgets import Checkbox as TextualCheckbox
-from textual.widgets import DataTable, Static
+from textual.widgets import Button, DataTable, Select, Static
 
 from ..console import format_clock, parse_clock
 
@@ -28,6 +28,34 @@ def gauge(fraction, width, color=AMBER, detail=""):
 
 def checked(value):
     return "■" if value else "□"
+
+
+def line(text="", id=None, classes=None):
+    return Static(text, id=id, classes=classes, markup=False)
+
+
+def select(id, choices, value):
+    options = choices if isinstance(choices, dict) else {name: name for name in choices}
+    return Select([(label, key) for key, label in options.items()], value=value, allow_blank=False,
+                  type_to_search=False, id=id, compact=True)
+
+
+def button(text, id, **kwargs):
+    return Button(text, id=id, flat=True, compact=True, **kwargs)
+
+
+def secondary(text, id):
+    return button(text, id, classes="secondary")
+
+
+def table(rows):
+    """Lines with a name and a value."""
+    return Text("\n").join(Text(f"{name:<11}", MUTED).append_text(
+        value if isinstance(value, Text) else Text(value, OSD_WHITE)) for name, value in rows)
+
+
+def count_label(count, noun):
+    return f"{count} {noun}" + ("" if count == 1 else "S" if noun.isupper() else "s")
 
 
 class Checkbox(TextualCheckbox):

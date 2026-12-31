@@ -38,6 +38,7 @@ class Flight:
     dbm: np.ndarray | None            # (n,) dBm
     ended_cleanly: bool = True
     osd_volts: np.ndarray | None = None  # (n,) voltage (V) with the filter of the goggles OSD
+    acc: np.ndarray | None = None     # (n, 3) accelerometer, forward, left and up (g)
 
     @property
     def start(self) -> float:
@@ -59,6 +60,20 @@ class Flight:
         left = np.maximum(0, right - 1)
         nearest = np.where(self.t[right] - times < times - self.t[left], right, left)
         return inside, nearest
+
+
+def body_to_earth(quat: np.ndarray) -> np.ndarray:
+    """Return the (n, 3, 3) matrices from the body axes (forward, left, up) to the Earth.
+
+    The logs hold the x, y and z of the Betaflight quaternion. Its w is never negative.
+    """
+    x, y, z = quat.T
+    w = np.sqrt(np.maximum(0, 1 - x * x - y * y - z * z))
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ]).transpose(2, 0, 1)
 
 
 def true_runs(mask: np.ndarray) -> Iterator[tuple[int, int]]:
@@ -171,10 +186,11 @@ def to_flight(log: FlightLog) -> Flight:
     lo_idx = np.maximum(0, idx - 50)
     rate = (csum[idx + 1] - csum[lo_idx]) / (idx + 1 - lo_idx)
 
-    gforce = None
+    acc = gforce = None
     acc_1g = _header_int(h, "acc_1G")
     if has("accSmooth[0]", "accSmooth[1]", "accSmooth[2]") and acc_1g:
-        gforce = np.sqrt(sum((col(f"accSmooth[{k}]") / acc_1g) ** 2 for k in range(3)))
+        acc = np.stack([col(f"accSmooth[{k}]") / acc_1g for k in range(3)], axis=1)
+        gforce = np.sqrt(sum(axis ** 2 for axis in acc.T))
 
     amps = ema(col("amperageLatest") / 100, t, 0.15) if has("amperageLatest") else None
     volts = osd_volts = None
@@ -185,7 +201,7 @@ def to_flight(log: FlightLog) -> Flight:
     dbm = col("rssi") * 130 / 1023 - 130 if has("rssi") else None
 
     return Flight(t=t, gyro=gyro, sticks=sticks, quat=quat, motor=motor, rpm=rpm, rate=rate, gforce=gforce,
-                  amps=amps, volts=volts, dbm=dbm, ended_cleanly=log.ended_cleanly, osd_volts=osd_volts)
+                  amps=amps, volts=volts, dbm=dbm, ended_cleanly=log.ended_cleanly, osd_volts=osd_volts, acc=acc)
 
 
 def _log_key(log: FlightLog) -> str:

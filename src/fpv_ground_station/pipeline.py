@@ -4,6 +4,7 @@ import random
 import shutil
 import stat
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -166,7 +167,7 @@ def archive(cfg: Config, names: Iterable[str | Path]) -> list[Path]:
             raise FpvError(f"{name} is not a video or a folder of videos in {cfg.videos_dir}.")
         for item in found:
             # Hashing a DVR video takes seconds: skip it when no upload could match.
-            if isinstance(item, Source) and state.uploads and _source_digest(item) in state.uploads:
+            if isinstance(item, Source) and state.uploads and source_digest(item) in state.uploads:
                 raise FpvError(f"{item.relative} has an upload. Run publish to finish it instead.")
             targets[item.video if isinstance(item, Source) else item] = item
     for item in targets.values():
@@ -174,20 +175,29 @@ def archive(cfg: Config, names: Iterable[str | Path]) -> list[Path]:
     return list(targets)
 
 
-def _find_clocks(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, cycles: list, observer: JobObserver) -> list:
-    """Read the motion and the voltage of the whole video, then synchronize it with the logs."""
-    from .osd_voltage import VoltageReader
+def read_motion(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, observer: JobObserver, *,
+                voltage, tracks: list | None = None) -> tuple:
+    """Return the frame times and the optical flow of the whole video. See sync.compute_flow for the options."""
     from .overlay import FPS
-    from .sync import compute_flow, find_clocks, video_frame_times
+    from .sync import compute_flow, video_frame_times
 
     observer.stage("FRAME TIMES")
     pts = video_frame_times(ffprobe, video, observer, duration=duration)
     missing = round(duration * FPS) - len(pts)
     observer.message(f"    {len(pts)} frame(s) present" + (f" ({missing} missing)" if missing > 0 else ""))
     observer.stage("OPTICAL FLOW")
+    return pts, compute_flow(ffmpeg, video, pts, observer, voltage=voltage, tracks=tracks)
+
+
+def measure_clocks(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, cycles: list, observer: JobObserver,
+                   *, tracks: list | None = None) -> list:
+    """Read the motion and the voltage of the whole video, then synchronize it with the logs."""
+    from .osd_voltage import VoltageReader
+    from .sync import find_clocks
+
     observer.message("  Synchronizing video with blackbox logs")
     reader = VoltageReader()
-    flow = compute_flow(ffmpeg, video, pts, observer, voltage=reader)
+    pts, flow = read_motion(ffmpeg, ffprobe, video, duration, observer, voltage=reader, tracks=tracks)
     voltage = reader.readings()
     observer.message("    Battery voltage not found on the OSD" if voltage is None else
                      f"    Battery voltage read on {len(voltage.times) / len(pts) * 100:.0f}% of the frames")
@@ -196,7 +206,7 @@ def _find_clocks(ffmpeg: Path, ffprobe: Path, video: Path, duration: float, cycl
     return find_clocks(flow, cycles, observer, voltage=voltage)
 
 
-def _saved_clocks(sync: SavedSync | None, logs: str, cycles: list) -> list | None:
+def saved_clocks(sync: SavedSync | None, logs: str, cycles: list) -> list | None:
     """Return the clocks found by an earlier render, unless the logs or the sync have changed since."""
     from .sync import SYNC_VERSION, ClockModel
 
@@ -212,7 +222,7 @@ def flight_shocks(item: Source, duration: float, sync: SavedSync | None) -> list
     from .sync import align
 
     cycles = load_cycles(item.logs, out=lambda _: None)
-    clocks = _saved_clocks(sync, logs_digest(item.logs), cycles)
+    clocks = saved_clocks(sync, logs_digest(item.logs), cycles)
     if clocks is None:
         raise FpvError("Render this flight once to synchronize it, then describe its crashes.")
     return find_shocks(*align(cycles, clocks), duration)
@@ -220,16 +230,19 @@ def flight_shocks(item: Source, duration: float, sync: SavedSync | None) -> list
 
 def _clocks(
     item: Source, digest: str, duration: float, cycles: list, *,
-    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
+    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver, tracks: list,
 ) -> list:
-    """Return the clock of each power cycle, saved by an earlier render of the same logs or found now."""
+    """Return the clock of each power cycle, saved by an earlier render of the same logs or found now.
+
+    A new sync adds the points of its optical flow to `tracks`, for the search for shorts.
+    """
     from .sync import SYNC_VERSION
 
     logs = logs_digest(item.logs)
-    if not resync and (saved := _saved_clocks(state.flights[digest].sync, logs, cycles)) is not None:
+    if not resync and (saved := saved_clocks(state.flights[digest].sync, logs, cycles)) is not None:
         observer.message("  Already synchronized, using the saved clock")
         return saved
-    clocks = _find_clocks(*binaries, item.video, duration, cycles, observer)
+    clocks = measure_clocks(*binaries, item.video, duration, cycles, observer, tracks=tracks)
     # Save the clock now: a render stopped or failed later must not cost the analysis again.
     state.update(digest, sync=SavedSync(SYNC_VERSION, logs, [clock and asdict(clock) for clock in clocks]))
     return clocks
@@ -239,11 +252,15 @@ def _prepare_overlay(
     cfg: Config, item: Source, digest: str, duration: float, *,
     state: State, binaries: tuple[Path, Path], resync: bool, crashes: list[Crash], observer: JobObserver,
 ):
-    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
+    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters.
+
+    Also return the search for shorts, a context in which to render the frames.
+    """
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
     from .chapters import build_chapters, format_chapters
     from .flightdata import load_cycles
     from .overlay import FPS, OverlayRenderer, frame_count
+    from .shorts import search_beside_render
     from .sync import align
     from .trim import build_timeline
 
@@ -255,7 +272,9 @@ def _prepare_overlay(
     observer.message(f"    {sum(map(len, cycles))} flight(s), {armed:.0f} s armed")
 
     observer.check()
-    clocks = _clocks(item, digest, duration, cycles, state=state, binaries=binaries, resync=resync, observer=observer)
+    tracks: list = []
+    clocks = _clocks(item, digest, duration, cycles, state=state, binaries=binaries, resync=resync, observer=observer,
+                     tracks=tracks)
     flights, clock = align(cycles, clocks)
 
     timeline = None
@@ -281,7 +300,8 @@ def _prepare_overlay(
     )
     observer.message(f"  {len(chapters)} chapter(s)" if chapters else
                      "  No chapters (YouTube requires three or more, each at least 10 s long)")
-    return renderer, format_chapters(chapters)
+    search = search_beside_render(cfg, item, digest, (flights, clock, duration), tracks, binaries, observer)
+    return renderer, format_chapters(chapters), search
 
 
 def next_index(cfg: Config, state: State, playlist: Iterable[youtube.PlaylistVideo]) -> int:
@@ -296,9 +316,9 @@ def next_index(cfg: Config, state: State, playlist: Iterable[youtube.PlaylistVid
     return max([cfg.start_index - 1, *taken, *playlist_numbers]) + 1
 
 
-def _source_digest(item: Source) -> str:
+def source_digest(item: Source, check_cancelled: Callable[[], None] = lambda: None) -> str:
     try:
-        return file_sha256(item.video)
+        return file_sha256(item.video, check_cancelled=check_cancelled)
     except OSError as exc:
         raise FpvError(f"Cannot read video {item.video}: {exc}") from exc
 
@@ -386,11 +406,12 @@ def render_source(
     duration = video_duration(ffprobe, item.video)
     overlay = None
     chapters = ""
+    search = nullcontext()
     logs = _shown_logs(item, cfg.overlay_style)
     if logs:
         observer.message(f"{label} ({format_clock(round(duration))}): flight folder")
-        overlay, chapters = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
-                                             resync=resync, crashes=crashes, observer=observer)
+        overlay, chapters, search = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
+                                                     resync=resync, crashes=crashes, observer=observer)
     timeline = overlay.timeline if overlay is not None else None
     output_duration = timeline.duration if timeline is not None else duration
     observer.stage("SOUNDTRACK")
@@ -398,10 +419,11 @@ def render_source(
     observer.stage("COPY" if overlay is None else "FRAMES")
     if overlay is not None:
         observer.message("  Rendering 1920x1080 video with telemetry (H.264)")
-    rendered = render_video(
-        ffmpeg, ffprobe, item.video, selected, cfg, overlay=overlay, name=item.output_name,
-        observer=observer,
-    )
+    with search:
+        rendered = render_video(
+            ffmpeg, ffprobe, item.video, selected, cfg, overlay=overlay, name=item.output_name,
+            observer=observer,
+        )
     try:
         size = rendered.stat().st_size
     except OSError as exc:
@@ -473,34 +495,20 @@ def publish_source(
         rendered = render_path(cfg, item.output_name)
         preview = preview_with_thumbnail(cfg, item, saved, client.playlist_videos(_playlist_id(cfg)), state,
                                          edited=preview, label=label, observer=observer)
-        observer.check()
-        observer.stage("UPLOAD")
-        completed = None
+        def save_upload(youtube_id: str) -> Upload:
+            result = Upload(
+                index=preview.index,
+                title=preview.title,
+                youtube_id=youtube_id,
+                playlist_item_id=None,
+                tracks=[track.file for track in saved.tracks],
+                uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                privacy=privacy,
+            )
+            state.update(digest, source=item.relative, upload=result)
+            return result
 
-        def upload_progress(done: int, total: int) -> None:
-            nonlocal completed
-            # The final update comes after YouTube has accepted the video. Save its ID before
-            # running another callback so cancellation cannot cause a second upload on resume.
-            if done >= total:
-                completed = (done, total)
-            else:
-                observer.check()
-                observer.progress(done, total)
-
-        youtube_id = client.upload(rendered, preview.title, preview.description, privacy, cfg,
-                                   progress=upload_progress)
-        upload = Upload(
-            index=preview.index,
-            title=preview.title,
-            youtube_id=youtube_id,
-            playlist_item_id=None,
-            tracks=[track.file for track in saved.tracks],
-            uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-            privacy=privacy,
-        )
-        state.update(digest, source=item.relative, upload=upload)
-        if completed is not None:
-            observer.progress(*completed)
+        upload = youtube.upload_and_record(client, cfg, rendered, preview.title, preview.description, privacy, save_upload, observer)
 
     observer.check()
     if upload.pending == "thumbnail":
@@ -539,7 +547,7 @@ def render(
     index = next_index(cfg, state, [])
     rendered_count = 0
     for number, item in enumerate(sources, start=1):
-        digest = _source_digest(item)
+        digest = source_digest(item)
         label = f"[{number}/{len(sources)}] {item.relative}"
         current = source_status(cfg, state, item, digest)
         if current.upload is not None:
@@ -589,7 +597,7 @@ def _publish_sources(
     uploaded: list[Upload] = []
     already_done: list[str] = []
     for number, item in enumerate(sources, start=1):
-        digest = _source_digest(item)
+        digest = source_digest(item)
         label = f"[{number}/{len(sources)}] {item.relative}"
         current = source_status(cfg, state, item, digest)
         saved = current.render

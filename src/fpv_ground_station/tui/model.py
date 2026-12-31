@@ -12,19 +12,25 @@ import numpy as np
 from PIL.Image import Image
 
 from ..config import validate_metadata
+from ..clip_publication import Publication
 from ..damage import MAX_LEVEL, SHOCK_GAP_S, Crash, Shock
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..pipeline import PublishPreview
+from ..plans import COMPILATION_SECONDS, CompilationPlan, PlannedCut
 from ..sources import Source
 from ..state import SavedRender, Upload
-from ..sync_trace import FlowSample, FrameTimes, LogProgress
+from ..sync_trace import FlowSample, FrameTimes, HighlightTrace, LogProgress
 
 PANELS = {"OSD": "osd", "Classic": "current", "Off": "off"}
 VISIBILITIES = ("Public", "Unlisted", "Private")
 SYNC_STAGES = ("DECODE LOGS", "FRAME TIMES", "OPTICAL FLOW", "SYNC LOCK")
 KEPT_PICTURES = 60  # flow samples that keep their frame once optical flow is over
 ALL_CLIPS = -1      # assignment of a log to every clip
+
+
+def error_text(error):
+    return (str(error) or type(error).__name__) if error else ""
 
 
 def metadata_error(title=None, description=None):
@@ -150,6 +156,10 @@ class Job:
     def step(self):
         return self.steps[-1] if self.steps else None
 
+    @property
+    def active(self):
+        return not self.done
+
     def begin(self, name):
         self.steps.append(Step(name))
 
@@ -201,6 +211,11 @@ class SyncTrace:
     def has_replay(self):
         return bool(self.samples or self.later)
 
+    @property
+    def has_sync(self):
+        """The trace shows a sync, and not only the search for shorts that follows it."""
+        return bool(self.samples or any(not isinstance(item, HighlightTrace) for _, item in self.later))
+
     def add(self, item, now):
         if isinstance(item, LogProgress):
             logs = []
@@ -227,6 +242,8 @@ class SyncTrace:
             return
         if not self.later:
             self.thin()
+        if isinstance(item, HighlightTrace):  # only the latest search
+            self.later = [entry for entry in self.later if not isinstance(entry[1], HighlightTrace)]
         self.later.append((now, item))  # the arrival time paces the replay
 
     def thin(self):
@@ -263,6 +280,13 @@ class Recording:
     render_frame: object | None = None
     sync_failed: bool = False
     trace: SyncTrace = field(default_factory=SyncTrace)  # of the last render
+    search: Job | None = None  # for shorts, apart from a render
+    stored: Source | None = None  # the folder in done/ of a published flight
+
+    @property
+    def media(self):
+        """The video and its logs, wherever they are, or None without logs."""
+        return next((item for item in (self.source, self.stored) if item and item.logs), None)
 
     @property
     def display_name(self):
@@ -303,6 +327,95 @@ class Recording:
     @property
     def pending(self):
         return (self.upload.pending or "archive") if self.status == Status.RESUME else ""
+
+
+@dataclass
+class ClipRecord:
+    """A short or the video of a compilation. Its identity is the choice of its cuts."""
+
+    identity: str
+    kind: str                # "sequence" or "compilation"
+    cuts: tuple[PlannedCut, ...]
+    owner: str               # digest of the flight of a short, or name of the compilation
+    number: int = 0          # of a short in its flight
+    path: Path | None = None
+    publication: Publication | None = None
+    preview: Publication | None = None  # the title and the number that it should get
+    preview_error: str = ""
+    title: str | None = None
+    visibility: str = "Public"
+    render: Job | None = None
+    publish: Job | None = None
+    waiting: bool = False    # in the queue of publications
+
+    @property
+    def key(self):
+        return "\0clip " + self.identity
+
+    @property
+    def seconds(self):
+        return sum(cut.seconds for cut in self.cuts)
+
+    @property
+    def rendering(self):
+        """Its render runs or waits for its turn."""
+        return bool(self.render and self.render.active)
+
+    @property
+    def sending(self):
+        return self.waiting or bool(self.publish and self.publish.active)
+
+    @property
+    def active(self):
+        return self.rendering or self.sending
+
+    @property
+    def sent(self):
+        return bool(self.publication and self.publication.youtube_id)
+
+    @property
+    def link(self):
+        return self.publication.url or "" if self.publication else ""
+
+    @property
+    def heading(self):
+        """The title for YouTube, or None while it is not known."""
+        known = self.publication or self.preview
+        return self.title if self.title is not None and not self.sent else known.title if known else None
+
+    @property
+    def status(self):
+        if self.publish and self.publish.active:
+            return Status.PUBLISHING
+        if self.publication:
+            return Status.PUBLISHED if self.sent else Status.RESUME
+        if self.rendering:
+            return Status.QUEUED if self.render.step.name == "QUEUED" else Status.RENDERING
+        if self.path:
+            return Status.RENDERED
+        return Status.FAILED if self.render and self.render.error else Status.READY
+
+
+@dataclass
+class Compilation:
+    plan: CompilationPlan
+    clip: ClipRecord | None = None  # once its cuts are chosen
+    seconds: float = COMPILATION_SECONDS  # length to aim at in the next election
+    election: Job | None = None
+    trace: SyncTrace = field(default_factory=SyncTrace)  # of the last election
+    sync_error = ""  # read by the replay
+
+    @property
+    def key(self):
+        return "\0compilation " + self.plan.name
+
+    @property
+    def display_name(self):
+        return self.plan.name
+
+    @property
+    def electing(self):
+        return bool(self.election and self.election.active)
 
 
 @dataclass

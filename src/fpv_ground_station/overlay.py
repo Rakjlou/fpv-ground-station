@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .damage import Crash
-from .flightdata import Flight, true_runs
+from .flightdata import Flight, body_to_earth, true_runs
 from .sync import ClockModel
 from .trim import Timeline
 
@@ -82,11 +82,7 @@ _RING = np.array([[1.6 * math.cos(2 * math.pi * k / 48), 1.6 * math.sin(2 * math
 
 def attitude_matrix(qx: float, qy: float, qz: float) -> np.ndarray:
     """Convert the Betaflight quaternion (w >= 0) to a body-to-Earth matrix, removing heading to keep the rear view."""
-    qw = math.sqrt(max(0.0, 1 - qx * qx - qy * qy - qz * qz))
-    r = np.array([
-        [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qw * qz), 2 * (qx * qz + qw * qy)],
-        [2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qw * qx)],
-        [2 * (qx * qz - qw * qy), 2 * (qy * qz + qw * qx), 1 - 2 * (qx * qx + qy * qy)]])
+    r = body_to_earth(np.array([[qx, qy, qz]]))[0]
     yaw = math.atan2(r[1, 0], r[0, 0])
     c, s = math.cos(-yaw), math.sin(-yaw)
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ r

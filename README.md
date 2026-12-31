@@ -35,6 +35,7 @@ For example, import and render to get the telemetry video without YouTube.
   - [Idle phases](#idle-phases)
 - [Flight numbers and playlist](#flight-numbers-and-playlist)
 - [Total flight time](#total-flight-time)
+- [Shorts](#shorts)
 - [Thumbnails](#thumbnails)
 - [Resume after an interruption](#resume-after-an-interruption)
 - [Configuration](#configuration)
@@ -151,10 +152,11 @@ You can also double-click `fpv-ground-station.cmd` on Windows or `fpv-ground-sta
 
 ![The ground station, with a flight that is ready to publish](docs/tui-flight.svg)
 
-The ground station has one screen. The list on the left has three parts:
+The ground station has one screen. The list on the left has four parts:
 
 - **IMPORT**: the SD card and the drone. This part is folded when you do not use it.
 - **TO DO**: the flights that are not published, the most recent first. Each flight keeps its line from the import to YouTube.
+- **COMPILATIONS**: the videos that join moments of several flights. This part appears when you make one.
 - **PUBLISHED**: the flights on YouTube.
 
 The panel on the right shows the selected flight. Use the arrow keys or the mouse to select a flight.
@@ -242,6 +244,43 @@ The station refreshes the flight number for each upload. If an edited flight num
 review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
 including thumbnails and playlist additions. Press **O** to open the video of a published flight.
 
+#### Make shorts
+
+![A flight with its shorts, during the search](docs/tui-shorts.svg)
+
+The station finds the best moments of a flight while it renders the full flight. This does not render the shorts.
+The panel shows the search: the drone in its volume, one light for each type of figure, and a timeline.
+At the end, a box appears around each short. A flight can have no short.
+If a published flight has no search, select it and click **Find shorts**. The video and its logs must be in `done/`.
+
+A `▸` in the list shows that a flight has shorts. Press **H** or **Enter**, or click the `▸`, to show them. Only one line can be open.
+Each short has its own panel. Press **G** to render it, and **V** to play it. Then check its title and its visibility and press **G** to publish it.
+The full flight must be on YouTube before its shorts, because their titles contain its number.
+
+The panel of the flight handles all its shorts:
+
+- **Render all** renders the shorts that have no video.
+- **Publish all** sends them now, the oldest first.
+- **Publish every** makes the first one public now, and the others at the interval that you set. The station uploads all of them now.
+  YouTube keeps them private and makes each one public at its time. You can turn off the computer after the uploads.
+  If clips are already scheduled, the new ones come after them.
+
+**SHORTS TO DO** in the list holds the shorts of all the flights that still need a render or an upload, the oldest flight first.
+A short leaves it when it is on YouTube. Select the title to use the same three buttons for all of them. **H** folds it.
+
+The station always shows the list of clips and their dates before it sends them. It renders the missing videos first.
+
+#### Make a compilation
+
+![The election of the moments of a compilation](docs/tui-compilation.svg)
+
+1. Press **Space** on each published flight that you want.
+2. Press **M**. A line appears in **COMPILATIONS**. Press **H** to show its flights.
+3. Set the length and press **G**. The station chooses the best moments. The panel shows this election, flight by flight.
+4. Press **G** to render the video, and **G** again to publish it.
+
+To change the length after that, click **Choose the moments again**. **D** removes the compilation from the list. Its video stays in `output/shorts/vertical/`.
+
 #### Archive a recording
 
 If you cannot render or do not want to publish a flight, select it and press **D**. Confirm to move
@@ -271,6 +310,9 @@ uv run fpv-ground-station publish --unlisted
 | `publish` | Publish finished renders and resume pending steps. |
 | `run --unlisted` | Render as needed and publish as unlisted. |
 | `run` | Render as needed and publish as public. |
+| `shorts FLIGHT` | Cut the highlights of a flight into short videos. |
+| `compilation FLIGHT ...` | Join the best moments of several flights into one short video. |
+| `publish-clip MP4` | Upload one finished vertical or square clip. |
 | `tracks sync` | Add the new files in `tracks/` to `tracks.yaml`. |
 | `auth` | Authorize the access to YouTube. |
 | `playlists` | List the YouTube playlists and their IDs. |
@@ -279,7 +321,7 @@ uv run fpv-ground-station publish --unlisted
 Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--flights DIR` (on `render`, `publish`, `run`, and `archive`) selects a different folder for the flight records. Use it for tests.
+- `--flights DIR` (on `render`, `publish`, `run`, `archive`, `shorts`, `compilation` and `publish-clip`) selects a different folder for the flight records. Use it for tests.
 - `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
 - `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
 - `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
@@ -390,6 +432,47 @@ The tool calculates it before each upload. It does not change the descriptions o
 
 The line goes at the end of the description, before the chapters. To put it in a different position, add `{flight_time}` to `description_template`. To change the text, set `flight_time_line`. Set it to `""` to remove the line.
 The `render` command does not read the playlist, so it does not show this line.
+
+## Shorts
+
+The tool can find the best moments of a flight and cut them into short videos. The flight must be a flight folder with blackbox logs.
+The [ground station](#make-shorts) does all of this. This section is about the command line.
+Give the name of the folder. The tool looks in `videos/`, `done/` and `archive/`. Rendering clips leaves the original flights in place.
+
+```sh
+uv run fpv-ground-station shorts flight_2026-12-25_162038_1
+uv run fpv-ground-station compilation "flight_2026-12-25*"
+uv run fpv-ground-station compilation "flight_2026-12-25*" --vertical
+```
+
+- `shorts` makes one video for each *sequence*: a part of the flight without cuts, from the start of the action to its end. A flight can have no sequence that is good enough.
+- `compilation` makes one video with the best moments of several flights, in the order of the flights.
+  Supply a list of flight folders in any order to group them by date, location or another theme.
+
+The videos use random music from `tracks.yaml`. Each moment in a compilation gets its own song. The music changes at the picture cut. By default the videos keep the 4:3 picture and go to `output/shorts/`. The first run on a flight takes some minutes. The tool keeps measurements and verified clocks in `output/shorts/cache/`.
+
+| Option | Action |
+| --- | --- |
+| `--min-score SCORE` | Set the score that a sequence needs. The default is 3. A higher score gives fewer videos. |
+| `--vertical` | Render a 9:16 video with the complete 4:3 picture, a 3D flight view above it, and the sticks below it. The files go to `output/shorts/vertical/`. |
+| `--crashes` (on `shorts`) | Show the crash that ends a sequence. By default, the video stops before the crash. |
+| `--length SECONDS` (on `compilation`) | Set the target length. The default is 75. The result is often a little longer, because the tool does not cut an action. |
+| `--name NAME` (on `compilation`) | Set the name of the video. |
+
+Each video has a JSON file with the same name. It lists the songs and gives the source flight, the position in the source video, and the events that the tool found. `flight` is the name of the record in `flights/`. `youtube_id` is the full flight on YouTube, if this computer has the record of its upload.
+
+Use `publish-clip` with the MP4 and leave its JSON file next to it. Review the title and music credits with `--dry-run` before uploading.
+
+```sh
+uv run fpv-ground-station publish-clip output/shorts/vertical/city.mp4 --theme "City Session" --dry-run
+uv run fpv-ground-station publish-clip output/shorts/vertical/city.mp4 --theme "City Session"
+```
+
+By default, the clip is unlisted. Use `--privacy private` or `--privacy public` to change this. Use `--title` for a custom title.
+The default titles are `Air75II - Flight #97 - Highlight #01` for one flight and `Air75II - Compilation #01` for a compilation.
+The first needs the published flight's local record. Clips do not enter the full-flight playlist or change its numbering or total flight time.
+
+See [how the tool finds highlights](docs/shorts.md) for the method and its limits.
 
 ## Thumbnails
 

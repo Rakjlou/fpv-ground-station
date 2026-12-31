@@ -24,7 +24,7 @@ from googleapiclient.http import HttpRequest, MediaFileUpload
 from oauthlib.oauth2 import OAuth2Error
 
 from .config import Config
-from .console import ProgressFn
+from .console import JobObserver, ProgressFn
 from .errors import FpvError
 
 
@@ -50,11 +50,23 @@ class UploadError(FpvError):
     """Uploading a video to YouTube failed."""
 
 
+class UploadRejected(UploadError):
+    """YouTube refused the request before accepting the video."""
+
+
 @dataclass(frozen=True)
 class PlaylistVideo:
     id: str
     title: str
     seconds: int  # 0 while YouTube does not know the duration
+
+
+@dataclass(frozen=True)
+class UploadedVideo:
+    id: str
+    title: str
+    privacy: str
+    tags: tuple[str, ...]
 
 
 def _parse_duration(text: str) -> int:
@@ -220,19 +232,30 @@ class YouTubeClient:
         privacy: str,
         cfg: Config,
         progress: ProgressFn | None = None,
+        *,
+        tags: tuple[str, ...] = (),
+        publish_at: str | None = None,
     ) -> str:
+        """Upload a video. With `publish_at` (ISO 8601), it stays private until YouTube makes it public at that time."""
         body = {
             "snippet": {"title": title, "description": description, "categoryId": cfg.category_id},
             # Since 2026-11-02, YouTube honors public and unlisted visibility
             # for videos uploaded by an unaudited API project.
             "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": cfg.made_for_kids},
         }
+        if tags:
+            body["snippet"]["tags"] = list(tags)
+        if publish_at:
+            # YouTube only accepts a time on a private video that was never published.
+            # https://developers.google.com/youtube/v3/docs/videos#status.publishAt
+            body["status"] |= {"privacyStatus": "private", "publishAt": publish_at}
         try:
+            mime = "video/mp4" if path.suffix.casefold() == ".mp4" else "video/quicktime"
             media = MediaFileUpload(
-                str(path), mimetype="video/quicktime", chunksize=8 * 1024 * 1024, resumable=True
+                str(path), mimetype=mime, chunksize=8 * 1024 * 1024, resumable=True
             )
         except OSError as exc:
-            raise UploadError(f"Cannot read video {path} ({exc}).") from exc
+            raise UploadRejected(f"Cannot read video {path} ({exc}).") from exc
 
         with media.stream():
             total = media.size()
@@ -251,7 +274,8 @@ class YouTubeClient:
                 except (HttpError, *_NETWORK_ERRORS) as exc:
                     failures += 1
                     if isinstance(exc, HttpError) and exc.status_code not in _TRANSIENT_HTTP:
-                        raise UploadError(f"YouTube upload failed ({_http_message(exc)}).") from exc
+                        error = UploadRejected if failures == 1 and exc.status_code in (400, 401, 403, 413, 415, 429) else UploadError
+                        raise error(f"YouTube upload failed ({_http_message(exc)}).") from exc
                     if failures == _UPLOAD_ATTEMPTS:
                         reason = _http_message(exc) if isinstance(exc, HttpError) else str(exc)
                         raise UploadError(
@@ -311,22 +335,41 @@ class YouTubeClient:
             raise FpvError("YouTube returned no playlist item ID after adding the video.")
         return response["id"]
 
-    def playlist_videos(self, playlist_id: str) -> list[PlaylistVideo]:
-        """List each video of a playlist once. This costs 2 quota units for every 50 videos, out of 10,000 per day."""
-        items = _paged_items(
+    def _playlist_items(self, playlist_id: str, part: str) -> Iterator[dict[str, Any]]:
+        return _paged_items(
             lambda page_token: self._service.playlistItems().list(
-                part="snippet", playlistId=playlist_id, maxResults=50, pageToken=page_token
+                part=part, playlistId=playlist_id, maxResults=50, pageToken=page_token
             ),
             "Listing playlist items",
         )
-        titles = {item["snippet"]["resourceId"]["videoId"]: item["snippet"]["title"] for item in items}
+
+    def _video_details(self, ids: Iterator[str], part: str, action: str) -> Iterator[dict[str, Any]]:
+        for group in batched(ids, _VIDEO_IDS_PER_CALL):
+            request = self._service.videos().list(part=part, id=",".join(group))
+            yield from _execute_read(request, action).get("items", [])
+
+    def playlist_videos(self, playlist_id: str) -> list[PlaylistVideo]:
+        """List each video of a playlist once. Playlist items have titles but no durations."""
+        titles = {item["snippet"]["resourceId"]["videoId"]: item["snippet"]["title"]
+                  for item in self._playlist_items(playlist_id, "snippet")}
         durations: dict[str, int] = {}
-        # Playlist items carry no duration.
-        for group in batched(titles, _VIDEO_IDS_PER_CALL):
-            request = self._service.videos().list(part="contentDetails", id=",".join(group))
-            for item in _execute_read(request, "Reading video durations").get("items", []):
-                durations[item["id"]] = _parse_duration(item["contentDetails"].get("duration", "P0D"))
+        for item in self._video_details(iter(titles), "contentDetails", "Reading video durations"):
+            durations[item["id"]] = _parse_duration(item["contentDetails"].get("duration", "P0D"))
         return [PlaylistVideo(video_id, title, durations.get(video_id, 0)) for video_id, title in titles.items()]
+
+    def uploaded_videos(self) -> Iterator[UploadedVideo]:
+        """Read the authorized channel's uploads, including metadata tags used for clip recovery."""
+        request = self._service.channels().list(part="contentDetails", mine=True)
+        channels = _execute_read(request, "Reading the uploads playlist").get("items", [])
+        if len(channels) != 1:
+            raise FpvError("YouTube authorization must select one channel.")
+        playlist = channels[0].get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+        if not playlist:
+            raise FpvError("YouTube did not return the channel's uploads playlist.")
+        ids = dict.fromkeys(item["contentDetails"]["videoId"] for item in self._playlist_items(playlist, "contentDetails"))
+        for item in self._video_details(iter(ids), "snippet,status", "Reading uploaded video metadata"):
+            snippet = item["snippet"]
+            yield UploadedVideo(item["id"], snippet["title"], item["status"]["privacyStatus"], tuple(snippet.get("tags", ())))
 
     def list_my_playlists(self) -> list[dict[str, str | int]]:
         items = _paged_items(
@@ -361,3 +404,30 @@ def connect(cfg: Config, *, interactive: bool = True) -> YouTubeClient:
     if creds is None:
         raise AuthorizationNeeded("Sign in to YouTube to continue.")
     return YouTubeClient(build("youtube", "v3", credentials=creds))
+
+
+def upload_and_record[T](
+    client: YouTubeClient, cfg: Config, path: Path, title: str, description: str, privacy: str,
+    save: Callable[[str], T], observer: JobObserver, *, tags: tuple[str, ...] = (), publish_at: str | None = None,
+) -> T:
+    """Persist the accepted video ID before forwarding the final progress update."""
+    observer.check()
+    observer.stage("UPLOAD")
+    completed = None
+
+    def progress(done: int, total: int) -> None:
+        nonlocal completed
+        if done >= total:
+            completed = (done, total)
+        else:
+            observer.check()
+            observer.progress(done, total)
+
+    options = {name: value for name, value in (("tags", tags), ("publish_at", publish_at)) if value}
+    video_id = client.upload(path, title, description, privacy, cfg, progress=progress, **options)
+    if not isinstance(video_id, str) or not video_id:
+        raise UploadError("YouTube returned an invalid video ID after the upload.")
+    record = save(video_id)
+    if completed is not None:
+        observer.progress(*completed)
+    return record

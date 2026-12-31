@@ -2,6 +2,7 @@ import json
 import random
 import shutil
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime
 from io import BytesIO
@@ -441,7 +442,7 @@ def test_flight_folders_are_processed_and_archived(
 
     def fake_prepare(cfg, source, *args, **kwargs):
         prepared.append(source.relative)
-        return None, "0:00 Intro\n0:12 Flight 1\n0:30 Flight 2"
+        return None, "0:00 Intro\n0:12 Flight 1\n0:30 Flight 2", nullcontext()
 
     monkeypatch.setattr(pipeline, "_prepare_overlay", fake_prepare)
     client = FakeYouTubeClient()
@@ -479,7 +480,7 @@ def test_trimmed_flight_uses_output_duration_for_soundtrack_and_thumbnail(
     (flight / "blackbox.bbl").touch()
     timeline = Timeline(((FPS, 6 * FPS), (8 * FPS, 14 * FPS)), 40 * FPS, FPS)
     overlay = SimpleNamespace(timeline=timeline)
-    monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args, **kwargs: (overlay, ""))
+    monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args, **kwargs: (overlay, "", nullcontext()))
     cfg.output_dir.mkdir()
     rendered = cfg.output_dir / "flight_PICT1.mov"
     rendered.write_bytes(b"verified render")
@@ -693,7 +694,7 @@ def test_render_cancellation_kills_ffmpeg_and_leaves_no_partial_or_saved_render(
     else:
         frames = SimpleNamespace(n_frames=30, fps=30, size=(8, 8), video_box=(0, 8, 8),
                                  ambient=False, timeline=None, message_box=None, render=lambda _: bytes(8 * 8 * 3))
-        monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args, **kwargs: (frames, ""))
+        monkeypatch.setattr(pipeline, "_prepare_overlay", lambda *args, **kwargs: (frames, "", nullcontext()))
         monkeypatch.setattr(render_module, "probe", lambda *_: {
             "format": {"duration": "1"}, "streams": [{"codec_type": "video", "codec_name": "mjpeg"}],
         })
@@ -1027,7 +1028,7 @@ def test_saved_clock_skips_the_analysis_until_the_logs_or_the_sync_change(mock_m
     analyse = Mock(return_value=[None, clock])
     aligned = Mock(side_effect=lambda cycles, clocks: (cycles, clocks[-1]))
     monkeypatch.setattr(flightdata, "load_cycles", lambda *args, **kwargs: [[SimpleNamespace(duration=1)] for _ in cycles])
-    monkeypatch.setattr(pipeline, "_find_clocks", analyse)
+    monkeypatch.setattr(pipeline, "measure_clocks", analyse)
     monkeypatch.setattr(sync, "align", aligned)
     overlay = SimpleNamespace(timeline=None, covered_frames=lambda: 1, n_source=1)
     monkeypatch.setattr("fpv_ground_station.overlay.OverlayRenderer", lambda *args, **kwargs: overlay)

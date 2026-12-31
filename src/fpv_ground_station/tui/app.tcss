@@ -12,8 +12,8 @@ Screen { background: $background; color: $foreground; }
 .-narrow #youtube { margin-right: 1; }
 #body { height: 1fr; padding: 1 2 0 2; }
 .-narrow #body { padding: 0 1; }
-#left { width: 62; height: 100%; margin-right: 2; background: $surface; }
-.-narrow #left { width: 40; max-width: 55%; margin-right: 1; }
+#left { width: 64; height: 100%; margin-right: 2; background: $surface; }
+.-narrow #left { width: 42; max-width: 55%; margin-right: 1; }
 #detail { width: 1fr; height: 100%; scrollbar-size: 1 1; overflow-x: hidden; }
 #detail > * { height: auto; }
 #import { height: auto; margin-bottom: 1; }
@@ -110,3 +110,8 @@ Button.part.level-2 { background: $damage-2; color: $background; }
 Button.part:focus { text-style: bold reverse; }
 .-narrow #crash > #picture { display: none; }
 .-narrow #drone { margin-left: 0; }
+#shorts-strip { height: 3; text-wrap: nowrap; }
+#search-line, #clip-pipeline, #clip-title-line { text-wrap: nowrap; text-overflow: ellipsis; }
+#clip-visibility { width: 16; margin-right: 2; }
+#hours, #length { width: 7; margin: 0 1; }
+#releases { margin-top: 1; }

@@ -13,6 +13,7 @@ tracks/
 output/
 done/
 archive/
+fpv-flights_*.zip
 
 # Python
 .venv/

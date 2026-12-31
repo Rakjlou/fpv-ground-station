@@ -88,6 +88,10 @@ VOLTAGE_FIT_FLOOR_S = 0.015      # s, residuals below this share one weight, or 
 VOLTAGE_TRACE_SAMPLES = 2000     # samples of the logged voltage over the video
 
 
+# Start and end time of a frame pair (s), and the (n, 4) positions x0, y0, x1, y1 (px) of the points followed in it.
+type TrackedPoints = tuple[float, float, np.ndarray]
+
+
 class SyncError(FpvError):
     """Synchronization between video and blackbox logs failed or is unreliable."""
 
@@ -202,11 +206,12 @@ def video_frame_times(ffprobe: Path, video: Path, observer: JobObserver | None =
 
 def compute_flow(
     ffmpeg: Path, video: Path, pts: np.ndarray, observer: JobObserver = JobObserver(),
-    *, voltage: VoltageReader,
+    *, voltage: VoltageReader | None, tracks: list[TrackedPoints] | None = None,
 ) -> np.ndarray:
     """Motion between consecutive frames, with columns t0, t1, dx (px), dy (px), and angle (°).
 
-    The same pass hands every picture to the `voltage` reader at full size.
+    The same pass hands every picture to the `voltage` reader at full size, and adds the points that it followed
+    to `tracks`.
     """
     observer.check()
     # One pipe carries both pictures: the small one, padded to the same width, above the full-size one.
@@ -234,7 +239,7 @@ def compute_flow(
                     break
                 both = np.frombuffer(buf, np.uint8).reshape(-1, FRAME_W)
                 img = both[:FLOW_H, :FLOW_W].copy()  # contiguous, and frees the large buffer
-                if index < len(pts):
+                if voltage is not None and index < len(pts):
                     voltage.feed(float(pts[index]), both[FLOW_H:])
                 if prev is not None and index < len(pts):
                     dx = dy = ang = np.nan
@@ -243,6 +248,9 @@ def compute_flow(
                     if p0 is not None and len(p0) >= 12:
                         p1, st, _ = cv2.calcOpticalFlowPyrLK(prev, img, p0, None, winSize=(21, 21), maxLevel=3)
                         good = st.ravel() == 1
+                        if tracks is not None:
+                            points = np.hstack([p0.reshape(-1, 2)[good], p1.reshape(-1, 2)[good]])
+                            tracks.append((float(pts[index - 1]), float(pts[index]), points))
                         if good.sum() >= 12:
                             cv2.setRNGSeed(0x5EED)  # reproducible RANSAC
                             m, inliers = cv2.estimateAffinePartial2D(
@@ -253,7 +261,7 @@ def compute_flow(
                     rows.append((pts[index - 1], pts[index], dx, dy, ang))
                     if observer.wants_sync and (index - 1) % SAMPLE_FRAMES == 0:
                         sample = _flow_sample(prev, p0, p1, st, inliers, rows[traced:])
-                        observer.sync(replace(sample, voltage=voltage.sample()))
+                        observer.sync(replace(sample, voltage=voltage.sample() if voltage is not None else None))
                         traced = len(rows)
                 prev = img
                 index += 1

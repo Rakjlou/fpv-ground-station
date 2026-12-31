@@ -168,7 +168,7 @@ def test_decodes_local_video_sample(ffmpeg_binaries, sample_video):
 
 
 def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
-    from fpv_ground_station.render import _run_copy
+    from fpv_ground_station.media import run_ffmpeg
 
     class Preview(JobObserver):
         def __init__(self):
@@ -187,7 +187,7 @@ def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
     ffmpeg, _ = ffmpeg_binaries
     command = [str(ffmpeg), "-nostdin", "-re", "-i", str(sample_video), "-t", "1.5",
                "-an", "-c:v", "copy", "-f", "null", "-"]
-    _run_copy(command, sample_video, 1.5, observer)
+    run_ffmpeg(command, 1.5, observer, on_position=lambda seconds: observer.preview(ffmpeg, sample_video, seconds))
     assert observer.times[0] == 0
     assert observer.times[1:] == [done / 1_000_000 for done, _ in observer.reports]
     assert {total for _, total in observer.reports} == {1_500_000}
@@ -196,7 +196,7 @@ def test_stream_copy_progress_uses_output_time(ffmpeg_binaries, sample_video):
 
 
 def test_stream_copy_cancellation_stops_ffmpeg(ffmpeg_binaries, sample_video):
-    from fpv_ground_station.render import _run_copy
+    from fpv_ground_station.media import run_ffmpeg
 
     class StopOnProgress(JobObserver):
         def progress(self, done, total):
@@ -207,5 +207,5 @@ def test_stream_copy_cancellation_stops_ffmpeg(ffmpeg_binaries, sample_video):
                "-an", "-c:v", "copy", "-f", "null", "-"]
     start = time.monotonic()
     with pytest.raises(RuntimeError, match="Cancelled"):
-        _run_copy(command, sample_video, 60, StopOnProgress())
+        run_ffmpeg(command, 60, StopOnProgress())
     assert time.monotonic() - start < 30

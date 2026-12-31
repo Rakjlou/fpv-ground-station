@@ -27,6 +27,18 @@ def pick_random(
     return selected
 
 
+def pick_excerpt(
+    tracks: list[Track], duration: float, crossfade: float, rng: random.Random, previous: str | None,
+) -> list[Track]:
+    """Choose one song for an excerpt, preferring a different song and looping only that song if needed."""
+    # Keep the same one-second safety margin as pick_random before relying on a catalog duration.
+    if not tracks:
+        raise FpvError("No usable tracks.")
+    candidates = [track for track in tracks if track.file != previous] or tracks
+    long_enough = [track for track in candidates if track.duration >= duration + 1]
+    return pick_random([rng.choice(long_enough or candidates)], duration, crossfade, rng)
+
+
 def pick_loop(
     tracks: list[Track], duration: float, crossfade: float, cursor: int
 ) -> tuple[list[Track], int]:

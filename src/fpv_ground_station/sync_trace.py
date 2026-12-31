@@ -122,3 +122,38 @@ class VoltageTrace:
     video_end: float          # s
     sd: float | None          # s, None when verification failed or the flight is too short for it
     reason: str | None        # why this voltage gives no clock, or None
+
+
+@dataclass(frozen=True, eq=False)  # compared by identity, to keep what the views compute from it
+class HighlightTrace:
+    """What the search for shorts saw in a flight, at `rate` samples per second."""
+
+    seconds: float            # length of the source video
+    rate: float
+    interest: "np.ndarray"    # (n,)
+    events: tuple             # highlights.Event, of the whole flight
+    sequences: tuple          # highlights.Sequence, including the ones that are not good enough
+    shorts: tuple             # plans.PlannedCut
+    min_score: float
+    rotation: "np.ndarray | None" = None  # (n, 3, 3) body to world, NaN without data. None without a clock
+    offset: "np.ndarray | None" = None    # (n, 3) position of the drone in the volume of the portrait view
+    centre: "np.ndarray | None" = None    # (n, 3) position of this volume
+
+
+@dataclass(frozen=True, eq=False)
+class ElectedFlight:
+    """A flight of a compilation and its candidates."""
+
+    name: str
+    seconds: float
+    interest: "np.ndarray"    # (n,), spread evenly over the video
+    shorts: tuple             # plans.PlannedCut
+    moments: tuple            # highlights.Moment
+    chosen: tuple[int, ...]   # rank of each moment in the election, starting at 1, or 0 if it is left out
+    cuts: tuple               # plans.PlannedCut, kept in the compilation
+
+
+@dataclass(frozen=True, eq=False)  # compared by identity, to keep what the views compute from it
+class CompilationTrace:
+    flights: tuple[ElectedFlight, ...]
+    seconds: float            # length of the compilation
