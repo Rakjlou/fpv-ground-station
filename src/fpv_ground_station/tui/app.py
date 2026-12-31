@@ -64,6 +64,7 @@ PANEL_TABLES = {"link": "#logs", "damage": "#crashes"}  # what gets the cursor w
 STATIC_LINES = ("too-small", "warning", "youtube", "go", "event-last", "keys")
 FIELDS = (Input, TextArea)
 GO_GUARD_SECONDS = .6
+REPAINT_SECONDS = .25  # without a new size, the user has stopped resizing the window
 AUTO_WARNING = """When the drone and an SD card with one new video are connected, Auto works alone:
 
 1. It copies and verifies the video and the logs.
@@ -293,6 +294,7 @@ class GroundStationApp(ClipViews, App[None]):
         self.folded = set()        # titles that hide their lines
         self.zone = "list"         # or "panel": the side that has the focus
         self.settings_from = ""    # the line to go back to
+        self.repaint = None        # timer of the paint that follows a resize
         self.placed = None         # the line of the last paint, and its row
         self.connected = set()     # devices seen on the last tick, to notice a new one
         self.panel = ""            # "link", "damage" or "review" while one of them covers the flight
@@ -443,6 +445,17 @@ class GroundStationApp(ClipViews, App[None]):
     def on_resize(self):
         # Textual runs this before its own handler, thus self.size is still the size before
         self.call_next(self.follow_size)
+        if self.repaint:
+            self.repaint.stop()
+        self.repaint = self.set_timer(REPAINT_SECONDS, self.paint_all)
+
+    def paint_all(self):
+        """Write the whole screen again.
+
+        A terminal moves or erases what it shows when its window changes. Textual writes only what changed in its layout,
+        thus nothing after a fast return to the same size, and the screen stays broken.
+        """
+        self.screen.refresh()
 
     def follow_size(self):
         if self.query("#right"):  # the first size can come before the widgets

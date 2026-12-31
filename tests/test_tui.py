@@ -1399,6 +1399,40 @@ def test_a_small_window_shows_a_message_and_comes_back(rig):
     asyncio.run(drive())
 
 
+def test_a_resize_paints_the_whole_screen_even_at_the_same_size(rig, monkeypatch):
+    from textual._compositor import LayoutUpdate
+    from textual.events import Resize
+    from textual.geometry import Size
+
+    from fpv_ground_station.tui import GroundStationApp
+
+    rig.ports, rig.card = [], None
+    painted, display = [], GroundStationApp._display
+
+    def record(app, screen, update):
+        if isinstance(update, LayoutUpdate):
+            painted.append(update.region.size)
+        display(app, screen, update)
+
+    monkeypatch.setattr(GroundStationApp, "_display", record)
+
+    async def drive():
+        app = GroundStationApp(rig.config, station=rig.station)
+        async with app.run_test(size=(150, 25)) as pilot:
+            await until(pilot, lambda: app.query_one("#flights").region.area)
+            for dialog in (False, True):
+                if dialog:
+                    await pilot.press("question_mark")
+                await pilot.pause(.5)
+                painted.clear()
+                for size in (Size(120, 30), Size(150, 25)):  # too fast for Textual to see the first one
+                    app.post_message(Resize(size, size))
+                await until(pilot, lambda: painted)
+                assert painted[-1] == Size(150, 25)
+
+    asyncio.run(drive())
+
+
 def test_a_device_does_not_move_the_user_who_types(rig):
     from fpv_ground_station.tui import GroundStationApp
 
