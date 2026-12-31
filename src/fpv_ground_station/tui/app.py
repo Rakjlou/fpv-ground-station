@@ -293,6 +293,7 @@ class GroundStationApp(ClipViews, App[None]):
         self.folded = set()        # titles that hide their lines
         self.zone = "list"         # or "panel": the side that has the focus
         self.settings_from = ""    # the line to go back to
+        self.placed = None         # the line of the last paint, and its row
         self.connected = set()     # devices seen on the last tick, to notice a new one
         self.panel = ""            # "link", "damage" or "review" while one of them covers the flight
         self.wide = False          # the live view of a render covers the list
@@ -716,6 +717,7 @@ class GroundStationApp(ClipViews, App[None]):
             await self.draw()
 
     async def draw(self):
+        self.follow_cursor()
         key = self.layout_key()
         if key != self.body_key:
             detail, place = self.query_one("#detail"), (key[0], self.subject)
@@ -750,6 +752,7 @@ class GroundStationApp(ClipViews, App[None]):
                 held()
             elif entering and self.panel:
                 self.show_zone("panel")
+            self.follow_cursor()
             if key != self.layout_key():
                 self.body_key = None
                 return
@@ -1041,6 +1044,18 @@ class GroundStationApp(ClipViews, App[None]):
         rows.append(title(SETTINGS_ROW, "  SETTINGS", self.settings_state()))
         return rows
 
+    def follow_cursor(self):
+        """Go to the line where the user moved the cursor since the last paint.
+
+        The message of the table can come after the next paint or the next key. Without this the paint puts the cursor back,
+        thus the arrow is lost, and the key acts on the line before.
+        """
+        table = self.query_one("#flights", Rows)
+        if table.has_focus and self.placed and self.placed[0] == self.shown_line and self.placed[1] != table.cursor_row:
+            self.focus_name, self.follow_import = table.names[table.cursor_row], False
+            if self.panel == "damage":  # the crashes of the other flight
+                self.close_panel()
+
     def paint_flights(self):
         table = self.query_one("#flights", Rows)
         widths = self.list_columns
@@ -1054,6 +1069,7 @@ class GroundStationApp(ClipViews, App[None]):
                 table.move_cursor(row=table.names.index(name))
         else:  # the station moved to a line that its title hides
             self.folded.discard(self.parent_line)
+        self.placed = name, table.cursor_row
 
     # The panel on the right: one *_view method for each mode
 
@@ -1587,6 +1603,7 @@ class GroundStationApp(ClipViews, App[None]):
             return action in ("focus_next", "focus_previous")
         if self.too_small:
             return action == "quit"
+        self.follow_cursor()
         if self.station.stopping:
             return action == "log"
         if isinstance(self.focused, FIELDS) and action in ("import", "assign", "go", "log", "help", "context", "auto"):
@@ -1866,6 +1883,8 @@ class GroundStationApp(ClipViews, App[None]):
     async def action_leave(self):
         if self.wide:
             self.show_zone("list")
+        elif self.focused and isinstance(self.focused.parent, Select):
+            self.focused.action_dismiss()  # its open list
         elif self.panel and isinstance(self.focused, FIELDS):
             self.focus_panel()  # one more press closes the panel
         elif self.linking:
@@ -1886,14 +1905,7 @@ class GroundStationApp(ClipViews, App[None]):
 
     @on(DataTable.RowHighlighted, "#flights")
     async def row_highlighted(self, event):
-        table, key = event.data_table, event.row_key.value
-        if table.cursor_row != event.cursor_row or key not in table.names or key == self.shown_line:
-            return
-        if table.has_focus:
-            self.focus_name, self.follow_import = key, False
-            if self.panel == "damage":  # the crashes of the other flight
-                self.close_panel()
-            await self.redraw()
+        await self.redraw()
 
     @on(DataTable.RowHighlighted, "#crashes")
     async def crash_highlighted(self, event):

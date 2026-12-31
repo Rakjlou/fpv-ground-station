@@ -1340,6 +1340,40 @@ def test_arrows_unfold_enter_and_leave(rig):
     asyncio.run(drive())
 
 
+def test_an_arrow_counts_before_its_message(rig):
+    """A paint or a key can come between an arrow and the message of the table."""
+    from textual.widgets import DataTable
+
+    from fpv_ground_station.tui import GroundStationApp
+
+    rig.ports, rig.card = [], None
+    for name in ("PICT8.AVI", "PICT9.AVI"):
+        (rig.cfg.videos_dir / name).write_bytes(name.encode())
+
+    async def drive():
+        app = GroundStationApp(rig.config, station=rig.station)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await until(pilot, lambda: len(rig.station.recordings) == 2 and app.record)
+            table, first = app.query_one("#flights"), app.record
+            with table.prevent(DataTable.RowHighlighted):
+                table.action_cursor_down()
+                await app.redraw()
+                assert app.record is not first
+                table.action_cursor_up()
+                assert app.check_action("move", ("up",)) is False and app.record is first  # any key asks this first
+                app.focus_list()
+                await app.action_move("left")
+            assert app.section
+            await pilot.press("s")
+            await until(pilot, lambda: app.query_one_optional("#default-panels") is not None)
+            app.query_one("#default-panels").focus()
+            await pilot.press("enter", "escape")
+            await pilot.pause()
+            assert app.mode == "settings" and app.focused.id == "default-panels"  # Escape only closed the choices
+
+    asyncio.run(drive())
+
+
 def test_a_small_window_shows_a_message_and_comes_back(rig):
     from fpv_ground_station.tui import GroundStationApp
 
@@ -1474,8 +1508,10 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             try:
+                await until(pilot, lambda: app.mode == "import" and app.connected)
                 await pilot.press("a", "tab", "enter")
                 await until(pilot, lambda: rendering.is_set() and app.query_one_optional("#stop-render") is not None)
+                app.focus_list()
                 await pilot.press("escape")
                 assert app.screen.heading == "STOP RENDER"
                 finish_render.set()
