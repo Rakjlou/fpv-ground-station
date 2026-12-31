@@ -97,7 +97,7 @@ def test_numbering_uses_channel_tags_and_keeps_flight_and_compilation_counters_s
     assert second.title == "My edited highlight" and second.number == 6 and second.privacy == "private"
     assert third.title == "Air75II - Flight #128 - Highlight #01"
     assert compilation.title == "Air75II - Compilation #08 - City Session"
-    assert channel.calls[0][2] == "Music\n- Tone — Artist"
+    assert channel.calls[0][2] == "Music\n- Tone — Artist\n\n#fpv #fpvdrone #tinywhoop #fpvfreestyle #drone"
     assert channel.calls[0][3] == "unlisted"
     assert channel.calls[1][4][1] == "fpv-number-highlight-parent_a:6"
     assert original == {p.name: p.read_bytes() for p in cfg.flights_dir.glob("*.json")}
@@ -188,3 +188,12 @@ def test_scheduled_clip_is_private_until_youtube_publishes_it(cfg, tmp_path) -> 
     record.write_text(json.dumps(data | {"publish_at": "2020-01-01T00:00:00"}), encoding="utf-8")
     with pytest.raises(FpvError, match="Cannot read clip publication"):
         publication.load_publications(cfg.flights_dir / "shorts")
+
+
+def test_expected_titles_continue_the_series_of_each_flight(cfg):
+    first, second = (Upload(n, "", f"flight{n:05d}", "", [], "", True, "public") for n in (91, 97))
+    known = [publication.Publication("highlight-flight00091", 1, "x", "public", "id")]
+    titles = publication.expected_titles(
+        cfg, [("sequence", first), ("sequence", second), ("sequence", first), ("compilation", None)], known)
+    assert titles == ["Air75II - Flight #91 - Highlight #02", "Air75II - Flight #97 - Highlight #01",
+                      "Air75II - Flight #91 - Highlight #03", "Air75II - Compilation #01"]

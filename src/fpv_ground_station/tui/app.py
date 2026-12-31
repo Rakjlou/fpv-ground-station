@@ -445,6 +445,13 @@ class GroundStationApp(ClipViews, App[None]):
         return s.get(self.focus_name) or s.active(Status.RENDERING) or next(iter(self.todo or self.published), None)
 
     @property
+    def subject(self):
+        """Key of the line whose panel is on screen."""
+        if item := self.clip_item:
+            return item.key
+        return self.focus_name if self.on_todo else self.record.name if self.record else ""
+
+    @property
     def live_record(self):
         r = self.record
         return r if r and r.status == Status.RENDERING else None
@@ -548,6 +555,9 @@ class GroundStationApp(ClipViews, App[None]):
             if key != self.layout_key():
                 self.body_key = None
                 return
+            for field in detail.query("Input, TextArea, Select"):
+                # Its messages can arrive after the cursor moved to another line. They must still change this one.
+                field.owner = self.subject
             detail.scroll_home(animate=False)
             for id in [id for id in self.painted if id not in STATIC_LINES]:
                 del self.painted[id]
@@ -1732,14 +1742,15 @@ class GroundStationApp(ClipViews, App[None]):
         name, s, value = event.select.id, self.station, event.value
         if not event.control.is_mounted or not isinstance(value, str):
             return
+        owner = getattr(event.control, "owner", "")
         if name == "default-playlist":
             s.change_config(playlist_id=value or None)
         elif name == "default-panels":
             s.change_config(overlay_style=PANELS[value])
         elif name == "clip-visibility":
-            self.choose_visibility(value)
-        elif name == "visibility" and self.record:
-            self.record.visibility = value
+            self.choose_visibility(value, owner)
+        elif name == "visibility" and (r := s.get(owner)):
+            r.visibility = value
 
     @on(Input.Changed)
     @on(TextArea.Changed)
@@ -1747,11 +1758,12 @@ class GroundStationApp(ClipViews, App[None]):
         widget = event.control
         if isinstance(self.screen, ModalScreen) or not widget.is_mounted:
             return
+        owner = getattr(widget, "owner", "")
         if widget.id == "message" and self.station.damage:
             self.station.damage.current.message = widget.value
         elif widget.id in ("clip-title", "hours", "length"):
-            self.edit_clip(widget.id, widget.value)
-        elif widget.id in ("title", "description") and (r := self.record):
+            self.edit_clip(widget.id, widget.value, owner)
+        elif widget.id in ("title", "description") and (r := self.station.get(owner)):
             value = widget.value if isinstance(widget, Input) else widget.text
             if value != self.station.text(r, widget.id == "title"):
                 setattr(r, widget.id, value)

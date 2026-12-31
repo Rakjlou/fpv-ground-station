@@ -22,7 +22,7 @@ from .media import media_duration, probe, resolve_ffprobe
 from .overlay import FPS
 from .plans import clip_identity, publications_dir
 from .shorts import MANIFEST_VERSION
-from .state import DIGEST, RenderTrack, load_state, write_text_atomic
+from .state import DIGEST, RenderTrack, Upload, load_state, write_text_atomic
 
 MAX_SHORT_SECONDS = 180  # https://support.google.com/youtube/answer/15424877
 MANIFEST_DURATION_TOLERANCE = 0.1  # Seconds. Allow for frame and container rounding.
@@ -30,6 +30,9 @@ PRIVACIES = ("unlisted", "private", "public")
 RECORD_VERSION = 1
 ID_TAG = "fpv-clip-"
 NUMBER_TAG = "fpv-number-"
+# The most common ones on public tiny whoop videos, except #shorts: YouTube finds a Short by its shape and length.
+# It shows up to three near the title: https://support.google.com/youtube/answer/6390658
+HASHTAGS = "#fpv #fpvdrone #tinywhoop #fpvfreestyle #drone"
 SCOPE = re.compile(r"compilation|highlight-[A-Za-z0-9_-]+")
 
 
@@ -126,16 +129,27 @@ def _verify_short(cfg: Config, clip: Clip) -> None:
         raise FpvError("The clip has audio but its manifest lists no music credits. Render the clip again.")
 
 
-def _numbering(cfg: Config, clip: Clip) -> tuple[str, str]:
-    if clip.kind == "compilation":
+def _numbering(cfg: Config, kind: str, flight: Upload | None) -> tuple[str, str]:
+    """The group that shares a series of numbers, and the title before the number. `flight` is the upload of the full flight."""
+    if kind == "compilation":
         return "compilation", "Air75II - Compilation #"
-    flight = load_state(cfg.flights_dir).flights.get(clip.flight)
-    if not flight or not flight.upload or not flight.upload.youtube_id:
+    if not flight or not flight.youtube_id:
         raise FpvError("Publish the full flight first or copy its flight record here to recover its number.")
-    scope = f"highlight-{flight.upload.youtube_id}"
+    scope = f"highlight-{flight.youtube_id}"
     if not SCOPE.fullmatch(scope):
         raise FpvError("The full flight record has an invalid YouTube video ID.")
-    return scope, render_title(cfg, flight.upload.index) + " - Highlight #"
+    return scope, render_title(cfg, flight.index) + " - Highlight #"
+
+
+def expected_titles(cfg: Config, clips: Iterable[tuple[str, Upload | None]], records: Iterable[Publication]) -> list[str]:
+    """The default titles of new clips sent in this order, from their kind and full flight. The channel is not read."""
+    records, titles = list(records), []
+    for kind, flight in clips:
+        scope, prefix = _numbering(cfg, kind, flight)
+        number = _number(scope, prefix, records)
+        titles.append(f"{prefix}{number:02d}")
+        records.append(Publication(scope, number, titles[-1], "private"))
+    return titles
 
 
 def load_publications(directory: Path) -> dict[str, Publication]:
@@ -233,9 +247,10 @@ def publish_clip(
         observer.message(f"Already uploaded: {old.title}")
         return old
     _verify_short(cfg, clip)
-    scope, prefix = _numbering(cfg, clip)
+    flight = load_state(cfg.flights_dir).flights.get(clip.flight)
+    scope, prefix = _numbering(cfg, clip.kind, flight.upload if flight else None)
     credits = render_tracklist(cfg, clip.tracks)
-    description = f"Music\n{credits}" if credits else ""
+    description = f"Music\n{credits}\n\n{HASHTAGS}" if credits else HASHTAGS
     validate_metadata(description=description)
     destination = directory / f"{clip.identity}.json"
 
@@ -249,8 +264,7 @@ def publish_clip(
     def show(record: Publication) -> None:
         observer.message(record.title)
         observer.message(f"Visibility: {record.privacy}" + (f", public on {release}" if release else ""))
-        if description:
-            observer.message(description)
+        observer.message(description)
 
     if dry_run:
         record = proposal(old.number if old is not None else _number(scope, prefix, records.values()))

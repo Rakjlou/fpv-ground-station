@@ -59,7 +59,8 @@ class ClipRig(Rig):
         path.write_bytes(b"clip")
         parts = [{"flight": c.flight, "start": c.start, "end": c.end} for c in cuts]
         path.with_suffix(".json").write_text(json.dumps({
-            "version": 1, "file": path.name, "kind": kind, "duration": sum(c.seconds for c in cuts), "parts": parts}), encoding="utf-8")
+            "version": 1, "file": path.name, "kind": kind, "duration": sum(c.seconds for c in cuts), "parts": parts,
+            "tracks": [{"file": "tone.mp3", "title": "Tone", "artist": "Artist"}]}), encoding="utf-8")
         return path
 
     def elect(self, cfg, items, *, length, observer):
@@ -295,6 +296,7 @@ def test_pilot_handles_all_the_shorts_to_do(rig, monkeypatch):
             await pilot.pause()
             app.query_one("#publish-every").press()
             await until(pilot, lambda: len(app.screen_stack) > 1)
+            assert "Highlight #" in app.screen.copy and "Short" not in app.screen.copy
             await pilot.press("tab", "enter")
             await until(pilot, lambda: len(rig.sent) == 3 and rig.station.settled)
             assert [r.privacy for r in rig.sent[1:]] == ["public", "private"]
@@ -399,3 +401,48 @@ def test_error_without_a_message_is_still_a_failure(rig, monkeypatch):
     rig.desk.render(rig.clips[:1])
     rig.pump()
     assert rig.clips[0].status == Status.FAILED and rig.clips[0].render.error == "MemoryError"
+
+
+def test_fields_of_a_panel_never_change_the_next_line(rig):
+    """The message of a field can arrive after the cursor moved. A Short once got the title of another one this way."""
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.clip_views import TODO_ROW
+
+    async def drive():
+        app = GroundStationApp(rig.config, station=rig.station)
+        async with app.run_test(size=(130, 50)) as pilot:
+            await until(pilot, lambda: rig.desk.shorts and rig.station.settled and rig.station.authorized)
+            rig.desk.render(rig.clips)
+            await until(pilot, lambda: all(clip.path for clip in rig.clips) and rig.station.settled)
+            first, second = rig.clips
+            app.focus_name = first.key
+            await until(pilot, lambda: app.query("#clip-title"))
+            app.query_one("#clip-title").value = "Edited"
+            app.focus_name = second.key
+            await until(pilot, lambda: second.heading and [w.owner for w in app.query("#clip-title")] == [second.key])
+            assert (first.title, second.title) == ("Edited", None)
+
+            app.query_one("#clip-visibility").value = "Private"
+            app.focus_name = TODO_ROW
+            await until(pilot, lambda: app.query("#todo-info"))
+            await pilot.pause()
+            assert (first.visibility, second.visibility) == ("Public", "Private")
+
+    asyncio.run(drive())
+
+
+def test_a_silent_clip_must_be_rendered_again(tmp_path):
+    from fpv_ground_station.config import Config
+    from fpv_ground_station.plans import shorts_dir
+    from fpv_ground_station.tui.desk import scan_clips
+
+    cfg = Config(flights_dir=tmp_path / "flights", output_dir=tmp_path / "output")
+    folder = shorts_dir(cfg, vertical=True)
+    folder.mkdir(parents=True)
+    track = {"file": "tone.mp3", "title": "Tone", "artist": "Artist"}
+    for name, digest, tracks in (("silent", "a", []), ("music", "b", [track])):
+        (folder / f"{name}.mp4").write_bytes(b"clip")
+        (folder / f"{name}.json").write_text(json.dumps({
+            "version": 1, "file": f"{name}.mp4", "kind": "sequence", "duration": 20, "tracks": tracks,
+            "parts": [{"flight": digest * 64, "start": 0, "end": 20}]}), encoding="utf-8")
+    assert [path.stem for path in scan_clips(cfg).rendered.values()] == ["music"]

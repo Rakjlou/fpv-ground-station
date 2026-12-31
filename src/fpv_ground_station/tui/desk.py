@@ -75,7 +75,8 @@ def scan_clips(cfg):
     for manifest in sorted(plans.shorts_dir(cfg, vertical=True).glob("*.json")):
         with suppress(FpvError):  # a clip that cannot be read can be rendered again
             clip = clip_publication.read_clip(manifest.with_suffix(".mp4"))
-            scan.rendered[clip.identity] = clip.path
+            if clip.tracks:  # a silent clip comes from a test. Render it with its music before publishing
+                scan.rendered[clip.identity] = clip.path
     return scan
 
 
@@ -347,6 +348,14 @@ class ClipDesk:
 
         s._submit("clip-preview", partial(clip_publication.publish_clip, cfg, clip.path, dry_run=True,
                                           observer=JobObserver()), finished)
+
+    def titles(self, clips):
+        """The titles of clips sent in this order. Each one takes the next number of its flight."""
+        new = [clip for clip in clips if not clip.publication]
+        expected = iter(clip_publication.expected_titles(
+            self.station.cfg, [(clip.kind, self.published_flight(clip)) for clip in new], self.scan.publications.values()))
+        names = {clip.identity: next(expected) for clip in new}
+        return [clip.title or names.get(clip.identity) or clip.publication.title for clip in clips]
 
     def release_times(self, count, hours):
         """When each clip becomes public: now, or after the releases that YouTube already holds."""

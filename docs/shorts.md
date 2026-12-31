@@ -146,6 +146,8 @@ any list of flight folders. Use `--title` to edit either title and `--privacy` t
 [`status.publishAt`](https://developers.google.com/youtube/v3/docs/videos#status.publishAt) time. A job on this computer would need it to stay on.
 The clip record keeps this time in `publish_at`.
 
+The description has the music credits and the same hashtags for every clip. They do not describe the flight: the upload is automatic.
+
 Clip publication records go in `flights/shorts/`. The command also tags each YouTube upload with its number and cut identity
 so another computer can find it. Rendering the same cuts with a new name or soundtrack keeps the same identity. The command
 keeps the MP4 and JSON and leaves the full-flight playlist alone. If an upload was interrupted and has yet to appear on the channel,

@@ -136,10 +136,6 @@ class ClipViews:
             yield row(TODO_CLIP + clip.key, "", f"{CHILD}{clip.number} {figure(cut.type)[1].capitalize()}", clip.seconds,
                       f"#{record.number}" if record.number else "", self.clip_state(clip), figure(cut.type)[2])
 
-    def flight_number(self, clip):
-        record = self.desk.flight(clip.owner)
-        return f"#{record.number}" if record and record.upload else self.flight_name(record).strip() if record else "?"
-
     def compilation_rows(self, row):
         for item in self.desk.compilations:
             yield row(item.key, "", self.fold_mark(item.key) + self.desk.compilation_label(item.plan), item.plan.length,
@@ -497,16 +493,16 @@ class ClipViews:
             return
         times = self.desk.release_times(len(clips), hours) if hours else [None] * len(clips)
         rows = []
-        for clip, at in zip(clips, times):
+        for clip, name, at in zip(clips, self.desk.titles(clips), times):
             if hours:
                 clip.visibility = "Public"
                 when = f"Public {release_label(at)}" if at else "Public now"
             else:
                 when = clip.visibility
-            name = clip.heading or (f"Flight {self.flight_number(clip)}  Short {clip.number}" if clip.kind == "sequence"
-                                    else "Compilation")
-            rows.append(f"{when:<20} {name}" + ("" if clip.path else "  (rendered first)"))
+            rows.append(f"{when:<20} {name}")
         copy = "\n".join(rows)
+        if missing := sum(not clip.path for clip in clips):
+            copy += f"\n\nThe station first renders {count_label(missing, 'missing video')}."
         if hours:
             copy += ("\n\nAll are uploaded now. YouTube keeps them private and publishes each one at its time, "
                      "even with this computer off.")
@@ -601,16 +597,23 @@ class ClipViews:
         elif clip and clip.rendering:
             self.desk.stop(clip.render)
 
-    def edit_clip(self, id, value):
+    def edit_clip(self, id, value, owner):
+        item = self.desk.find(owner)
+        clip = item.clip if isinstance(item, Compilation) else item
         if id == "clip-title":
-            clip = self.shown_clip
             if clip and value != clip.heading:
                 clip.title = value
         elif id == "hours":
             self.hours = value
-        elif id == "length" and value.isdecimal() and int(value):
-            self.clip_item.seconds = float(value)
+        elif id == "length" and isinstance(item, Compilation) and value.isdecimal() and int(value):
+            item.seconds = float(value)
 
-    def choose_visibility(self, value):
-        for clip in [self.shown_clip] if self.shown_clip else self.unsent:
-            clip.visibility = value
+    def choose_visibility(self, value, owner):
+        item = self.desk.find(owner)
+        if item:
+            clips = [item.clip if isinstance(item, Compilation) else item]
+        else:  # the panel of several shorts
+            clips = self.unsent if owner == self.subject else []
+        if clips and clips[0] and clips[0].visibility != value:  # a panel that opens also sends the value that it shows
+            for clip in clips:
+                clip.visibility = value
