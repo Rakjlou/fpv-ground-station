@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from threading import Thread
 from typing import Any
@@ -22,8 +23,9 @@ def is_hidden(path: Path) -> bool:
     return path.name.startswith(".")
 
 
-def natural_key(name: str) -> list[str | int]:
-    return [int(part) if part.isdecimal() else part.casefold() for part in re.split(r"(\d+)", name)]
+@lru_cache(maxsize=None)  # the station sorts the same names on each tick
+def natural_key(name: str) -> tuple[str | int, ...]:
+    return tuple(int(part) if part.isdecimal() else part.casefold() for part in re.split(r"(\d+)", name))
 
 
 def _resolve_binary(name: str, configured_path: Path | None) -> Path:

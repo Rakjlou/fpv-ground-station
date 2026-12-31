@@ -191,7 +191,7 @@ The render starts automatically. To prevent this, clear **Render on import** in 
 
 **Auto is off when the station opens. If you turn it on, you authorize the station to erase the originals after verification
 and to upload public videos to YouTube, until you turn it off or quit.** First, choose the account and the playlist and enable telemetry in the settings.
-Click **Auto** or press **A**. When both devices are connected, the card holds exactly one video, this video is new,
+Click **Auto** or press **A**, then confirm. When both devices are connected, the card holds exactly one video, this video is new,
 and the drone has blackbox data, Auto confirms the import. It waits for verification and erases the originals,
 even if **Erase originals** is clear. Then it synchronizes, renders and publishes that flight, and waits for the next flight.
 The other flights stay untouched.

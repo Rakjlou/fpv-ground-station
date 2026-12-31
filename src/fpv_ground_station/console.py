@@ -56,6 +56,13 @@ class JobObserver:
         pass
 
 
+class Checkpoint(JobObserver):
+    """Only stop a job: `check` raises to do it."""
+
+    def __init__(self, check: Callable[[], None]) -> None:
+        self.check = check
+
+
 class ConsoleObserver(JobObserver):
     BARS = {"DECODE LOGS": ("Decoding logs", "logs"), "FRAME TIMES": ("Frame times", ""),
             "OPTICAL FLOW": ("Optical flow", "frames"), "FRAMES": ("Rendering", "frames"),
