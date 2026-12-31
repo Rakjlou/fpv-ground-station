@@ -140,6 +140,18 @@ def test_upload_sends_metadata_and_resumable_media(video: Path, privacy: str, no
     assert media.stream().closed
 
 
+def test_clip_upload_uses_mp4_and_recovery_tags(tmp_path: Path) -> None:
+    path = tmp_path / "short.mp4"
+    path.write_bytes(b"media")
+    videos = FakeResource(FakeRequest((None, {"id": "clip"})))
+    client = YouTubeClient(FakeService(videos=videos))
+    tags = ("fpv-clip-key", "fpv-number-compilation:1")
+    assert client.upload(path, "Compilation #01", "Music", "unlisted", Config(), tags=tags) == "clip"
+    call, = videos.calls
+    assert call["media_body"].mimetype() == "video/mp4"
+    assert call["body"]["snippet"]["tags"] == list(tags)
+
+
 def test_upload_callback_stops_chunks_and_closes_media(video: Path) -> None:
     request = FakeRequest((MediaUploadProgress(1, video.stat().st_size), None), (None, {"id": "video123"}))
     videos = FakeResource(request)
@@ -342,6 +354,30 @@ def test_playlist_videos_paginates_and_reads_durations_in_groups_of_50() -> None
         {"part": "snippet", "playlistId": "PL-id", "maxResults": 50, "pageToken": token}
         for token in (None, "next")
     ]
+
+
+def test_uploaded_videos_reads_the_owned_uploads_playlist_and_its_tags() -> None:
+    channels = FakeResource(FakeRequest({"items": [{"contentDetails": {"relatedPlaylists": {"uploads": "UU-id"}}}]}))
+    items = FakeResource(
+        FakeRequest({"items": [{"contentDetails": {"videoId": "clip"}}], "nextPageToken": "next"}),
+        FakeRequest({"items": [{"contentDetails": {"videoId": "clip"}}, {"contentDetails": {"videoId": "old"}}]}),
+    )
+    videos = FakeResource(FakeRequest({"items": [
+        {"id": "clip", "snippet": {"title": "Edited", "tags": ["fpv-number-compilation:1"]},
+         "status": {"privacyStatus": "private"}},
+        {"id": "old", "snippet": {"title": "Old"}, "status": {"privacyStatus": "public"}},
+    ]}))
+    client = YouTubeClient(FakeService(channels=channels, playlist_items=items, videos=videos))
+    assert list(client.uploaded_videos()) == [
+        youtube.UploadedVideo("clip", "Edited", "private", ("fpv-number-compilation:1",)),
+        youtube.UploadedVideo("old", "Old", "public", ()),
+    ]
+    assert channels.calls == [{"part": "contentDetails", "mine": True}]
+    assert items.calls == [
+        {"part": "contentDetails", "playlistId": "UU-id", "maxResults": 50, "pageToken": token}
+        for token in (None, "next")
+    ]
+    assert videos.calls == [{"part": "snippet,status", "id": "clip,old"}]
 
 
 def test_list_my_playlists_paginates_and_preserves_optional_count() -> None:

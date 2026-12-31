@@ -340,6 +340,13 @@ def render_chapter_title(cfg: Config, k: int) -> str:
     return _format_template(cfg.chapter_template, "chapter_template", k=k)
 
 
+def render_tracklist(cfg: Config, tracks: Sequence[_Track]) -> str:
+    return "\n".join(
+        _format_template(cfg.tracklist_line, "tracklist_line", title=track.title, artist=track.artist)
+        for track in tracks
+    )
+
+
 def render_description(
     cfg: Config, n: int, tracks: Sequence[_Track], chapters: str = "", flight_seconds: float | None = None,
 ) -> str:
@@ -348,10 +355,7 @@ def render_description(
     The total flight time and the chapters replace their placeholders, or go at the end without one.
     The total is left out while it is unknown, because only the playlist gives it.
     """
-    tracklist = "\n".join(
-        _format_template(cfg.tracklist_line, "tracklist_line", title=track.title, artist=track.artist)
-        for track in tracks
-    )
+    tracklist = render_tracklist(cfg, tracks)
     blocks = {
         "flight_time": "" if flight_seconds is None else _format_template(
             cfg.flight_time_line, "flight_time_line", time=format_hours(flight_seconds)),

@@ -20,8 +20,9 @@ uv run fpv-ground-station import --no-blackbox  # import DVR videos without open
 uv run fpv-ground-station link FOLDER           # list videos and number the usable blackbox logs
 uv run fpv-ground-station link FOLDER PICT1=1-3 PICT2=4,6 PICT3=none  # link every video
 uv run fpv-ground-station archive flight_x      # move a recording that will never be published to archive/
-uv run fpv-ground-station shorts flight_x       # cut the highlights of a flight into output/shorts/
-uv run fpv-ground-station compilation "flight_2026-12-25*"  # join the best moments of several flights
+uv run fpv-ground-station shorts flight_x --vertical  # render highlights with portrait telemetry
+uv run fpv-ground-station compilation "flight_2026-12-25*" --vertical  # join selected moments in portrait
+uv run fpv-ground-station publish-clip CLIP.mp4 --dry-run  # review a Short without contacting YouTube
 uv run fpv-ground-station tracks sync           # add new files in tracks/ to tracks.yaml
 uv run fpv-ground-station auth                  # authorize YouTube access
 uv run fpv-ground-station playlists             # list YouTube playlists
@@ -119,10 +120,13 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 - `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
 - `apply_links` validates the complete mapping and checks the target folders. It writes the selected raw log bytes in flash order, renames the videos into numbered folders, then archives the full dump in `done/<folder>/`. If a step fails, it reverses the moves. It removes the original folder only when it has no visible entries left.
 
-**Shorts (`signals.py` → `highlights.py` → `shorts.py`)**, full CLI, no TUI and no upload. Read `docs/shorts.md` before changing them.
+**Shorts (`signals.py` → `highlights.py` → `shorts.py`)** render and publish through the CLI. The next development task is
+Ground Station integration. Read the [project status](docs/shorts.md#project-status) before changing them.
 - `signals.py` measures one value per frame from the logs, the points tracked by `compute_flow(tracks=...)` and the picture. `shorts.py` caches it in `output/shorts/cache/`. **Raise `SIGNALS_VERSION` with any change that can move a value.**
 - `highlights.py` is pure computation on these signals: events, interest, sequences with a score, clips and moments. It has no cache, so a change of threshold is quick to try. Its results must not depend on hash order.
 - `shorts.py` finds the flight folders, renders the clips and writes a JSON file beside each one. It reads the flight records and never writes them. `Part.flight` is the SHA-256 of the video, so it names the flight record.
+- `portrait.py` shares the full-flight OSD drawing code and follows the estimated path with a fixed-size volume. Both clip formats use the same cuts and audio filters from `render.py`. Compilations change songs at the picture cut.
+- `clip_publication.py` publishes single clips explicitly. It stores their numbers and upload IDs in `flights/shorts/`. It leaves the full-flight records and playlist in place.
 
 **YouTube (`youtube.py`)** uses the OAuth desktop flow with `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. `authorization` checks saved credentials and can refresh them without opening the browser. The explicit OAuth flow runs through `get_credentials`. Upload progress reports bytes sent and total bytes. The pipeline saves the returned video ID before forwarding the completion update. Tests mock the API.
 
@@ -150,6 +154,6 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 ## Safety rules (from the owner)
 
 - Never erase the drone's flash or anything on an SD card without explicit approval, and only after a verified copy. `import --keep` erases nothing.
-- Never run a real upload (`run`) unless asked; use `render` to test. When testing, pass `--flights` pointing to a throwaway folder to protect the real `flights/`.
+- Run a real upload only when the owner asks for one. Use `render` for full-flight tests and `publish-clip --dry-run` for an offline clip review. Use a throwaway `--flights` directory for tests that write records.
 - Commit and push only with the owner's approval.
 - Betaflight Configurator must be closed, or the serial port is busy. During a flash erase the drone stops responding for 5–10 s, which is normal.

@@ -4,7 +4,9 @@ import math
 import os
 import subprocess
 import threading
+from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -31,7 +33,16 @@ class RenderError(FpvError):
     """Rendering or verification of the rendered file failed."""
 
 
-class FrameSource(Protocol):
+class RawFrames(Protocol):
+    """Frames sent to FFmpeg on standard input."""
+
+    n_frames: int
+    fps: int
+
+    def render(self, k: int) -> bytes: ...
+
+
+class FrameSource(RawFrames, Protocol):
     """Raw overlay frames and canvas geometry (see overlay.OverlayRenderer).
 
     Without ambient, each frame is opaque RGB covering the whole canvas. With ambient, each frame is the two
@@ -39,42 +50,63 @@ class FrameSource(Protocol):
     dark, blurred, black-and-white mirror of the video edges.
     """
 
-    n_frames: int
-    fps: int
     size: tuple[int, int]        # full canvas
     video_box: tuple[int, int, int]  # x position, width, and height of the video on the canvas
     ambient: bool
     message_box: tuple[int, int, int, int] | None  # x, y, width and height of the text over the video, ambient only
     timeline: "Timeline | None"
 
-    def render(self, k: int) -> bytes: ...
 
-
-def build_filtergraph(n_tracks: int, duration: float, crossfade: float, fade_out: float) -> str:
+def build_filtergraph(n_tracks: int, duration: float, crossfade: float, fade_out: float, *,
+                      first_input: int = 1, prefix: str = "", fade_in: float = 0) -> str:
     if n_tracks < 1:
         raise RenderError("Rendering requires at least one track.")
 
-    audio_labels = [f"[a{i}]" for i in range(1, n_tracks + 1)]
+    audio_labels = [f"[{prefix}a{i}]" for i in range(1, n_tracks + 1)]
     filters = [
         f"[{i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo{label}"
-        for i, label in enumerate(audio_labels, start=1)
+        for i, label in enumerate(audio_labels, start=first_input)
     ]
     current = audio_labels[0]
     if n_tracks > 1 and crossfade == 0:
-        current = "[joined]"
+        current = f"[{prefix}joined]"
         filters.append(f"{''.join(audio_labels)}concat=n={n_tracks}:v=0:a=1{current}")
     elif n_tracks > 1:
         for i, label in enumerate(audio_labels[1:], start=1):
-            output = f"[x{i}]"
+            output = f"[{prefix}x{i}]"
             filters.append(f"{current}{label}acrossfade=d={crossfade:.6f}:c1=tri:c2=tri{output}")
             current = output
 
     final_filter = f"{current}atrim=duration={duration:.6f}"
+    if fade_in > 0:
+        final_filter += f",afade=t=in:d={min(fade_in, duration / 2):.6f}"
     fade = min(fade_out, duration / 2)
     if fade > 0:
         final_filter += f",afade=t=out:st={duration - fade:.6f}:d={fade:.6f}"
-    filters.append(f"{final_filter}[aout]")
+    filters.append(f"{final_filter}[{prefix}aout]")
     return ";".join(filters)
+
+
+@dataclass(frozen=True)
+class FrameCut:
+    video: Path
+    start: int
+    end: int
+
+
+def cut_pictures(ffmpeg: Path, cuts: Sequence[FrameCut], width: int, height: int, fps: int) -> tuple[list[str], list[str]]:
+    """Make one CFR video from cuts on the source frame grid. Leave it on the joined label."""
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-y"]
+    chains = []
+    for i, cut in enumerate(cuts):
+        # Sync measures time from the first decoded image. Fill missing DVR frames on that grid before trimming.
+        command += ["-i", str(cut.video)]
+        chains.append(
+            f"[{i}:v:0]setpts=PTS-STARTPTS,fps={fps}:start_time=0,trim=start_frame={cut.start}:end_frame={cut.end},"
+            f"setpts=PTS-STARTPTS,scale={width}:{height},setsar=1,format=yuv420p[v{i}]")
+    joined = "".join(f"[v{i}]" for i in range(len(cuts)))
+    chains.append(f"{joined}concat=n={len(cuts)}:v=1:a=0,fps={fps}[joined]")
+    return command, chains
 
 
 def build_command(
@@ -197,6 +229,38 @@ def _output_streams(ffprobe: Path, output: Path, codec: str, duration: float) ->
     return video[0]
 
 
+SOUNDTRACK_CUT_FADE_S = 0.08  # Fade within each excerpt to avoid clicks at soundtrack changes.
+
+
+def add_soundtrack(
+    ffmpeg: Path, ffprobe: Path, video: Path, pieces: list[tuple[list[Track], float]], cfg: Config,
+    output: Path, observer: JobObserver,
+) -> None:
+    """Apply the usual soundtrack filters to each clip or excerpt, then copy the finished picture stream."""
+    inputs = []
+    graphs = []
+    labels = []
+    first = 1  # Input 0 is the completed video.
+    for i, (tracks, duration) in enumerate(pieces):
+        inputs.extend(arg for track in tracks for arg in ("-i", str(track.path(cfg))))
+        prefix = f"p{i}" if len(pieces) > 1 else ""
+        fade_in = SOUNDTRACK_CUT_FADE_S if i else 0
+        fade_out = cfg.fade_out_seconds if i == len(pieces) - 1 else SOUNDTRACK_CUT_FADE_S
+        graphs.append(build_filtergraph(len(tracks), duration, cfg.crossfade_seconds, fade_out,
+                                        first_input=first, prefix=prefix, fade_in=fade_in))
+        labels.append(f"[{prefix}aout]")
+        first += len(tracks)
+    if len(pieces) > 1:
+        graphs.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[aout]")
+    duration = sum(seconds for _, seconds in pieces)
+    command = [str(ffmpeg), "-nostdin", "-v", "error", "-y", "-i", str(video), *inputs,
+               "-filter_complex", ";".join(graphs), "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac",
+               "-b:a", cfg.audio_bitrate, "-movflags", "+faststart", "-f", "mp4", str(output)]
+    run_ffmpeg(command, duration, observer)
+    observer.check()
+    _output_streams(ffprobe, output, "h264", duration)
+
+
 def _validate_overlay_output(ffprobe: Path, output: Path, duration: float, frames: FrameSource) -> None:
     video = _output_streams(ffprobe, output, "h264", duration)
     if (video.get("width"), video.get("height")) != frames.size:
@@ -219,7 +283,7 @@ def _validate_output(
         )
 
 
-def _run_with_frames(command: list[str], source: Path, frames: FrameSource, observer: JobObserver) -> None:
+def _run_with_frames(command: list[str], source: Path, frames: RawFrames, observer: JobObserver) -> None:
     ffmpeg = Path(command[0])
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     stderr_chunks: list[bytes] = []

@@ -131,14 +131,26 @@ def main(argv: list[str] | None = None) -> int:
                              help="Target length. The result is often a little longer (default: %(default)s).")
     compilation.add_argument("--name", metavar="NAME", help="Name of the output file, without extension.")
     for command in (shorts, compilation):
+        command.add_argument("--vertical", action="store_true", help="Render a 9:16 video with flight telemetry.")
         command.add_argument("--min-score", type=_positive, default=3.0, metavar="SCORE",
                              help="Score that a sequence needs (default: %(default)s).")
         command.add_argument("--flights", type=Path, metavar="DIR")
 
+    clip = commands.add_parser("publish-clip", help="Publish one finished short or compilation to YouTube.")
+    clip.add_argument("video", type=Path, metavar="MP4")
+    clip.add_argument("--dry-run", action="store_true", help="Show the proposed title and credits without connecting.")
+    naming = clip.add_mutually_exclusive_group()
+    naming.add_argument("--title", help="Use this YouTube title.")
+    naming.add_argument("--theme", help="Append a theme to the default compilation title.")
+    clip.add_argument("--privacy", choices=("unlisted", "private", "public"), default="unlisted",
+                      help="Visibility of a new upload (default: %(default)s).")
+    clip.add_argument("--retry", action="store_true", help="Retry an uncertain upload after checking YouTube Studio.")
+    clip.add_argument("--flights", type=Path, metavar="DIR")
+
     auth = commands.add_parser("auth", help="Authorize access to YouTube.")
     playlists = commands.add_parser("playlists", help="List YouTube playlists.")
     tui = commands.add_parser("tui", help="Open the interactive ground station.")
-    for command in (run, render, publish, importer, link, archive, shorts, compilation, sync, auth, playlists, tui):
+    for command in (run, render, publish, importer, link, archive, shorts, compilation, clip, sync, auth, playlists, tui):
         command.add_argument("--config", type=Path, default=Path("config.yaml"), metavar="FILE")
 
     try:
@@ -185,14 +197,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "shorts":
             from .shorts import make_shorts, shorts_dir
 
-            outputs = make_shorts(cfg, args.flight, min_score=args.min_score, crashes=args.crashes, observer=ConsoleObserver())
-            print(f"Wrote {len(outputs)} short(s) to {shorts_dir(cfg)}")
+            outputs = make_shorts(cfg, args.flight, min_score=args.min_score, crashes=args.crashes, vertical=args.vertical,
+                                  observer=ConsoleObserver())
+            print(f"Wrote {len(outputs)} short(s) to {shorts_dir(cfg, vertical=args.vertical)}")
             return 0
         if args.command == "compilation":
             from .shorts import make_compilation
 
             print(f"Wrote {make_compilation(cfg, args.names, length=args.length, min_score=args.min_score, name=args.name,
-                                            observer=ConsoleObserver())}")
+                                            vertical=args.vertical, observer=ConsoleObserver())}")
+            return 0
+        if args.command == "publish-clip":
+            from .clip_publication import publish_clip
+
+            result = publish_clip(cfg, args.video, title=args.title, theme=args.theme, privacy=args.privacy,
+                                  dry_run=args.dry_run, retry=args.retry, client_factory=connect, observer=ConsoleObserver())
+            if result.url:
+                print(result.url)
             return 0
         if args.command == "auth":
             print(f"Connected to channel: {connect(cfg).channel_title()}")

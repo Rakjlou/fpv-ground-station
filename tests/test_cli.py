@@ -12,7 +12,8 @@ from fpv_ground_station.importer import ImportResult
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--help"]) == 0
-    assert "{run,render,publish,tracks,import,link,archive,shorts,compilation,auth,playlists,tui}" in capsys.readouterr().out
+    assert ("{run,render,publish,tracks,import,link,archive,shorts,compilation,publish-clip,auth,playlists,tui}"
+            in capsys.readouterr().out)
 
 
 def test_import_accepts_no_blackbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

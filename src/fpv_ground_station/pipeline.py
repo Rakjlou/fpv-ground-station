@@ -482,34 +482,20 @@ def publish_source(
         rendered = render_path(cfg, item.output_name)
         preview = preview_with_thumbnail(cfg, item, saved, client.playlist_videos(_playlist_id(cfg)), state,
                                          edited=preview, label=label, observer=observer)
-        observer.check()
-        observer.stage("UPLOAD")
-        completed = None
+        def save_upload(youtube_id: str) -> Upload:
+            result = Upload(
+                index=preview.index,
+                title=preview.title,
+                youtube_id=youtube_id,
+                playlist_item_id=None,
+                tracks=[track.file for track in saved.tracks],
+                uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                privacy=privacy,
+            )
+            state.update(digest, source=item.relative, upload=result)
+            return result
 
-        def upload_progress(done: int, total: int) -> None:
-            nonlocal completed
-            # The final update comes after YouTube has accepted the video. Save its ID before
-            # running another callback so cancellation cannot cause a second upload on resume.
-            if done >= total:
-                completed = (done, total)
-            else:
-                observer.check()
-                observer.progress(done, total)
-
-        youtube_id = client.upload(rendered, preview.title, preview.description, privacy, cfg,
-                                   progress=upload_progress)
-        upload = Upload(
-            index=preview.index,
-            title=preview.title,
-            youtube_id=youtube_id,
-            playlist_item_id=None,
-            tracks=[track.file for track in saved.tracks],
-            uploaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-            privacy=privacy,
-        )
-        state.update(digest, source=item.relative, upload=upload)
-        if completed is not None:
-            observer.progress(*completed)
+        upload = youtube.upload_and_record(client, cfg, rendered, preview.title, preview.description, privacy, save_upload, observer)
 
     observer.check()
     if upload.pending == "thumbnail":

@@ -5,7 +5,7 @@ from itertools import pairwise
 import pytest
 
 from fpv_ground_station.errors import FpvError
-from fpv_ground_station.soundtrack import pick, pick_loop, pick_random, useful_duration
+from fpv_ground_station.soundtrack import pick, pick_excerpt, pick_loop, pick_random, useful_duration
 from fpv_ground_station.tracks import Track
 
 
@@ -53,6 +53,16 @@ def test_random_can_repeat_a_single_track(tracks: list[Track]) -> None:
 
     assert selected == tracks[:1] * 3
     assert useful_duration(selected, 5) == 35
+
+
+def test_excerpt_uses_one_song_and_prefers_a_change_at_the_next_cut(tracks: list[Track]) -> None:
+    rng = random.Random(1)
+    first = pick_excerpt(tracks, 18, 5, rng, None)
+    assert first == [tracks[2]]
+    second = pick_excerpt(tracks, 30, 5, rng, first[0].file)
+    assert second[0].file != first[0].file
+    assert second == [second[0]] * len(second)
+    assert useful_duration(second, 5) >= 31
 
 
 def test_loop_keeps_cursor_across_three_calls(tracks: list[Track]) -> None:

@@ -239,11 +239,9 @@ def _upscale(image: Image.Image) -> np.ndarray:
     return np.asarray(image).repeat(SCALE, axis=0).repeat(SCALE, axis=1)
 
 
-def _draw_sticks(osd: OsdLayer, renderer: OverlayRenderer, i: int):
-    cx = PANEL // 2
-    osd.text(cx, STICKS_TITLE_Y, "STICKS")
+def _draw_sticks(osd: OsdLayer, renderer: OverlayRenderer, i: int, centers):
     trails, current = renderer.stick_history(i)
-    for cy, label, trail, (px, py) in zip(STICKS_Y, ("THR YAW", "PIT ROL"), trails, current):
+    for (cx, cy), label, trail, (px, py) in zip(centers, ("THR YAW", "PIT ROL"), trails, current):
         for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
             x, y = cx + sx * STICK_R, cy + sy * STICK_R
             osd.line([(x - sx * STICK_BRACKET_PX, y), (x, y), (x, y - sy * STICK_BRACKET_PX)])
@@ -362,8 +360,19 @@ def _project_view(vertices, rotation, cx, cy, *, rear):
     return np.stack((cx + horizontal * scale, cy - up * scale), axis=-1), depth
 
 
-def draw_view(osd: OsdLayer, cx, cy, angle, *, rear, colors: dict[str, tuple] | None = None):
+def draw_wireframe(osd: OsdLayer, points, depth, colors: dict[str, tuple] | None = None):
+    """Draw the drone from projected edge endpoints and camera depths in model units."""
     colors = colors or {}
+    mid = depth.mean(1)
+    for edge in np.argsort(-mid):
+        part = WIRE_PARTS[edge]
+        if part in colors:
+            osd.line(points[edge], colors[part])
+        elif part != "antenna":
+            osd.line(points[edge], GREY if mid[edge] > FAR_DEPTH else WHITE)
+
+
+def draw_view(osd: OsdLayer, cx, cy, angle, *, rear, colors: dict[str, tuple] | None = None):
     c, s = math.cos(angle), math.sin(angle)
     if rear:
         rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
@@ -376,13 +385,7 @@ def draw_view(osd: OsdLayer, cx, cy, angle, *, rear, colors: dict[str, tuple] | 
     for k in range(HORIZON_DASHES):
         xx = start + k * HORIZON_STEP_PX
         osd.line([(xx, cy), (xx + HORIZON_DASH_PX, cy)], GREY)
-    mid = depth.mean(1)
-    for edge in np.argsort(-mid):
-        part = WIRE_PARTS[edge]
-        if part in colors:
-            osd.line(points[edge], colors[part])
-        elif part != "antenna":
-            osd.line(points[edge], GREY if mid[edge] > FAR_DEPTH else WHITE)
+    draw_wireframe(osd, points, depth, colors)
 
     (px, py), _ = _project_view(REC_POINT, rotation, cx, cy, rear=rear)
     osd.rec_light(px, py)
@@ -612,14 +615,30 @@ def _message(text: str, typed: int, k: int) -> np.ndarray:
         left = (width * SCALE - osd.text_width(line)) / 2
         osd.text(left, (top + n * MESSAGE_LINE_PX) * SCALE, line[:max(0, typed)], "left")
         typed -= len(line)
-    pixels = np.asarray(osd.outlined(outline_ghosts=True)).repeat(MESSAGE_SCALE, axis=0).repeat(MESSAGE_SCALE, axis=1)
+    return _transparent_osd(osd, MESSAGE_SCALE, k)
+
+
+def _transparent_osd(osd: OsdLayer, scale: int, k: int) -> np.ndarray:
+    """Keep the analog effects inside the strokes so the picture behind the OSD stays clear."""
+    pixels = np.asarray(osd.outlined(outline_ghosts=True)).repeat(scale, axis=0).repeat(scale, axis=1)
     rng = np.random.default_rng(k)
-    rows, shifts = _jitter(rng, MESSAGE_BOX[3])
+    rows, shifts = _jitter(rng, len(pixels))
     rgb = _image_damage(pixels[..., :3], rng, rows, shifts, SCANLINE_GAIN)
     alpha = _smear(pixels[..., 3:])
     _slip(alpha, rows, shifts)
     # Premultiplying also removes the noise from the picture around the text.
     return np.concatenate((rgb * (alpha / 255), alpha), axis=2)
+
+
+STICK_STRIP = (576, 224)  # Width and height before scaling to the portrait video's width.
+
+
+def render_stick_strip(renderer: OverlayRenderer, frame: int) -> bytes:
+    """Draw both sticks side by side, with the trail from the source flight even at a cut."""
+    width, height = STICK_STRIP
+    osd = OsdLayer((width // SCALE, height // SCALE))
+    _draw_sticks(osd, renderer, frame + TRAIL, ((160, 100), (width - 160, 100)))
+    return _transparent_osd(osd, SCALE, frame).astype(np.uint8).tobytes()
 
 
 def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
@@ -631,7 +650,8 @@ def render_panels(renderer: OverlayRenderer, i: int, buf: np.ndarray) -> bytes:
     seconds = k / renderer.fps
     colors = {part: DAMAGE_COLORS[level] for part, level in levels_at(renderer.crashes, seconds).items()}
     osd = OsdLayer()
-    _draw_sticks(osd, renderer, i)
+    osd.text(PANEL // 2, STICKS_TITLE_Y, "STICKS")
+    _draw_sticks(osd, renderer, i, [(PANEL // 2, y) for y in STICKS_Y])
     _draw_graphs(osd, renderer, i)
     cx = W - PANEL // 2
     _draw_attitude(osd, renderer, i, cx, colors)

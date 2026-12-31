@@ -419,6 +419,21 @@ def test_osd_overlay_is_deterministic_and_sized(scenario) -> None:
     assert np.all(_osd_panels(renderer, 900)[..., 3] >= 1)
 
 
+def test_portrait_sticks_follow_the_source_frame(scenario) -> None:
+    flights, _ = scenario
+    renderer = OverlayRenderer(flights, ClockModel(drift=0.0, offset=10.0), duration=60.0, style="osd")
+    frame = 900
+    renderer.data["sticks"][frame + TRAIL] = (-1, 1, 1, -1)
+    strip = overlay_osd.render_stick_strip(renderer, frame)
+    width, height = overlay_osd.STICK_STRIP
+    alpha = np.frombuffer(strip, dtype=np.uint8).reshape(height, width, 4)[..., 3]
+    # Full throttle and left yaw put the left cursor at the top left. The right stick is opposite.
+    assert alpha[29, 89] == 255 and alpha[171, width - 89] == 255
+    assert alpha[171, 89] == 0 and alpha[29, width - 89] == 0
+    assert overlay_osd.render_stick_strip(renderer, frame - 1) != strip
+    assert overlay_osd.render_stick_strip(renderer, frame) == strip
+
+
 def test_osd_rec_light_is_red_on_the_attitude_views_only(scenario, monkeypatch: pytest.MonkeyPatch) -> None:
     flights, _ = scenario
     renderer = OverlayRenderer(flights, ClockModel(drift=0.0, offset=10.0), duration=60.0, style="osd")

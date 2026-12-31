@@ -1,7 +1,27 @@
 # How the tool finds highlights
 
 This page explains the method behind `shorts` and `compilation`, the decisions of the pilot, and what is left to do.
-The method is deterministic: the same flight and the same settings always give the same result.
+The same flight and settings always give the same highlight selection. Each render draws a new soundtrack.
+
+## Project status
+
+| Area | Status |
+| --- | --- |
+| Highlight selection | `shorts` renders sequences from one flight. `compilation` joins moments from any ordered list of flight folders. |
+| Portrait rendering | The pilot approved the grayscale margins with fixed scanlines, the sticks, and the small OSD drone with a trail of fading, pulsing squares. The fixed-size 3D volume follows the drone when it leaves a smaller central zone. World-fixed dots show the movement, including during long dives. |
+| Music | Reuse the full-flight catalog, random selection and audio filters. A compilation uses one song per moment, with a short fade at each picture cut. |
+| Clip publication | `publish-clip` validates the file, prepares the title and credits, and keeps separate numbering and upload records. The offline preview and simulated uploads are verified. A live Shorts upload is still pending. |
+| Ground Station | The CLI is the current entry point. Flight selection, clip rendering, review and publication still need controls in the Ground Station. |
+
+The local reference render is `output/shorts/vertical/compilation_2026-12-25_musique.mp4`. It lasts 1 min 35 s and has the
+eight approved cuts, the refined dive and glide motion, and the soundtrack. The MP4 and its JSON file are local test artifacts.
+
+```sh
+uv run fpv-ground-station publish-clip output/shorts/vertical/compilation_2026-12-25_musique.mp4 --dry-run
+```
+
+With an empty clip publication history, the offline preview proposes `Air75II - Compilation #01` and lists the music credits.
+A theme appears only when supplied with `--theme`. The real upload checks the number against the channel.
 
 ## Method
 
@@ -45,11 +65,18 @@ The score combines the best 8 seconds with the amount of action. It uses one sca
 
 A moment is an action with its run-up and its exit. `pick_moments` takes the best ones. Each type or flight that is already in the video lowers the score of the next moment of the same type or flight.
 
+## Soundtrack
+
+The shorts use the validated track catalog and audio filters from the full flights. Each short gets a random soundtrack.
+Each moment in a compilation gets one random song. If a song is too short, it can loop within that moment. Two moments
+in a row use different songs whenever the catalog permits it. The audio changes at the picture cut, with short fades to
+avoid clicks. The final fade uses `fade_out_seconds`. Each JSON file lists the tracks and each compilation part names its song.
+
 ## Decisions of the pilot
 
 These come from reviews of real clips. Do not change them without a new review.
 
-- The aim is short videos, not isolated flashes. The length comes from the action. There is no limit.
+- The cuts keep the whole action. Rendering has no maximum duration. Publication applies the YouTube Shorts duration limit.
 - Extract only the best. A flight without a highlight is a correct result. The default score is 3.
 - Leave crashes out by default, but keep the option to show them.
 - Let the cuts breathe. After a dive, show how the drone gets stable again. If a good action follows within 4 s, do not cut.
@@ -58,6 +85,20 @@ These come from reviews of real clips. Do not change them without a new review.
 - Smooth flight alone counts only if it is long or has many turns.
 - Detect only a few more narrow gaps, not many.
 - Keep both formats: whole sequences and compilations.
+- In portrait, keep the full 4:3 picture on a blurred background. Put the two sticks side by side below it. Above it, draw the OSD drone inside a fixed-size volume that follows long moves. Dots fixed in space show the movement of the volume. The drone leaves a trail of small squares.
+
+## Portrait rendering
+
+Add `--vertical` to `shorts` or `compilation`. The output is 720 × 1280 at 30 fps and has its own video and JSON file in
+`output/shorts/vertical/`. Both margins use the dark, blurred grayscale backdrop from the full flights, with fixed scanlines.
+Both clip formats use the same source frame grid for the pictures, telemetry and music changes.
+
+The upper view draws the logged attitude on an estimated path. Velocity comes from acceleration and a speed hint from rotor-plane
+drag, which helps the view follow glides and sustained dives. The view uses one scale on all three axes and starts a new
+reference at each cut. The volume follows when the drone leaves its central zone. The points and trail keep their positions
+in space as the volume moves. The path has no GPS reference and can drift.
+With a missing clock or an interval without samples, the view leaves the missing telemetry blank.
+Verified clocks come from the flight record or the shorts cache. New clocks are stored in the shorts cache.
 
 ## Link to the full flight
 
@@ -75,12 +116,30 @@ The data keeps the link. In the JSON file of a clip, each part has:
 A flight that another computer published has no record here. Copy its file from the `flights/` folder of that computer to find the ID.
 Read the visibility from YouTube when you need it: `upload.privacy` is empty in older records and does not follow later changes.
 
+## Publishing
+
+`publish-clip MP4` checks the picture's display aspect ratio and the file's actual duration. It requires a square or vertical
+video at most three minutes long under the [YouTube Shorts format rules](https://support.google.com/youtube/answer/15424877).
+It takes the music credits from the clip manifest. Add `--dry-run` to review the title and credits offline. The number in
+that preview can change when the command checks the channel.
+
+Highlights use `Air75II - Flight #97 - Highlight #01` and count separately for each published full flight. A highlight needs
+the full flight's local record. Compilations use `Air75II - Compilation #01`, with an optional `--theme`. A compilation can use
+any list of flight folders. Use `--title` to edit either title and `--privacy` to override unlisted visibility.
+
+Clip publication records go in `flights/shorts/`. The command also tags each YouTube upload with its number and cut identity
+so another computer can find it. Rendering the same cuts with a new name or soundtrack keeps the same identity. The command
+keeps the MP4 and JSON and leaves the full-flight playlist alone. If an upload was interrupted and has yet to appear on the channel,
+check YouTube Studio before allowing another send with `--retry`.
+
 ## How it was checked
 
 - The modules give the same signals, events and sequences as the reviewed study scripts on all 55 flights with logs.
 - Three flights measured from the start, with a new synchronization, gave the same signals as the cache.
 - `compilation "flight_2026-12-25*"` gives the 8 cuts that the pilot approved.
 - With a score of 3, 31 sequences in 19 of the 55 flights qualify.
+- The portrait reference render preserves the eight cuts. The H.264 picture stream matched the approved silent render after adding the soundtrack.
+- Offline publication previews used that compilation and a highlight from Flight #99. Simulated YouTube tests cover independent counters, title edits, rejected uploads, and recovery after a lost upload response. No real clip was sent.
 
 To compare a change, keep the JSON files of a run, change the code, run again and compare the `parts`. Then look at the clips: numbers alone hid most errors.
 
@@ -100,7 +159,5 @@ The study scripts are in `output/shorts/study/` on the computer of the owner. Th
 
 ## Next steps
 
-1. **Vertical format.** YouTube makes a Short only from a square or vertical video of 3 minutes or less ([help page](https://support.google.com/youtube/answer/15424877)). The clips are 4:3. The pilot must choose between a crop and the full picture with a frame around it. Show both on the same clip.
-2. **Music.** The clips are silent. `soundtrack.py` and `tracks.yaml` already select the music of the full videos.
-3. **Upload.** Nothing uploads a clip. An upload must not use a flight number or count in the total flight time.
-4. **Ground station.** The commands accept a `JobObserver`, like the other jobs.
+1. **Ground Station.** Let the pilot select and order flight folders, render a highlight or compilation, review the clip and its editable title, and publish it. Reuse the CLI backends and their `JobObserver` callbacks for progress and cancellation.
+2. **Live verification.** When approved by the owner, upload one clip as unlisted and check its title, music credits, Shorts classification and saved upload record. Keep the offline preview and API simulations as the routine tests.

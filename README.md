@@ -274,6 +274,7 @@ uv run fpv-ground-station publish --unlisted
 | `run` | Render as needed and publish as public. |
 | `shorts FLIGHT` | Cut the highlights of a flight into short videos. |
 | `compilation FLIGHT ...` | Join the best moments of several flights into one short video. |
+| `publish-clip MP4` | Upload one finished vertical or square clip. |
 | `tracks sync` | Add the new files in `tracks/` to `tracks.yaml`. |
 | `auth` | Authorize the access to YouTube. |
 | `playlists` | List the YouTube playlists and their IDs. |
@@ -282,7 +283,7 @@ uv run fpv-ground-station publish --unlisted
 Options:
 
 - `--config FILE` selects a configuration file. The default is `config.yaml`.
-- `--flights DIR` (on `render`, `publish`, `run`, `archive`, `shorts` and `compilation`) selects a different folder for the flight records. Use it for tests.
+- `--flights DIR` (on `render`, `publish`, `run`, `archive`, `shorts`, `compilation` and `publish-clip`) selects a different folder for the flight records. Use it for tests.
 - `--force` (on `render`) synchronizes and renders the sources again and selects the soundtrack again.
 - `--unlisted` (on `publish` and `run`) uploads videos as unlisted. The default is public.
 - `--no-trim` keeps idle phases in flight folders. Use it on `publish` if you used it on `render`.
@@ -397,26 +398,41 @@ The `render` command does not read the playlist, so it does not show this line.
 ## Shorts
 
 The tool can find the best moments of a flight and cut them into short videos. The flight must be a flight folder with blackbox logs.
-Give the name of the folder. The tool looks in `videos/`, `done/` and `archive/`. It does not change the flights and it uploads nothing.
+Give the name of the folder. The tool looks in `videos/`, `done/` and `archive/`. Rendering clips leaves the original flights in place.
 
 ```sh
 uv run fpv-ground-station shorts flight_2026-12-25_162038_1
 uv run fpv-ground-station compilation "flight_2026-12-25*"
+uv run fpv-ground-station compilation "flight_2026-12-25*" --vertical
 ```
 
 - `shorts` makes one video for each *sequence*: a part of the flight without cuts, from the start of the action to its end. A flight can have no sequence that is good enough.
 - `compilation` makes one video with the best moments of several flights, in the order of the flights.
+  Supply a list of flight folders in any order to group them by date, location or another theme.
 
-The videos go to `output/shorts/`. They have no sound and keep the 4:3 picture. The first run on a flight takes some minutes. The tool keeps the measurements in `output/shorts/cache/`, so the next runs are fast.
+The videos use random music from `tracks.yaml`. Each moment in a compilation gets its own song. The music changes at the picture cut. By default the videos keep the 4:3 picture and go to `output/shorts/`. The first run on a flight takes some minutes. The tool keeps measurements and verified clocks in `output/shorts/cache/`.
 
 | Option | Action |
 | --- | --- |
 | `--min-score SCORE` | Set the score that a sequence needs. The default is 3. A higher score gives fewer videos. |
+| `--vertical` | Render a 9:16 video with the complete 4:3 picture, a 3D flight view above it, and the sticks below it. The files go to `output/shorts/vertical/`. |
 | `--crashes` (on `shorts`) | Show the crash that ends a sequence. By default, the video stops before the crash. |
 | `--length SECONDS` (on `compilation`) | Set the target length. The default is 75. The result is often a little longer, because the tool does not cut an action. |
 | `--name NAME` (on `compilation`) | Set the name of the video. |
 
-Each video has a JSON file with the same name. It gives the source flight, the position in the source video, and the events that the tool found. `flight` is the name of the record in `flights/`. `youtube_id` is the full flight on YouTube, if this computer has the record of its upload.
+Each video has a JSON file with the same name. It lists the songs and gives the source flight, the position in the source video, and the events that the tool found. `flight` is the name of the record in `flights/`. `youtube_id` is the full flight on YouTube, if this computer has the record of its upload.
+
+Use `publish-clip` with the MP4 and leave its JSON file next to it. Review the title and music credits with `--dry-run` before uploading.
+
+```sh
+uv run fpv-ground-station publish-clip output/shorts/vertical/city.mp4 --theme "City Session" --dry-run
+uv run fpv-ground-station publish-clip output/shorts/vertical/city.mp4 --theme "City Session"
+```
+
+By default, the clip is unlisted. Use `--privacy private` or `--privacy public` to change this. Use `--title` for a custom title.
+The default titles are `Air75II - Flight #97 - Highlight #01` for one flight and `Air75II - Compilation #01` for a compilation.
+The first needs the published flight's local record. Clips do not enter the full-flight playlist or change its numbering or total flight time.
+
 See [how the tool finds highlights](docs/shorts.md) for the method and its limits.
 
 ## Thumbnails
