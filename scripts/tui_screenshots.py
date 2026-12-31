@@ -356,9 +356,10 @@ async def main(folder):
             focus = app.unfolded = station.show_clips(compilation=name == "compilation")
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause(.2)
-            if name not in ("import", "import-running", "link"):
-                app.fold_import()
-            app.focus_name = focus or app.todo[-1 if name == "failed" else 0].name
+            if name in ("import", "import-running"):
+                app.open_import()
+            else:
+                app.focus_name = focus or app.todo[-1 if name == "failed" else 0].name
             if name == "publish":
                 app.open_review()
             for _ in range(3):

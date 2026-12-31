@@ -630,8 +630,19 @@ async def until(pilot, condition):
 
 
 async def until_importable(pilot, app, s):
-    await until(pilot, lambda: s.can_import and s.plan.flash_size and not app.query_one("#import-now").disabled)
-    app.go_guard = 0  # the section opened by itself a moment ago
+    """The panel of the import opened by itself, with the focus on its button."""
+    await until(pilot, lambda: s.can_import and s.plan.flash_size and app.mode == "import"
+                and app.focused is app.query_one("#go"))
+    app.go_guard = 0
+
+
+async def show_flight(pilot, app, record):
+    """Leave the import, which opens for the devices of the rig."""
+    await until(pilot, lambda: app.mode == "import" and app.connected)
+    app.focus_name = record.name
+    app.focus_list()
+    await until(pilot, lambda: app.record is record and app.body_key and app.body_key[0] == "flight")
+    await pilot.press("right")
 
 
 def listed(app):
@@ -653,15 +664,14 @@ def test_pilot_happy_path_and_one_action_publish(rig, monkeypatch, size):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
-            assert app.import_open  # it opened when the devices arrived
             app.go_guard = rig.time + .1
             await pilot.press("i")  # too soon to be meant as an import
-            assert app.import_open and not s.importing
+            assert app.mode == "import" and not s.importing
             app.go_guard = 0
-            await pilot.press("i")
-            assert not app.import_open
+            await pilot.press("enter")
             await until(pilot, lambda: app.query_one_optional("#title") is not None)
             assert app.record.image.size == (16, 9) and app.record.status == "Rendered"
+            rig.time += 1
             await pilot.press("g")
             await until(pilot, lambda: app.painted.get("review-0"))
             assert "PUBLISH 1 VIDEO TO TEST FLIGHTS" in app.painted["review-title"].upper()
@@ -704,7 +714,7 @@ def test_pilot_link_power_cycle_and_confirm_unlinked_clip(rig, monkeypatch, size
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
             await until_importable(pilot, app, s)
-            await pilot.click("#import-now")
+            await pilot.click("#go")
             await until(pilot, lambda: app.linking and (table := app.query_one_optional("#logs")) and table.region)
             await pilot.click("#logs", offset=(3, 1))
             await pilot.press("x", "u")
@@ -731,7 +741,7 @@ def test_pilot_describe_a_crash_and_render_again(rig, monkeypatch, size):
 
     monkeypatch.setattr("fpv_ground_station.tui.app.monotonic", lambda: rig.time)
     monkeypatch.setattr(pipeline, "flight_shocks", lambda *_: [Shock(12.5, 6.0), Shock(40.25, 14.0)])
-    rig.ports, rig.card = [], None  # nothing opens the import section
+    rig.ports, rig.card = [], None  # nothing opens the import
     folder = rig.cfg.videos_dir / "flight"
     folder.mkdir()
     (folder / "PICT1.AVI").write_bytes(b"video")
@@ -836,6 +846,7 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
         rig.pump()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=size) as pilot:
+            await show_flight(pilot, app, s.recordings[0])
             app.begin_render([s.recordings[0]])
             await until(pilot, lambda: entered.is_set() and len(app.query(SyncScope)) == 1
                         and len(s.recordings[0].trace.later) == 3)
@@ -848,12 +859,15 @@ def test_pilot_scope_follows_the_render_and_replays(rig, monkeypatch, size):
             assert s.recordings[0].status == "Rendering" and s.recordings[0].render.step.name == "FRAMES"
             assert "SYNC LOCK · motion alone" in scope.render().plain
             assert [app.escape_job(), app.wide] == ["render", False]
-            narrow = scope.size.width
-            await pilot.press("v")
-            await until(pilot, lambda: app.query_one(SyncScope).size.width > narrow)
-            assert not app.query_one("#left").display
-            await pilot.press("escape")
-            assert app.query_one("#left").display and not isinstance(app.screen, SyncReplay)
+            if app.one_panel:
+                assert "watch" not in app.offered
+            else:
+                narrow = scope.size.width
+                await pilot.press("v")
+                await until(pilot, lambda: app.query_one(SyncScope).size.width > narrow)
+                assert not app.query_one("#flights").display
+                await pilot.press("escape")
+                assert app.query_one("#flights").display and not isinstance(app.screen, SyncReplay)
             release.set()
             await until(pilot, lambda: s.recordings[0].status == "Rendered" and app.check_action("context", ("watch",)))
             await until(pilot, lambda: not app.query(SyncScope))
@@ -978,16 +992,12 @@ def test_pilot_shows_both_live_preludes_before_optical_flow(rig, size, animation
         app.animation_level = animation
         async with app.run_test(size=size) as pilot:
             assert not app.query(SyncScope) and not record.trace
-            await until(pilot, lambda: app.import_open)  # the devices are there
-            app.fold_import()
+            await show_flight(pilot, app, record)
             start = LogProgress(0, 3, "blackbox.bbl", None, 0)
             s._sync_item(record, start)
             assert record.trace and not record.trace.has_replay
             assert SyncReplay(record).scenes() == []
             await until(pilot, lambda: (scope := app.query_one_optional(SyncScope)) and scope.strips)
-            if app.narrow:
-                await pilot.press("v")  # the captions need the width
-                await until(pilot, lambda: app.query_one(SyncScope).size.width > 60)
             scope = app.query_one(SyncScope)
             assert "Reading blackbox log 1 of 3" in scope.render().plain
             assert all(axis in scope.render().plain for axis in ("ROLL", "PITCH", "YAW"))
@@ -1180,12 +1190,12 @@ def test_auto_button_publishes_one_flight(rig):
         s = rig.ready()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.click("#auto")
+            await pilot.press("a")
             assert not s.auto and "ERASES" in app.screen.copy
             await pilot.click("#confirm")
             await until(pilot, lambda: s.last_upload is not None and "Public" in listed(app))
             assert s.auto and s.import_job.done
-            await pilot.click("#auto")
+            await pilot.press("a")
             assert not s.auto
 
     asyncio.run(drive())
@@ -1204,9 +1214,10 @@ def test_pilot_recap_before_three_uploads(rig, monkeypatch):
         rig.pump()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
-            await until(pilot, lambda: app.import_open and "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
+            await show_flight(pilot, app, s.recordings[0])
+            await until(pilot, lambda: "PUBLISH 3 VIDEOS" in app.query_one("#go").label.plain)
             rig.time += 1
-            await pilot.click("#go", offset=(2, 1))
+            await pilot.click("#go")
             await until(pilot, lambda: "3 PUBLIC" in app.query_one("#go").label.plain)
             assert [f"#{n}" in app.painted[f"review-{i}"].plain for i, n in enumerate((25, 26, 27))] == [True] * 3
             await pilot.press("space")  # leave out the selected flight, then take it back
@@ -1215,7 +1226,7 @@ def test_pilot_recap_before_three_uploads(rig, monkeypatch):
             await until(pilot, lambda: "3 PUBLIC" in app.query_one("#go").label.plain)
             assert not rig.uploads
             rig.time += 1
-            await pilot.click("#go", offset=(2, 1))
+            await pilot.click("#go")
             await until(pilot, lambda: not s.batch and len(rig.uploads) == 3)
             assert [r.index for _, r in rig.uploads] == [25, 26, 27]
             assert not app.todo
@@ -1232,8 +1243,7 @@ def test_settings_are_saved(rig):
         s = rig.ready()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
-            app.open_import()
-            await pilot.pause()
+            await until(pilot, lambda: app.query_one_optional("#default-erase") is not None and app.connected)
             await pilot.click("#default-erase")
             await until(pilot, lambda: not s.cfg.import_erase)
             await pilot.press("s")
@@ -1300,6 +1310,82 @@ def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
     asyncio.run(drive())
 
 
+def test_arrows_unfold_enter_and_leave(rig):
+    from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.clip_views import FLIGHTS_ROW
+
+    rig.ports, rig.card = [], None
+    (rig.cfg.videos_dir / "PICT9.AVI").write_bytes(b"a flight in the list")
+
+    async def drive():
+        app = GroundStationApp(rig.config, station=rig.station)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await until(pilot, lambda: app.record)
+            flights, right = app.query_one("#flights"), app.query_one("#right")
+            await pilot.press("left")
+            assert app.focus_name == FLIGHTS_ROW and "PICT" not in listed(app).splitlines()[0]
+            await pilot.press("left")
+            assert app.folds is False and len(listed(app).splitlines()) == 3
+            await pilot.press("right")
+            assert app.focused is flights and len(listed(app).splitlines()) == 4
+            await pilot.press("down", "right")
+            assert app.focused.id == "go" and right.display and not flights.display
+            await pilot.press("left")
+            assert app.focused is flights and flights.display and not right.display
+            await pilot.press("end", "enter")
+            assert app.mode == "settings" and app.focused.id == "authorize"
+            await pilot.press("down")
+            assert app.focused.id == "default-playlist"  # an arrow does not open the list of a Select
+
+    asyncio.run(drive())
+
+
+def test_a_small_window_shows_a_message_and_comes_back(rig):
+    from fpv_ground_station.tui import GroundStationApp
+
+    async def drive():
+        s = rig.ready()
+        app = GroundStationApp(rig.config, station=s)
+        async with app.run_test(size=(60, 15)) as pilot:
+            await until(pilot, lambda: "60×15" in str(app.query_one("#too-small").render()))
+            await pilot.press("i", "g", "a", "enter")
+            assert not s.importing and not s.auto and len(app.screen_stack) == 1
+            assert not app.query_one("#body").region.area
+            await pilot.resize_terminal(120, 36)
+            await until(pilot, lambda: app.query_one("#flights").region.area and app.focused is not None)
+            assert not app.query_one("#too-small").region.area
+            for size, body, both in (((90, 30), True, False), ((160, 45), True, True), ((60, 15), False, True),
+                                     ((80, 24), True, False)):
+                await pilot.resize_terminal(*size)
+                await pilot.pause(.05)
+                assert bool(app.query_one("#body").region.area) == body, size
+                if body:
+                    assert (app.query_one("#right").display and app.query_one("#flights").display) == both, size
+
+    asyncio.run(drive())
+
+
+def test_a_device_does_not_move_the_user_who_types(rig):
+    from fpv_ground_station.tui import GroundStationApp
+
+    async def drive():
+        r, s = rig.rendered(), rig.station
+        rig.ports.clear()
+        rig.pump()
+        app = GroundStationApp(rig.config, station=s)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await show_flight(pilot, app, r)
+            await until(pilot, lambda: app.query_one_optional("#title") is not None)
+            app.query_one("#title").focus()
+            await until(pilot, lambda: app.focused.id == "title")
+            app.connected = set()  # as if the devices arrived now
+            await pilot.press("x", "i")
+            await pilot.pause(.2)
+            assert app.connected and app.record is r and r.title.endswith("xi")
+
+    asyncio.run(drive())
+
+
 def test_a_new_panel_keeps_the_focus_and_the_text(rig):
     """A search that ends in the background builds the panel again while the pilot types."""
     from fpv_ground_station.plans import FlightPlan
@@ -1309,6 +1395,7 @@ def test_a_new_panel_keeps_the_focus_and_the_text(rig):
         r, s = rig.rendered(), rig.station
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
+            await show_flight(pilot, app, r)
             await until(pilot, lambda: app.query_one_optional("#title") is not None)
             field = app.query_one("#title")
             field.focus()
@@ -1329,6 +1416,7 @@ def test_a_setting_keeps_the_focus(rig):
         s = rig.ready()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 40)) as pilot:
+            await until(pilot, lambda: app.mode == "import" and app.connected)
             await pilot.press("s")
             await until(pilot, lambda: app.focused is not None and app.focused.id == "authorize")
             box = app.query_one("#default-trim")
@@ -1386,8 +1474,7 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             try:
-                await pilot.click("#auto")
-                await pilot.click("#confirm")
+                await pilot.press("a", "tab", "enter")
                 await until(pilot, lambda: rendering.is_set() and app.query_one_optional("#stop-render") is not None)
                 await pilot.press("escape")
                 assert app.screen.heading == "STOP RENDER"
@@ -1592,14 +1679,14 @@ def test_cancel_armed_import_keeps_syncing(rig, monkeypatch, cancel):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             try:
-                await until(pilot, lambda: entered.is_set() and not app.query_one("#import-now").disabled)
+                await until(pilot, lambda: entered.is_set() and app.focused is not None and app.focused.id == "go")
                 app.go_guard = 0
                 await pilot.press("i")
                 assert s.armed and "Copying" in listed(app)
                 assert "Do not" in app.painted["warning"].plain
                 await until(pilot, lambda: app.query_one_optional("#stop-import") is not None)
                 if cancel == "escape":
-                    await pilot.press("escape")
+                    await pilot.press("escape", "escape")  # back to the list, then stop
                 else:
                     await pilot.click("#stop-import")
                 assert s.import_job.done and s.syncing(importer.Device.CARD)
@@ -1628,7 +1715,7 @@ def test_quit_joins_background_sync_and_removes_cache(rig, monkeypatch):
 
 @pytest.mark.parametrize("size", [(80, 24), (120, 36)])
 @pytest.mark.parametrize("count", [1, 3])
-def test_import_controls_fit_and_fold(rig, monkeypatch, size, count):
+def test_import_controls_fit_and_arrows_leave_them(rig, monkeypatch, size, count):
     from fpv_ground_station.tui import GroundStationApp
 
     (rig.cfg.videos_dir / "PICT9.AVI").write_bytes(b"a flight in the list")
@@ -1642,24 +1729,21 @@ def test_import_controls_fit_and_fold(rig, monkeypatch, size, count):
             try:
                 await until(pilot, lambda: entered.is_set() and app.query_one("#card-line").available)
                 await until(pilot, lambda: app.query_one_optional("#clips") is not None)
-                assert app.import_open
-                left = app.query_one("#left").region
-                for selector in ("#card-line", "#drone-line", "#default-erase", "#import-now", "#import-result"):
+                panel = app.query_one("#right").region
+                for selector in ("#card-line", "#drone-line", "#default-erase", "#go", "#import-result"):
                     region = app.query_one(selector).region
-                    assert region.area and left.contains_region(region)
+                    assert region.area and panel.contains_region(region)
                 assert app.query_one("#clips").region.height == count + 1
-                assert app.query_one("#import-now").region.width >= len(app.query_one("#import-now").label)
+                assert app.query_one("#go").region.width >= len(app.query_one("#go").label)
                 app.query_one("#card-line").focus()
                 await until(pilot, lambda: "Press to pause" in app.painted["card-line"].plain)
                 assert app.painted["warning"].plain.startswith("! Do not")
-                await pilot.click("#import-title")
-                assert not app.import_open and not app.query_one("#import-room").display
-                await until(pilot, lambda: "SD card" in app.query_one("#import-title").label.plain)
-                await pilot.click("#import-title")
-                assert app.import_open
-                app.query_one("#flights").focus()  # going to a flight folds the section
-                await until(pilot, lambda: not app.query_one("#import-room").display)
-                assert app.record.name == "PICT9.AVI" and app.mode == "flight"
+                assert app.query_one("#flights").display == (not app.one_panel)
+                await pilot.press("left")
+                assert app.focused.id == "flights" and "IMPORT" in listed(app).splitlines()[0]
+                assert app.query_one("#right").display == (not app.one_panel)
+                await pilot.press("down", "down")
+                await until(pilot, lambda: app.mode == "flight" and app.record.name == "PICT9.AVI")
             finally:
                 release.set()
 
@@ -1934,7 +2018,7 @@ def test_pilot_archive_key_asks_before_moving(rig, monkeypatch):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
             await until_importable(pilot, app, s)
-            await pilot.click("#import-now")
+            await pilot.click("#go")
             await until(pilot, lambda: app.linking)
             await pilot.press("escape")
             await until(pilot, lambda: not app.linking and app.archive_target is not None)
