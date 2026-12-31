@@ -21,6 +21,10 @@ TIMEOUT = 4
 REAL_IMPORTER = {name: getattr(importer, name) for name in ("sync_clip", "commit_import")}
 
 
+def run_here(function, *args, observer=None):
+    return function(*args, **({} if observer is None else {"observer": observer}))
+
+
 class Rig:
     def __init__(self, path, monkeypatch):
         self.config = path / "settings.yaml"
@@ -40,6 +44,8 @@ class Rig:
         self.time = 10.0
         self.busy = False
         self.auth = True
+        # The stubs of the jobs exist only in this process.
+        monkeypatch.setattr("fpv_ground_station.tui.apart.run_apart", run_here)
         self.station = Station(self.config, clock=lambda: self.time)
 
         def probe(port):
@@ -85,7 +91,7 @@ class Rig:
         return self._sync(importer.Device.CARD, video, stamp, path, data, len(data),
                           status, progress, check_cancelled)
 
-    def sync_flash(self, port, folder, *, status, progress, check_cancelled, out):
+    def sync_flash(self, port, folder, *, status, progress, check_cancelled, out, verify):
         self.flash_syncs.append(port)
         return self._sync(importer.Device.DRONE, None, None, folder / f"flash-{len(self.flash_syncs)}.bbl",
                           b"verified blackbox", self.flash_used, status, progress, check_cancelled)
@@ -1175,6 +1181,8 @@ def test_auto_button_publishes_one_flight(rig):
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.click("#auto")
+            assert not s.auto and "ERASES" in app.screen.copy
+            await pilot.click("#confirm")
             await until(pilot, lambda: s.last_upload is not None and "Public" in listed(app))
             assert s.auto and s.import_job.done
             await pilot.click("#auto")
@@ -1277,7 +1285,7 @@ def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
         s = rig.ready()
         app = GroundStationApp(rig.config, station=s)
         async with app.run_test(size=(120, 36)) as pilot:
-            await pilot.press("a")
+            await pilot.press("a", "tab", "enter")
             try:
                 await until(pilot, lambda: entered.is_set() and app.query_one_optional(RenderPreview) is not None)
                 await until(pilot, lambda: "7.0 A" in app.query_one(RenderPreview).shown.plain)
@@ -1288,6 +1296,46 @@ def test_auto_shows_live_render_and_disarming_keeps_it_local(rig, monkeypatch):
                 release.set()
             await until(pilot, lambda: s.recordings[0].status == "Rendered")
             assert not s.batch and not rig.uploads
+
+    asyncio.run(drive())
+
+
+def test_a_new_panel_keeps_the_focus_and_the_text(rig):
+    """A search that ends in the background builds the panel again while the pilot types."""
+    from fpv_ground_station.plans import FlightPlan
+    from fpv_ground_station.tui import GroundStationApp
+
+    async def drive():
+        r, s = rig.rendered(), rig.station
+        app = GroundStationApp(rig.config, station=s)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await until(pilot, lambda: app.query_one_optional("#title") is not None)
+            field = app.query_one("#title")
+            field.focus()
+            await pilot.press("home", "N", "e")
+            s.desk.scan.plans[r.digest] = FlightPlan("", 100, 1.0, ())
+            await until(pilot, lambda: app.query_one("#title") is not field)
+            await pilot.press("a", "r")
+            assert app.focused is app.query_one("#title") and not s.auto
+            assert app.focused.value.startswith("Near") and r.title == app.focused.value
+
+    asyncio.run(drive())
+
+
+def test_a_setting_keeps_the_focus(rig):
+    from fpv_ground_station.tui import GroundStationApp
+
+    async def drive():
+        s = rig.ready()
+        app = GroundStationApp(rig.config, station=s)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.press("s")
+            await until(pilot, lambda: app.focused is not None and app.focused.id == "authorize")
+            box = app.query_one("#default-trim")
+            box.focus()
+            await pilot.press("space")
+            await until(pilot, lambda: app.query_one("#default-trim") is not box and app.query_one("#default-trim").is_mounted)
+            assert app.focused.id == "default-trim"
 
     asyncio.run(drive())
 
@@ -1339,6 +1387,7 @@ def test_stop_dialog_also_stops_the_next_auto_step(rig, monkeypatch):
         async with app.run_test(size=(120, 36)) as pilot:
             try:
                 await pilot.click("#auto")
+                await pilot.click("#confirm")
                 await until(pilot, lambda: rendering.is_set() and app.query_one_optional("#stop-render") is not None)
                 await pilot.press("escape")
                 assert app.screen.heading == "STOP RENDER"

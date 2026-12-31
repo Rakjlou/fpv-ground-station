@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from .blackbox import BlackboxError, read_logs
 from .config import Config
-from .console import ProgressFn
+from .console import Checkpoint, JobObserver, ProgressFn
 from .errors import FpvError
 from .media import is_hidden, natural_key
 from .msp import CHUNK, FlashSummary, Msp, MspError, find_flight_controller
@@ -252,9 +252,29 @@ def _check_flash_ends(
             raise FpvError(message)
 
 
+def check_logs(path: Path, *, observer: JobObserver) -> tuple[int, float, int]:
+    """Decode a whole dump. Return the number of its usable logs, their seconds and how many a power loss cut."""
+    count = corrupt = cut_tails = 0
+    duration = 0.0
+    try:
+        for _, log in read_logs(path, check_cancelled=observer.check):
+            corrupt += log.corrupt_frames
+            if len(log.main):
+                count += 1
+                cut_tails += log.cut_tail
+                duration += (log.main[-1, 1] - log.main[0, 1]) / 1e6
+    except BlackboxError as exc:
+        raise FpvError(f"Cannot read the downloaded blackbox logs: {exc}") from exc
+    if corrupt:
+        raise FpvError(f"{corrupt} corrupt blackbox frame(s).")
+    if not count:
+        raise FpvError("The blackbox flash contains no usable logs. Use --no-blackbox to import only the videos.")
+    return count, duration, cut_tails
+
+
 def _download_logs(
     msp: Msp, used: int, destination: Path, out: Callable[[str], None], progress: ProgressFn,
-    check_cancelled: Callable[[], None], report: Callable[[Device, Phase], None],
+    check_cancelled: Callable[[], None], report: Callable[[Device, Phase], None], verify: Callable,
 ) -> None:
     def update(done: int, total: int) -> None:
         progress(done, total)
@@ -280,21 +300,10 @@ def _download_logs(
             raise FpvError(f"The data written to {destination} does not match the download.")
     except OSError as exc:
         raise FpvError(f"Cannot save the blackbox dump to {destination}: {exc}") from exc
-    try:
-        logs = [log for _, log in read_logs(destination, check_cancelled=check_cancelled)]
-    except BlackboxError as exc:
-        raise FpvError(f"Cannot read the downloaded blackbox logs: {exc}") from exc
-    corrupt = sum(log.corrupt_frames for log in logs)
-    if corrupt:
-        raise FpvError(f"{corrupt} corrupt blackbox frame(s).")
-    logs = [log for log in logs if len(log.main)]
-    if not logs:
-        raise FpvError("The blackbox flash contains no usable logs. Use --no-blackbox to import only the videos.")
-    duration = sum((log.main[-1, 1] - log.main[0, 1]) / 1e6 for log in logs)
-    cut_tails = sum(log.cut_tail for log in logs)
+    count, duration, cut_tails = verify(destination, observer=Checkpoint(check_cancelled))
     if cut_tails:
         out(f"    {cut_tails} log(s) cut by a power loss: last frame dropped")
-    out(f"    {len(logs)} log(s), {duration:.0f} s of flight, decoding verified")
+    out(f"    {count} log(s), {duration:.0f} s of flight, decoding verified")
     check_cancelled()
 
 
@@ -411,9 +420,12 @@ def _close_drone(
 def sync_flash(
     port: str | None, folder: Path, *, out: Callable[[str], None], progress: ProgressFn,
     check_cancelled: Callable[[], None], status: Callable[[Device, Phase], None] = lambda *_: None,
-    _opened: tuple[Msp, int] | None = None,
+    verify: Callable = check_logs, _opened: tuple[Msp, int] | None = None,
 ) -> StagedFile:
-    """Verify a flash dump and release the port. The CLI can lend its open connection."""
+    """Verify a flash dump and release the port. The CLI can lend its open connection.
+
+    The station gives a `verify` that runs check_logs in another process.
+    """
     check_cancelled()
     owned = _opened is None
     erase_pending = False
@@ -431,7 +443,7 @@ def sync_flash(
             if not used:
                 raise FpvError("The blackbox flash contains no usable logs. Use --no-blackbox to import only the videos.")
             _check_space(folder, used)
-            _download_logs(msp, used, path, out, progress, check_cancelled, status)
+            _download_logs(msp, used, path, out, progress, check_cancelled, status, verify)
             dump = StagedFile(None, None, path, file_stamp(path), used)
             status(Device.DRONE, Phase.VERIFIED)
             check_cancelled()

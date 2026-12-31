@@ -40,9 +40,11 @@ The launchers at the root (`fpv-ground-station.cmd`/`.ps1` for Windows, `fpv-gro
 `cli.py` dispatches to modules. Any user-facing failure is raised as `FpvError` (in `errors.py`; some modules subclass it, such as `RenderError`, `SyncError`, `MspError` and `BlackboxError`). The CLI prints the error message and exits with code 1.
 
 **Ground station (`tui/`).** `station.py` runs the CLI backend in workers and applies queued updates in
-`Station.tick`. The views only display station state. `app.py` has one screen: the foldable IMPORT section and the
+`Station.tick`. The views only display station state. `apart.py` runs the jobs that compute for long (renders, searches,
+log decoding) in a child process, because a thread that decodes a log blocks the keys. These jobs are module-level functions
+and their arguments and results are pickled. `app.py` has one screen: the foldable IMPORT section and the
 list of flights on the left, the flight under the cursor on the right. `app.mode` picks one `*_view` method for that panel,
-`layout_key` says when to build it again, and the `paint_*` methods update it on each tick. `go_state` gives the next step
+`layout_key` says when to build it again, and the `paint_*` methods update it on each tick. A panel that is built again keeps the focus and the text being typed. `go_state` gives the next step
 of the flight, and publishing always goes through the recap (`review_view`). Config and saved state arrive before the library
 scan so device detection and sign-in can start while sources are hashed. Source digests and durations
 are cached by device, inode, size and modification time, including across link renames. The card has

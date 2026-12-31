@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image
 from rich.text import Text
 from textual.binding import Binding
+from textual.coordinate import Coordinate
 from textual.widgets import Checkbox as TextualCheckbox
 from textual.widgets import Button, DataTable, Select, Static
 
@@ -87,6 +88,17 @@ class Rows(DataTable):
         if rows:
             self.move_cursor(row=min(cursor, len(rows) - 1), scroll=False)
         self.refresh(layout=True)
+
+    def change(self, rows, *, columns=False):
+        """Show these rows. While their keys stay the same, write only the cells that differ."""
+        if columns or self.names != [key for key, _ in rows]:
+            self.replace(rows, columns=columns)
+            return
+        for row, ((_, before), (_, after)) in enumerate(zip(self.cells, rows)):
+            for column, (old, new) in enumerate(zip(before, after)):
+                if old != new:
+                    self.update_cell_at(Coordinate(row, column), new, update_width=self.widths[column] is None)
+        self.cells = rows
 
     def get_content_height(self, container, viewport, width):
         # DataTable knows its height only once it is idle, and a layout before that can leave the table hidden.

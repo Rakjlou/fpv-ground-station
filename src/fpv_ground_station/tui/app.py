@@ -21,7 +21,6 @@ from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Provider
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.compose import compose
-from textual.coordinate import Coordinate
 from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widgets import Button, DataTable, Footer, Input, RichLog, Select, Static, TextArea
@@ -58,6 +57,13 @@ STATIC_LINES = ("warning", "youtube", "auto", "card-line", "drone-line", "import
                 "go", "event-last")
 FIELDS = (Input, TextArea)
 GO_GUARD_SECONDS = .6
+AUTO_WARNING = """When the drone and an SD card with one new video are connected, Auto works alone:
+
+1. It copies and verifies the video and the logs.
+2. It ERASES the SD card video and the flash of the drone.
+3. It renders the flight and publishes it as PUBLIC / {}.
+
+It goes on with each next flight, until you turn it off or quit."""
 HELP = """I  Open the import section, then import
 G  Do the next step of the flight, or of all ticked flights
 Arrows  Move through the flights
@@ -97,6 +103,10 @@ def import_outcome(plan):
         flash = " and the flash" if plan.erase_flash else ". Keeps the flash" if plan.flash_size else ""
         return f"Then erases the copied clips{flash}."
     return "Then erases the flash. Keeps the clips." if plan.erase_flash else "Keeps the originals."
+
+
+def typed(field):
+    return field.value if isinstance(field, Input) else field.text
 
 
 class Confirm(ModalScreen[bool]):
@@ -281,6 +291,7 @@ class GroundStationApp(ClipViews, App[None]):
         self.go_guard = 0.0
         self.named, self.suffixes = [], {}  # the flights that flight_name knows, and what tells them apart
         self.body_key = self.shown_actions = None
+        self.body_place = None, ""  # mode and subject of the panel
 
     def compose(self):
         s = self.station
@@ -332,9 +343,9 @@ class GroundStationApp(ClipViews, App[None]):
             return
         if isinstance(self.screen, ModalScreen):
             return
+        typing = isinstance(self.focused, FIELDS)  # the panel stays on what the user edits
         connected = {device for device in ImportDevice if s.connected(device)}
-        if connected - self.connected and not (self.panel or self.wide or s.importing
-                                               or isinstance(self.focused, FIELDS)):
+        if connected - self.connected and not (self.panel or self.wide or s.importing or typing):
             self.open_import()
             # The user may be pressing I to open it. That press must not import, and erase, right away.
             self.go_guard = monotonic() + GO_GUARD_SECONDS
@@ -343,24 +354,8 @@ class GroundStationApp(ClipViews, App[None]):
             self.saving_links = False
             if s.links is None:
                 self.close_panel()
-        if s.auto_job is not self.followed_auto:
-            self.followed_auto = s.auto_job
-            if s.auto_job:
-                self.show_import_row()
-        if self.follow_import and not self.linking:
-            self.follow()
-        rendering = s.active(Status.RENDERING)
-        if rendering is not self.followed_render:
-            # Go on to the next render, unless the user looks at something else.
-            if rendering and self.followed_render and self.focus_name == self.followed_render.name:
-                self.focus_name = rendering.name
-            if rendering:
-                self.followed_render = rendering
-        current = s.batch[0] if s.batch else None
-        if current is not self.followed_batch:
-            self.followed_batch = current
-            if current:  # if the batch stops here, the user must see why
-                self.focus_name = current.name
+        if not typing:
+            self.follow_jobs()
         if self.wide and not self.live_record:
             self.set_wide(False)
         if not s.batch:
@@ -371,6 +366,27 @@ class GroundStationApp(ClipViews, App[None]):
                 s.desk.prepare(self.shown_clip)
         self.follow_sent()
         await self.redraw()
+
+    def follow_jobs(self):
+        """Move to what the station does next, unless the user looks at something else."""
+        s = self.station
+        if s.auto_job is not self.followed_auto:
+            self.followed_auto = s.auto_job
+            if s.auto_job:
+                self.show_import_row()
+        if self.follow_import and not self.linking:
+            self.follow()
+        rendering = s.active(Status.RENDERING)
+        if rendering is not self.followed_render:
+            if rendering and self.followed_render and self.focus_name == self.followed_render.name:
+                self.focus_name = rendering.name
+            if rendering:
+                self.followed_render = rendering
+        current = s.batch[0] if s.batch else None
+        if current is not self.followed_batch:
+            self.followed_batch = current
+            if current:  # if the batch stops here, the user must see why
+                self.focus_name = current.name
 
     def follow(self):
         """Stay on an import until its flight is in the list, then on its logs if they need links."""
@@ -539,10 +555,13 @@ class GroundStationApp(ClipViews, App[None]):
     async def draw(self):
         key = self.layout_key()
         if key != self.body_key:
-            entering = self.body_key is None or key[0] != self.body_key[0]
-            self.body_key = key
-            detail = self.query_one("#detail")
-            if entering or (self.focused and detail in self.focused.ancestors):
+            detail, place = self.query_one("#detail"), (key[0], self.subject)
+            entering, same = key[0] != self.body_place[0], place == self.body_place
+            inside = self.focused is not None and detail in self.focused.ancestors
+            held = self.hold_focus() if inside and same else None
+            scroll = detail.scroll_y if same else 0
+            self.body_key, self.body_place = key, place
+            if entering or inside:
                 # Leave the widgets that go away, on a side that keeps the import section as it is.
                 self.query_one("#go" if self.wide else "#import-title" if self.import_open else "#flights").focus(
                     scroll_visible=False)
@@ -552,20 +571,25 @@ class GroundStationApp(ClipViews, App[None]):
             await detail.mount_all(compose(detail, getattr(self, f"{key[0]}_view")()))
             if not self.is_running or isinstance(self.screen, ModalScreen):
                 return
-            if key != self.layout_key():
-                self.body_key = None
-                return
             for field in detail.query("Input, TextArea, Select"):
                 # Its messages can arrive after the cursor moved to another line. They must still change this one.
                 field.owner = self.subject
-            detail.scroll_home(animate=False)
+                if isinstance(field, FIELDS):
+                    field.saved = typed(field)
+            self.call_after_refresh(detail.scroll_to, y=scroll, animate=False)
             for id in [id for id in self.painted if id not in STATIC_LINES]:
                 del self.painted[id]
-            target = {"link": "#logs", "damage": "#crashes", "clips": "#clips", "settings": "#authorize"}.get(key[0])
+            target = {"link": "#logs", "damage": "#crashes", "clips": "#clips",
+                      "settings": entering and "#authorize"}.get(key[0])  # a change of a setting must not move the cursor
             if target and (table := self.query_one_optional(target)) and (key[0] != "clips" or len(self.station.clips) > 1):
                 if key[0] == "damage":
                     table.move_cursor(row=self.station.damage.index)
                 table.focus(scroll_visible=False)
+            elif held:
+                held()
+            if key != self.layout_key():
+                self.body_key = None
+                return
         self.paint_header()
         self.paint_import()
         self.paint_flights()
@@ -584,6 +608,26 @@ class GroundStationApp(ClipViews, App[None]):
         if actions != self.shown_actions:
             self.shown_actions = actions
             self.refresh_bindings()
+
+    def hold_focus(self):
+        """Remember the widget that has the focus, before its panel is built again. Return what gives the focus back.
+
+        Without this the focus goes to the list, and the next letters of a title are commands.
+        """
+        before = next((w for w in (self.focused, self.focused.parent) if w.id), None)  # an open Select focuses its list
+        if before is None:
+            return None
+        if isinstance(before, FIELDS) and typed(before) != before.saved:
+            self.save_edit(before)  # the message of the last letter is still on its way
+
+        def give_back():
+            after = self.query_one_optional(f"#detail #{before.id}")
+            if after is not None and after.focusable:
+                after.focus(scroll_visible=False)
+                if isinstance(after, FIELDS):
+                    after.selection = before.selection
+
+        return give_back
 
     def paint_header(self):
         s = self.station
@@ -611,9 +655,17 @@ class GroundStationApp(ClipViews, App[None]):
 
     async def action_auto(self):
         if self.can_toggle_auto():
-            self.station.set_auto(not self.station.auto)
+            if self.station.auto:
+                await self.set_auto(False)
+            else:  # one letter must not be enough to erase and to publish
+                self.push_screen(Confirm("AUTO", AUTO_WARNING.format(self.station.playlist_label), "Turn on"),
+                                 lambda yes: self.set_auto(True) if yes else None)
+
+    async def set_auto(self, enabled):
+        if self.can_toggle_auto():  # a job can start while the dialog is open
+            self.station.set_auto(enabled)
             self.follow_import, self.panel = False, ""
-            await self.redraw()
+        await self.redraw()
 
     # The import section
 
@@ -833,21 +885,11 @@ class GroundStationApp(ClipViews, App[None]):
         resized = table.widths != widths
         if resized:
             table.widths, table.headings = widths, ("",) * len(widths)
-        if resized or table.names != [key for key, _ in rows]:
-            table.replace(rows, columns=resized)
-        else:
-            self.paint_rows("flights", [cells for _, cells in rows])
+        table.change(rows, columns=resized)
         r = self.record
         name = self.focus_name if self.clip_item or self.member or self.on_todo else r.name if r else IMPORT_ROW
         if name in table.names and table.names.index(name) != table.cursor_row:
             table.move_cursor(row=table.names.index(name))
-
-    def paint_rows(self, id, rows):
-        table = self.query_one("#" + id, Rows)
-        for row, cells in enumerate(rows):
-            for col, (before, value) in enumerate(zip(table.get_row_at(row), cells)):
-                if before != value:
-                    table.update_cell_at(Coordinate(row, col), value, update_width=table.widths[col] is None)
 
     # The panel on the right: one *_view method for each mode
 
@@ -1065,7 +1107,7 @@ class GroundStationApp(ClipViews, App[None]):
         damage = self.station.damage
         if not self.query_one_optional("#crashes"):
             return
-        self.paint_rows("crashes", [cells for _, cells in self.crash_rows()])
+        self.query_one("#crashes", Rows).change(self.crash_rows())
         self.query_one("#picture", Thumbnail).show(self.station.crash_picture(self.record))
         for part in PARTS:
             level = damage.current.damage.get(part, 0)
@@ -1080,10 +1122,7 @@ class GroundStationApp(ClipViews, App[None]):
         if mode == "clips":
             table = self.query_one("#clips", Rows)
             rows = self.clip_rows()
-            if table.names != [key for key, _ in rows]:
-                table.replace(rows)
-            else:
-                self.paint_rows("clips", [cells for _, cells in rows])
+            table.change(rows)
             self.query_one("#picture", Thumbnail).show(s.clip_picture(s.clips[min(table.cursor_row, len(s.clips) - 1)]))
         elif mode == "importing":
             job = s.import_job
@@ -1092,8 +1131,8 @@ class GroundStationApp(ClipViews, App[None]):
                 [clip.name for clip in job.plan.clips] + ([f"{job.plan.flash_size / 1e6:.1f} MB blackbox"] if job.plan.flash_size else [])))
             self.query_one("#stop-import").display = s.importing and not s.erasing and not s.stopping
         elif mode == "link":
-            if self.query_one_optional("#logs"):
-                self.paint_rows("logs", [cells for _, cells in self.link_rows()])
+            if logs := self.query_one_optional("#logs", Rows):
+                logs.change(self.link_rows())
         elif mode == "damage":
             self.paint_damage()
         elif mode == "review":
@@ -1756,14 +1795,16 @@ class GroundStationApp(ClipViews, App[None]):
     @on(TextArea.Changed)
     def edited(self, event):
         widget = event.control
-        if isinstance(self.screen, ModalScreen) or not widget.is_mounted:
-            return
-        owner = getattr(widget, "owner", "")
+        if not isinstance(self.screen, ModalScreen) and widget.is_mounted:
+            self.save_edit(widget)
+
+    def save_edit(self, widget):
+        owner, value = getattr(widget, "owner", ""), typed(widget)
+        widget.saved = value
         if widget.id == "message" and self.station.damage:
-            self.station.damage.current.message = widget.value
+            self.station.damage.current.message = value
         elif widget.id in ("clip-title", "hours", "length"):
-            self.edit_clip(widget.id, widget.value, owner)
+            self.edit_clip(widget.id, value, owner)
         elif widget.id in ("title", "description") and (r := self.station.get(owner)):
-            value = widget.value if isinstance(widget, Input) else widget.text
             if value != self.station.text(r, widget.id == "title"):
                 setattr(r, widget.id, value)

@@ -16,13 +16,14 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 
-from .. import clip_publication, plans, youtube
+from .. import clip_publication, plans, shorts, youtube
 from ..clip_publication import Publication
-from ..console import JobObserver
+from ..console import Checkpoint, JobObserver
 from ..errors import FpvError
 from ..media import natural_key
 from ..plans import CompilationPlan, FlightPlan
 from ..sources import flight_source, video_extensions
+from . import apart
 from .model import ClipRecord, Compilation, Job, Status, SyncTrace, error_text, flight_label
 
 SEARCHABLE = (Status.PUBLISHED, Status.RENDERED, Status.RESUME)  # the render of the other flights runs the search
@@ -44,7 +45,7 @@ class Scan:
 class _Task:
     job: Job
     digests: tuple[str, ...]  # flights whose files it reads
-    work: Callable
+    work: Callable  # importable, since it runs in another process
     finished: Callable
     traced: object | None = None  # the recording or compilation that shows its scenes
 
@@ -78,6 +79,30 @@ def scan_clips(cfg):
             if clip.tracks:  # a silent clip comes from a test. Render it with its music before publishing
                 scan.rendered[clip.identity] = clip.path
     return scan
+
+
+# The jobs that run in another process, which imports them from here.
+
+def _search_flight(cfg, items, *, observer):
+    return shorts.plan_flight(cfg, items[0], observer)
+
+
+def _render_clip(kind, owner, number, cuts, cfg, items, *, observer):
+    return shorts.render_clip(cfg, owner if kind == "compilation" else shorts.short_name(items[0], number), kind, cuts, items, observer)
+
+
+def _elect(plan, cfg, items, *, observer):
+    chosen = replace(plan, cuts=shorts.plan_compilation(cfg, items, length=plan.seconds, observer=observer))
+    plans.save_compilation(cfg, chosen)
+    return chosen
+
+
+def _plan_measured(cfg, todo, *, observer):
+    count = 0
+    for media, digest in todo:
+        observer.check()
+        count += shorts.plan_measured_flight(cfg, media, digest)
+    return count
 
 
 class ClipDesk:
@@ -174,7 +199,7 @@ class ClipDesk:
         def work():
             if missing := len(set(task.digests) - items.keys()):
                 raise FpvError(f"The video or the logs of {missing} flight(s) are no longer in the library.")
-            return task.work(cfg, [items[digest] for digest in task.digests], observer)
+            return apart.run_apart(task.work, cfg, [items[digest] for digest in task.digests], observer=observer)
 
         def finished(result, error):
             self._running = None
@@ -195,14 +220,8 @@ class ClipDesk:
                 and plans.signals_path(s.cfg, r.digest).is_file()]
         if not todo:
             return
-        cfg = s.cfg
         self._filled.update(digest for _, digest in todo)
-
-        def work():
-            from ..shorts import plan_measured_flight
-
-            return sum(plan_measured_flight(cfg, *entry) for entry in todo if not s.stopping)
-
+        work = partial(apart.run_apart, _plan_measured, s.cfg, todo, observer=Checkpoint(s.check_open))
         s._submit("plans", work, lambda count, error: s.reload() if count else None)
 
     def can_search(self, record):
@@ -215,15 +234,10 @@ class ClipDesk:
             return
         record.search = Job()
 
-        def work(cfg, items, observer):
-            from ..shorts import plan_flight
-
-            return plan_flight(cfg, items[0], observer)
-
         def finished(plan, error):
             record.trace.prelude = None  # a search that failed can end in the middle of a sync
 
-        self._queue(record.search, [record.digest], work, finished, record)
+        self._queue(record.search, [record.digest], _search_flight, finished, record)
 
     def can_render(self, clip):
         busy = clip.rendering or clip.sending and clip.path  # a clip without a video is rendered before its upload
@@ -238,16 +252,11 @@ class ClipDesk:
             clip.preview = None
             digests = list(dict.fromkeys(cut.flight for cut in clip.cuts))
 
-            def work(cfg, items, observer, clip=clip):
-                from ..shorts import render_clip, short_name
-
-                name = clip.owner if clip.kind == "compilation" else short_name(items[0], clip.number)
-                return render_clip(cfg, name, clip.kind, clip.cuts, items, observer)
-
             def finished(path, error, clip=clip):
                 if not error:
                     clip.path = path
 
+            work = partial(_render_clip, clip.kind, clip.owner, clip.number, clip.cuts)
             self._queue(clip.render, digests, work, finished)
 
     def create_compilation(self, records):
@@ -284,18 +293,11 @@ class ClipDesk:
         compilation.election, compilation.trace = Job(), SyncTrace()
         plan = replace(compilation.plan, seconds=compilation.seconds)
 
-        def work(cfg, items, observer):
-            from ..shorts import plan_compilation
-
-            chosen = replace(plan, cuts=plan_compilation(cfg, items, length=plan.seconds, observer=observer))
-            plans.save_compilation(cfg, chosen)
-            return chosen
-
         def finished(chosen, error):
             if chosen:
                 self._keep_plan(compilation, chosen)
 
-        self._queue(compilation.election, plan.flights, work, finished, compilation)
+        self._queue(compilation.election, plan.flights, partial(_elect, plan), finished, compilation)
 
     def can_delete(self, compilation):
         return not (compilation.electing or compilation.clip and compilation.clip.active)

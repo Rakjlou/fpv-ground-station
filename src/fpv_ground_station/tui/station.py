@@ -17,18 +17,19 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event, Lock, Thread
+from threading import Event, Lock
 from time import monotonic
 
 from PIL import Image
 
 from .. import importer, link, media, msp, pipeline, sources, tracks, youtube
 from ..config import Config, load_config, render_description, render_title, update_config
-from ..console import JobObserver
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
+from . import apart
+from .apart import LivePreview, Stopped
 from .desk import ClipDesk, scan_clips, stored_source
 from .model import (PANELS, TICKABLE, Clip, DamageDraft, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording,
                     Status, SyncTrace, Templates, error_text, metadata_error)
@@ -44,10 +45,6 @@ CRASH_LEAD = .7  # seconds from the picture of a crash to its shock, to recogniz
 PICTURE_AT = .4  # part of a video before its picture: past the takeoff, before the landing
 SYNC_WORKERS = {ImportDevice.CARD: "sync-card", ImportDevice.DRONE: "sync-drone"}
 SYNC_NAMES = {ImportDevice.CARD: "SD card", ImportDevice.DRONE: "Drone"}
-
-
-class Stopped(FpvError):
-    """A worker reached a cancellation checkpoint."""
 
 
 def _mount_stamp(root):
@@ -67,6 +64,22 @@ def _duration(ffprobe, path):
     if ffprobe is not None:
         with suppress(FpvError):
             return media.video_duration(ffprobe, path)
+
+
+def _render_flight(cfg, source, digest, *, observer):
+    """Render a flight. Return its saved render and the provisional number on its thumbnail."""
+    binaries = media.resolve_binaries(cfg)
+    catalog = pipeline.render_tracks(cfg, observer.message)
+    state = load_state(cfg.flights_dir)
+    if digest in state.uploads:
+        raise FpvError("An upload already exists for this recording.")
+    index = pipeline.next_index(cfg, state, ())
+    saved = pipeline.render_source(
+        cfg, source, digest, state=state, binaries=binaries, tracks=catalog, rng=random.Random(),
+        thumbnail_index=index, observer=observer,
+    )
+    observer.message(f"Rendered video: {pipeline.render_path(cfg, source.output_name)}")
+    return saved, index
 
 
 def _thumbnail(path, previous, current):
@@ -468,6 +481,10 @@ class Station:
                 if r.status == Status.QUEUED:
                     r.status, r.selected = Status.READY, True
 
+    def check_open(self):
+        if self.stopping:
+            raise Stopped("Stopped.")
+
     def request_shutdown(self):
         if not self.stop_import():
             return False
@@ -776,7 +793,8 @@ class Station:
                 else:
                     with self._port_lock:
                         staged = importer.sync_flash(port, folder, out=self._out, progress=progress,
-                                                     check_cancelled=check, status=status)
+                                                     check_cancelled=check, status=status,
+                                                     verify=partial(apart.run_apart, importer.check_logs))
                 return staged, "", False
             except importer.SourceChanged:
                 return None, "", _mount_stamp(root) != mount
@@ -1155,20 +1173,6 @@ class Station:
         job.begin("PREPARE")
         observer = self.observe(job, record)
 
-        def work():
-            binaries = media.resolve_binaries(cfg)
-            catalog = pipeline.render_tracks(cfg, observer.message)
-            state = load_state(cfg.flights_dir)
-            if record.digest in state.uploads:
-                raise FpvError("An upload already exists for this recording.")
-            index = pipeline.next_index(cfg, state, ())
-            saved = pipeline.render_source(
-                cfg, source, record.digest, state=state, binaries=binaries, tracks=catalog, rng=random.Random(),
-                thumbnail_index=index, observer=observer,
-            )
-            observer.message(f"Rendered video: {pipeline.render_path(cfg, source.output_name)}")
-            return saved, index
-
         def finished(result, error):
             job.done, job.error = True, error_text(error)
             record.render_frame = None
@@ -1186,6 +1190,7 @@ class Station:
                 record.drop_preview()
             self.reload()
 
+        work = partial(apart.run_apart, _render_flight, cfg, source, record.digest, observer=observer)
         self._submit("render", work, finished)
 
     def _job_message(self, job, message):
@@ -1231,7 +1236,8 @@ class Station:
             if not error:
                 self.damage = DamageDraft.build(record.name, shocks, flight.crashes)
 
-        self._submit("damage", partial(pipeline.flight_shocks, record.source, record.seconds, flight.sync), finished)
+        self._submit("damage", partial(apart.run_apart, pipeline.flight_shocks, record.source, record.seconds, flight.sync),
+                     finished)
 
     def crash_picture(self, record):
         crash = self.damage and self.damage.current
@@ -1285,7 +1291,7 @@ class Station:
         self._linking = folder
 
         def work():
-            videos, logs = link.inspect_folder(cfg, folder)
+            videos, logs = apart.run_apart(link.inspect_folder, cfg, folder)
             return Links(folder, [Clip(video.path, 0, video.duration) for video in videos],
                          [Log(log.number, log.power_cycle, log.duration,
                               "—" if log.max_throttle is None else f"{log.max_throttle:.0%}") for log in logs])
@@ -1546,36 +1552,15 @@ class Station:
         self._submit("open", work, lambda *_: None)
 
 
-class StationObserver(JobObserver):
+class StationObserver(LivePreview):
     """Send updates in stage order, leaving all job state on the UI thread."""
-
-    PREVIEW_INTERVAL = 0.5  # seconds between live preview samples
 
     def __init__(self, station, job, record=None):
         self.station, self.job, self.record = station, job, record
-        self.wants_sync = record is not None
-        self._preview_at = float("-inf")
-        self._sampler = None
+        self.wants_sync, self.clock = record is not None, station.clock
 
-    def preview(self, ffmpeg, source, seconds, frames=None):
-        """Sample on a side thread, at most one at a time, so that the render never waits for the picture."""
-        if self.record is None:
-            return
-        now = self.station.clock()
-        if now < self._preview_at or (self._sampler and self._sampler.is_alive()):
-            return
-        self._preview_at = now + self.PREVIEW_INTERVAL
-        with suppress(Exception):  # The preview is optional. It must not fail the render.
-            from . import preview as live
-
-            seconds, output, telemetry = live.snapshot(frames, seconds)
-
-            def sample():
-                frame = live.PreviewFrame(live.read_picture(ffmpeg, source, seconds), seconds, output, telemetry)
-                self.station._events.put((self._show_preview, (frame,)))
-
-            self._sampler = Thread(target=sample, name="render-preview", daemon=True)
-            self._sampler.start()
+    def show_frame(self, frame):
+        self.station._events.put((self._show_preview, (frame,)))
 
     def _show_preview(self, frame):
         # A sample can arrive after its render ended or after another one started.
