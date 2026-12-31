@@ -10,8 +10,8 @@ The same flight and settings always give the same highlight selection. Each rend
 | Highlight selection | `shorts` renders sequences from one flight. `compilation` joins moments from any ordered list of flight folders. |
 | Portrait rendering | The pilot approved the grayscale margins with fixed scanlines, the sticks, and the small OSD drone with a trail of fading, pulsing squares. The fixed-size 3D volume follows the drone when it leaves a smaller central zone. World-fixed dots show the movement, including during long dives. |
 | Music | Reuse the full-flight catalog, random selection and audio filters. A compilation uses one song per moment, with a short fade at each picture cut. |
-| Clip publication | `publish-clip` validates the file, prepares the title and credits, and keeps separate numbering and upload records. The offline preview and simulated uploads are verified. A live Shorts upload is still pending. |
-| Ground Station | The CLI is the current entry point. Flight selection, clip rendering, review and publication still need controls in the Ground Station. |
+| Clip publication | The station and `publish-clip` share the same code. It validates the file, prepares the title and credits, and keeps separate numbering and upload records. The offline preview and simulated uploads are verified. A live Shorts upload is still pending. |
+| Ground Station | The search runs during the render of the full flight. The station shows it, unfolds each flight to its shorts, makes compilations, and renders and publishes the clips. |
 
 The local reference render is `output/shorts/vertical/compilation_2026-12-25_musique.mp4`. It lasts 1 min 35 s and has the
 eight approved cuts, the refined dive and glide motion, and the soundtrack. The MP4 and its JSON file are local test artifacts.
@@ -31,7 +31,7 @@ A theme appears only when supplied with `--theme`. The real upload checks the nu
 | Detect | `highlights.py`, `analyse` | Events with a type, a start, an end and a strength |
 | Rate | `highlights.py`, `_interest` | One interest value per frame |
 | Group | `highlights.py`, `find_sequences` | Sequences with a score |
-| Cut | `sequence_clip`, `find_moments`, `pick_moments` | Start and end of each cut |
+| Cut | `sequence_clip`, `find_moments`, `elect_moments`, `join_moments` | Start and end of each cut |
 | Render | `shorts.py` | An MP4 and a JSON file |
 
 ### Signals
@@ -63,7 +63,22 @@ The score combines the best 8 seconds with the amount of action. It uses one sca
 
 ### Compilation
 
-A moment is an action with its run-up and its exit. `pick_moments` takes the best ones. Each type or flight that is already in the video lowers the score of the next moment of the same type or flight.
+A moment is an action with its run-up and its exit. `elect_moments` takes the best ones, and `join_moments` joins the close ones. Each type or flight that is already in the video lowers the score of the next moment of the same type or flight.
+
+## Plans
+
+The search saves what a render needs, without rendering anything (`plans.py`):
+
+| File | Content |
+| --- | --- |
+| `flights/shorts/plans/<flight>.json` | The shorts of a flight: cuts, types, scores and events. An empty list means that nothing is good enough. |
+| `flights/compilations/<name>.json` | The flights of a compilation, its target length and the chosen cuts. |
+
+The render of a full flight runs the search in a thread beside the encoder. It reuses the image motion of the synchronization,
+or measures it again if the clock was saved. A failure of the search never stops the render.
+The plans stay apart from the flight records, so an older version of the tool can still read the records.
+A clip is identified by its cuts. The station uses this to connect a plan, its MP4 and its upload. Thus, a clip that you rendered
+with `shorts --vertical` appears in the station as rendered.
 
 ## Soundtrack
 
@@ -127,6 +142,10 @@ Highlights use `Air75II - Flight #97 - Highlight #01` and count separately for e
 the full flight's local record. Compilations use `Air75II - Compilation #01`, with an optional `--theme`. A compilation can use
 any list of flight folders. Use `--title` to edit either title and `--privacy` to override unlisted visibility.
 
+**Publish every x hours** uses the scheduler of YouTube: each clip is uploaded at once as private, with a
+[`status.publishAt`](https://developers.google.com/youtube/v3/docs/videos#status.publishAt) time. A job on this computer would need it to stay on.
+The clip record keeps this time in `publish_at`.
+
 Clip publication records go in `flights/shorts/`. The command also tags each YouTube upload with its number and cut identity
 so another computer can find it. Rendering the same cuts with a new name or soundtrack keeps the same identity. The command
 keeps the MP4 and JSON and leaves the full-flight playlist alone. If an upload was interrupted and has yet to appear on the channel,
@@ -159,5 +178,4 @@ The study scripts are in `output/shorts/study/` on the computer of the owner. Th
 
 ## Next steps
 
-1. **Ground Station.** Let the pilot select and order flight folders, render a highlight or compilation, review the clip and its editable title, and publish it. Reuse the CLI backends and their `JobObserver` callbacks for progress and cancellation.
-2. **Live verification.** When approved by the owner, upload one clip as unlisted and check its title, music credits, Shorts classification and saved upload record. Keep the offline preview and API simulations as the routine tests.
+1. **Live verification.** When approved by the owner, upload one clip as unlisted and check its title, music credits, Shorts classification and saved upload record. Then schedule one clip and check that YouTube makes it public at its time. Keep the offline preview and API simulations as the routine tests.

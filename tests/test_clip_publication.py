@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -15,13 +16,15 @@ class Channel:
     def __init__(self):
         self.videos = []
         self.calls = []
+        self.releases = []
         self.failure = None
 
     def uploaded_videos(self):
         return iter(self.videos)
 
-    def upload(self, path, title, description, privacy, cfg, progress, *, tags):
+    def upload(self, path, title, description, privacy, cfg, progress, *, tags, publish_at=None):
         self.calls.append((path, title, description, privacy, tags))
+        self.releases.append(publish_at)
         progress(0, 100)
         if self.failure:
             raise self.failure
@@ -160,3 +163,28 @@ def test_ineligible_video_is_rejected_before_connection(cfg, tmp_path, monkeypat
 def test_highlight_without_local_parent_number_is_rejected_before_connection(cfg, tmp_path) -> None:
     with pytest.raises(FpvError, match="Publish the full flight first"):
         publication.publish_clip(cfg, finished(tmp_path, "highlight"), client_factory=lambda _: pytest.fail("Connected"))
+
+
+def test_scheduled_clip_is_private_until_youtube_publishes_it(cfg, tmp_path) -> None:
+    path = finished(tmp_path, "compilation", "compilation")
+    channel = Channel()
+    at = datetime.now(timezone(timedelta(hours=2))).replace(microsecond=0) + timedelta(hours=6)
+    result = publication.publish_clip(cfg, path, privacy="public", publish_at=at, client_factory=lambda _: channel)
+    assert channel.calls[0][3] == result.privacy == "private"
+    assert channel.releases == [result.publish_at] and result.publish_at.endswith("+00:00")
+    assert result.scheduled == at
+    assert publication.load_publications(cfg.flights_dir / "shorts") == {publication.read_clip(path).identity: result}
+
+    # The same clip found on the channel by another attempt keeps the time that YouTube already has.
+    record, = (cfg.flights_dir / "shorts").glob("*.json")
+    data = json.loads(record.read_text(encoding="utf-8"))
+    record.write_text(json.dumps(data | {"youtube_id": None}), encoding="utf-8")
+    assert publication.publish_clip(cfg, path, client_factory=lambda _: channel) == result
+    assert len(channel.calls) == 1
+
+    record.write_text(json.dumps(data | {"publish_at": "2020-01-01T00:00:00+00:00"}), encoding="utf-8")
+    past, = publication.load_publications(cfg.flights_dir / "shorts").values()
+    assert past.scheduled is None
+    record.write_text(json.dumps(data | {"publish_at": "2020-01-01T00:00:00"}), encoding="utf-8")
+    with pytest.raises(FpvError, match="Cannot read clip publication"):
+        publication.load_publications(cfg.flights_dir / "shorts")

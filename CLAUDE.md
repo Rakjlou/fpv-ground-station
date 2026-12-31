@@ -53,12 +53,15 @@ any copies still needed by that plan before committing. Quitting cancels and joi
 before removing the cache. Import, render and publish can run together, with exclusive render, link and
 publish access to each recording. The cursor follows the imported folders through linking.
 Use the stub station in
-`scripts/tui_screenshots.py` to capture the review views.
+`scripts/tui_screenshots.py` to capture the review views. `desk.py` holds the shorts and the compilations: it joins the plans,
+the MP4s and the uploads by clip identity at each reload, and its queues share the "render" and "publish" workers with the
+flights. `clip_views.py` has their lines and panels. A flight or a compilation unfolds in the list, one at a time. `ClipDesk.todo` fills SHORTS TO DO.
 
 **Sync scope.** `sync.py` sends what it computed through `JobObserver.sync` (dataclasses in
 `sync_trace.py`), only to an observer with `wants_sync`, and without changing any result.
 `tui/scope.py` draws log decoding, frame timestamps and optical flow live, then the other scenes in slow motion, paced by
-their arrival times. `widgets.stacked` puts the pictures above the plots in a tall panel and beside them in a wide one. The replay (**V**) puts optical flow after the voltage. The last five traces stay on their recordings, in memory only.
+their arrival times. `figures.py` draws the search for shorts and
+the election of a compilation, and gives each type of figure its color and glyph. `plot.py` has the braille drawing that both use. `widgets.stacked` puts the pictures above the plots in a tall panel and beside them in a wide one. The replay (**V**) puts optical flow after the voltage. The last five traces stay on their recordings, in memory only.
 
 **`render`, `publish`, and `run` (`pipeline.py`)**
 - `sources.scan` lists `videos_dir` in natural-sort order (`PICT2` before `PICT10`). It returns usable sources, notes, folders ready for linking, and errors by path. The CLI uses `sources.discover` to require all folders to be usable before processing.
@@ -120,13 +123,13 @@ summary in a temporary connection. Opening an occupied port raises `PortBusy`.
 - `inspect_folder` returns the videos with durations and the usable logs numbered in flash order. It shares the clock reset rule with `flightdata.load_cycles`.
 - `apply_links` validates the complete mapping and checks the target folders. It writes the selected raw log bytes in flash order, renames the videos into numbered folders, then archives the full dump in `done/<folder>/`. If a step fails, it reverses the moves. It removes the original folder only when it has no visible entries left.
 
-**Shorts (`signals.py` → `highlights.py` → `shorts.py`)** render and publish through the CLI. The next development task is
-Ground Station integration. Read the [project status](docs/shorts.md#project-status) before changing them.
+**Shorts (`signals.py` → `highlights.py` → `shorts.py`)** render and publish through the CLI and the station. Read the [project status](docs/shorts.md#project-status) before changing them.
 - `signals.py` measures one value per frame from the logs, the points tracked by `compute_flow(tracks=...)` and the picture. `shorts.py` caches it in `output/shorts/cache/`. **Raise `SIGNALS_VERSION` with any change that can move a value.**
 - `highlights.py` is pure computation on these signals: events, interest, sequences with a score, clips and moments. It has no cache, so a change of threshold is quick to try. Its results must not depend on hash order.
+- `plans.py` saves the shorts of each flight (`flights/shorts/plans/`) and the compilations (`flights/compilations/`). `render_source` fills the first during the render, with `search_beside_render`.
 - `shorts.py` finds the flight folders, renders the clips and writes a JSON file beside each one. It reads the flight records and never writes them. `Part.flight` is the SHA-256 of the video, so it names the flight record.
 - `portrait.py` shares the full-flight OSD drawing code and follows the estimated path with a fixed-size volume. Both clip formats use the same cuts and audio filters from `render.py`. Compilations change songs at the picture cut.
-- `clip_publication.py` publishes single clips explicitly. It stores their numbers and upload IDs in `flights/shorts/`. It leaves the full-flight records and playlist in place.
+- `clip_publication.py` publishes single clips explicitly. It stores their numbers and upload IDs in `flights/shorts/`. With `publish_at`, YouTube makes the clip public later. It leaves the full-flight records and playlist in place.
 
 **YouTube (`youtube.py`)** uses the OAuth desktop flow with `client_secret.json` and `token.json`. The app is in "Testing" mode, so the refresh token expires every 7 days. `authorization` checks saved credentials and can refresh them without opening the browser. The explicit OAuth flow runs through `get_credentials`. Upload progress reports bytes sent and total bytes. The pipeline saves the returned video ID before forwarding the completion update. Tests mock the API.
 

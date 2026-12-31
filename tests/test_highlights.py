@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from fpv_ground_station.highlights import (
-    Event, Moment, analyse, find_moments, find_sequences, pick_moments, sequence_clip,
+    Event, Moment, analyse, find_moments, elect_moments, find_sequences, join_moments, sequence_clip,
 )
 from fpv_ground_station.overlay import FPS
 from fpv_ground_station.signals import Signals
@@ -133,14 +133,14 @@ def moment(start: float, end: float, score: float, kind: str = "gap", number: in
 
 
 def test_moments_a_few_seconds_apart_stay_in_one_cut() -> None:
-    kept = pick_moments([moment(10, 15, 6), moment(18, 22, 4.5), moment(40, 44, 4.5)], 4)
+    kept = join_moments(elect_moments([moment(10, 15, 6), moment(18, 22, 4.5), moment(40, 44, 4.5)], 4))
     assert [(m.start, m.end, len(m.events)) for m in kept] == [(10, 22, 2)]
 
 
 def test_compilation_prefers_variety_and_follows_the_flights() -> None:
     moments = [moment(10, 15, 3.0, "gap", 1), moment(30, 35, 2.9, "gap", 1), moment(50, 55, 2.6, "dive", 0)]
-    assert [(m.flight, m.start) for m in pick_moments(moments, 10)] == [(0, 50), (1, 10)]
+    assert [(m.flight, m.start) for m in join_moments(elect_moments(moments, 10))] == [(0, 50), (1, 10)]
 
 
 def test_nothing_to_pick() -> None:
-    assert pick_moments([], 60) == []
+    assert elect_moments([], 60) == []

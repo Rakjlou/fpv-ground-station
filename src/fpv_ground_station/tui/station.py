@@ -29,8 +29,9 @@ from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
 from ..state import State, file_sha256, load_state
 from ..sync import SyncError
+from .desk import ClipDesk, scan_clips, stored_source
 from .model import (PANELS, TICKABLE, Clip, DamageDraft, Device, ImportJob, ImportPlan, Job, Lane, Links, Log, Meter, Recording,
-                    Status, SyncTrace, Templates, metadata_error)
+                    Status, SyncTrace, Templates, error_text, metadata_error)
 
 POLL_SECONDS = 1
 PORT_RETRY_SECONDS = 4
@@ -47,10 +48,6 @@ SYNC_NAMES = {ImportDevice.CARD: "SD card", ImportDevice.DRONE: "Drone"}
 
 class Stopped(FpvError):
     """A worker reached a cancellation checkpoint."""
-
-
-def _error_text(error):
-    return (str(error) or type(error).__name__) if error else ""
 
 
 def _mount_stamp(root):
@@ -138,6 +135,7 @@ class Station:
         self._pictures = {}
         self._render_queue = deque()
         self._traced = []
+        self.desk = ClipDesk(self)
         self._linking = self._previewing = None
         self._auto_folders = set()
         self._archiving = None  # the recording being moved to archive/
@@ -172,7 +170,7 @@ class Station:
     def _finish(self, name, finished, result, error):
         self.working.pop(name)
         if error:
-            self.add_event(_error_text(error))
+            self.add_event(error_text(error))
         finished(result, error)
 
     def start(self):
@@ -193,6 +191,8 @@ class Station:
             self._next_poll = self.clock() + POLL_SECONDS
             self._poll()
         self._start_next_render()
+        if self.cfg is not None and not self.config_error and self._loaded == self._revision:
+            self.desk.advance()
         self._save_settings()
         if allow_flow:
             self.advance_flow()
@@ -348,7 +348,7 @@ class Station:
                     records.append(Recording(item.relative, status, clip, item, digest, current.render,
                                              current.upload, image, selected=status in TICKABLE))
                 except Exception as exc:
-                    records.append(Recording(item.relative, Status.PROBLEM, problem=_error_text(exc)))
+                    records.append(Recording(item.relative, Status.PROBLEM, problem=error_text(exc)))
             records.extend(Recording(path.name, Status.LINK, folder=path) for path in result.needs_link)
             records.extend(Recording(path.name, Status.PROBLEM, problem=str(exc), folder=path)
                            for path, exc in result.errors.items())
@@ -363,10 +363,11 @@ class Station:
                 names.add(name)
                 records.append(Recording(name, Status.PUBLISHED if upload.playlist_item_id else Status.PROBLEM,
                                          digest=digest, upload=upload, source_name=source, selected=False,
+                                         stored=stored_source(cfg, source),
                                          saved_render=state.flights[digest].render,
                                          problem="Source missing. Restore it to resume."))
             self._media_cache, self._image_cache = cache, images
-            return records, result.notes
+            return records, result.notes, scan_clips(cfg)
 
         def apply_config(cfg, state):
             if revision != self._revision:
@@ -395,9 +396,9 @@ class Station:
                 return
             self._loaded = revision
             if error:
-                self.config_error = _error_text(error)
+                self.config_error = error_text(error)
                 return
-            records, notes = result
+            records, notes, clips = result
             previous = {r.name: r for r in self.recordings}
             for i, record in enumerate(records):
                 old = previous.get(record.name)
@@ -409,7 +410,7 @@ class Station:
                     if old.saved_render != record.saved_render:
                         old.drop_preview()
                         old.thumbnail_index = None
-                    old.source, old.clip = record.source, record.clip
+                    old.source, old.stored, old.clip = record.source, record.stored, record.clip
                     old.saved_render, old.upload = record.saved_render, record.upload
                     # The preview worker may have a newer JPEG than the scan.
                     if self._previewing is not old and not old.preview:
@@ -420,6 +421,7 @@ class Station:
                     records[i] = old
             records.extend(r for r in self.active_recordings if not any(current.name == r.name for current in records))
             self.recordings = records
+            self.desk.apply(clips)
             for note in notes:
                 self.add_event(note)
             waiting = [r for r in records if r.status == Status.READY and r.source.folder in self._auto_folders]
@@ -431,7 +433,8 @@ class Station:
     @property
     def running(self):
         return self.importing or bool(self.working.keys() - {
-            "poll", "card", "probe", "reload", "preview", "account", "picture", *SYNC_WORKERS.values(),
+            "poll", "card", "probe", "reload", "preview", "account", "picture", "plans", "clip-preview",
+            *SYNC_WORKERS.values(),
         })
 
     @property
@@ -473,6 +476,8 @@ class Station:
             lane.cancelled.set()
         self.stop_render(clear_queue=True)
         self.stop_publish()
+        self.desk.stop()
+        self.desk.stop_publish()
         return True
 
     def close(self):
@@ -782,10 +787,10 @@ class Station:
                     removed = _mount_stamp(root) != mount if clip else port not in msp.stm32_ports()
                 except OSError:
                     removed = False
-                return None, "" if removed else _error_text(exc), removed
+                return None, "" if removed else error_text(exc), removed
 
         def finished(result, error):
-            staged, failure, removed = result if result is not None else (None, _error_text(error), False)
+            staged, failure, removed = result if result is not None else (None, error_text(error), False)
             if self.lanes[device] is not lane or self.stopping or (clip and epoch != self._card_epoch):
                 if staged and folder == self.staging:
                     staged.path.unlink(missing_ok=True)
@@ -979,7 +984,7 @@ class Station:
         def finished(result, error):
             with self._erase_lock:
                 self._erase_started = False
-            job.done, job.error = True, _error_text(error)
+            job.done, job.error = True, error_text(error)
             if error:
                 self._probe_after = 0  # the commit may have failed because the flash changed
             for device, lamp in ((ImportDevice.CARD, self.card), (ImportDevice.DRONE, self.drone)):
@@ -1122,7 +1127,7 @@ class Station:
                 and (record.digest == other.digest or record.source.output_name == other.source.output_name))
         ) for other in (*self.active_recordings, self._previewing, self._archiving)) or bool(
             self._linking is not None and record.source and record.source.folder == self._linking
-        )
+        ) or self.desk.busy(record.digest)
 
     def start_render(self, records):
         for r in records:
@@ -1133,7 +1138,7 @@ class Station:
                 self._render_queue.append(r.name)
 
     def _start_next_render(self):
-        if self.active(Status.RENDERING) is not None or not self._render_queue or self._loaded != self._revision:
+        if "render" in self.working or not self._render_queue or self._loaded != self._revision:
             return
         record = self.get(self._render_queue.popleft())
         if record is None or record.status != Status.QUEUED:
@@ -1148,7 +1153,7 @@ class Station:
         replay, record.trace = record.trace, SyncTrace()
         record.status = Status.RENDERING
         job.begin("PREPARE")
-        observer = StationObserver(self, job, record)
+        observer = self.observe(job, record)
 
         def work():
             binaries = media.resolve_binaries(cfg)
@@ -1165,11 +1170,14 @@ class Station:
             return saved, index
 
         def finished(result, error):
-            job.done, job.error = True, _error_text(error)
+            job.done, job.error = True, error_text(error)
             record.render_frame = None
             record.sync_failed = isinstance(error, SyncError)
-            if not record.sync_failed and not record.trace.has_replay and replay.has_replay:
-                record.trace = replay  # this render reused the clock of the sync that it shows
+            if not record.sync_failed and not record.trace.has_sync and replay.has_replay:
+                # This render reused the clock of the sync that the earlier trace shows.
+                for at, item in record.trace.later:
+                    replay.add(item, at)
+                record.trace = replay
             record.trace.thin()  # a render that failed during optical flow ends the stage too
             record.status = Status.FAILED if error else Status.RENDERED
             if not error:
@@ -1219,7 +1227,7 @@ class Station:
         flight = self.state.flights[record.digest]
 
         def finished(shocks, error):
-            self.damage_error = _error_text(error)
+            self.damage_error = error_text(error)
             if not error:
                 self.damage = DamageDraft.build(record.name, shocks, flight.crashes)
 
@@ -1236,7 +1244,7 @@ class Station:
         cfg, crashes = self.cfg, self.damage.result
 
         def finished(_, error):
-            self.damage_error = _error_text(error)
+            self.damage_error = error_text(error)
             if not error:
                 self.damage = None
             self.reload()
@@ -1284,7 +1292,7 @@ class Station:
 
         def finished(result, error):
             self._linking = None
-            self.links, self.link_error = result, _error_text(error)
+            self.links, self.link_error = result, error_text(error)
 
         self._submit("link", work, finished)
 
@@ -1299,7 +1307,7 @@ class Station:
 
         def finished(result, error):
             self._linking = None
-            self.link_error = _error_text(error)
+            self.link_error = error_text(error)
             if not error:
                 self.links = None
                 if room.folder in self._auto_folders:
@@ -1329,7 +1337,7 @@ class Station:
 
         def finished(result, error):
             if error:
-                self.youtube.lamp, self.youtube.detail = "attention", _error_text(error)
+                self.youtube.lamp, self.youtube.detail = "attention", error_text(error)
             else:
                 status, channel, self.playlists = result
                 detail = "Signed in" if status == "ready" else status.capitalize()
@@ -1407,7 +1415,7 @@ class Station:
             self.youtube.lamp, self.youtube.detail = "attention", str(error)
 
     def can_publish(self, record):
-        return (not self.config_error and self.active(Status.PUBLISHING) is None and not self.conflict(record)
+        return (not self.config_error and "publish" not in self.working and not self.conflict(record)
                 and record.status in (Status.RENDERED, Status.RESUME) and self.cfg and self.cfg.playlist_id
                 and self.get(record.name) is record and self._loaded == self._revision
                 and "settings" not in self.working and "account" not in self.working)
@@ -1426,7 +1434,7 @@ class Station:
         job = record.publish = Job()
         job.begin("PREPARE")
         record.status = Status.PUBLISHING
-        observer = StationObserver(self, job)
+        observer = self.observe(job)
 
         def work():
             state = load_state(cfg.flights_dir)
@@ -1439,7 +1447,7 @@ class Station:
             )
 
         def finished(result, error):
-            job.done, job.error = True, _error_text(error)
+            job.done, job.error = True, error_text(error)
             record.status = Status.RENDERED if error else Status.PUBLISHED
             if error:
                 self.stop_flow(job.error)
@@ -1448,7 +1456,7 @@ class Station:
                     record.review_number, record.preview = preview.index, None
                     self.retry_preview(record)
             else:
-                record.upload = result
+                record.upload, record.selected = result, False
                 self.last_upload = record
                 if self.batch and self.batch[0] is record:
                     self.batch.popleft()
@@ -1525,6 +1533,10 @@ class Station:
             self.reload()
 
         self._submit("music", work, finished)
+
+    def observe(self, job, traced=None):
+        """Follow a job. `traced` shows its scenes."""
+        return StationObserver(self, job, traced)
 
     def open(self, target):
         def work():

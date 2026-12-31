@@ -1,7 +1,11 @@
 """Make short videos from archived flights: the highlights of one flight, or a compilation of several flights.
 
 The search needs the blackbox logs, so it only works on flight folders. It reads them from videos/, done/ or archive/ and
-never changes them or the flight records. The measurements of a flight take minutes, so they are cached next to the clips.
+never changes them or the flight records. The measurements of a flight take a while, so they are cached next to the clips.
+
+The search and the render are separate. `plan_flight` and `plan_compilation` choose the cuts (see plans.py), and `render_clip`
+makes a video of them. The render of a full flight runs the search with `search_beside_render`, because it already has the
+decoded logs, the clock and the optical flow.
 
 Each clip has a JSON file beside it. For each part of the clip, it names the flight by the SHA-256 of its video, which is
 also the name of its record in flights/, and gives the position in the source video. This is the link to the full flight:
@@ -12,7 +16,10 @@ import json
 import random
 import re
 import subprocess
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -22,23 +29,29 @@ import numpy as np
 from .config import Config, parse_aspect
 from .console import JobObserver, format_clock
 from .errors import FpvError
-from . import portrait
+from . import highlights, portrait
 from .flightdata import Flight, load_cycles
-from .highlights import Analysis, Event, Moment, analyse, find_moments, find_sequences, pick_moments, sequence_clip
+from .highlights import (Analysis, Event, Moment, analyse, elect_moments, find_moments, find_sequences, join_moments,
+                         sequence_clip)
 from .media import count_video_packets, ffmpeg_error, natural_key, resolve_binaries, run_ffmpeg, video_duration
 from .overlay import FPS, OverlayRenderer
 from .pipeline import measure_clocks, read_motion, render_tracks, saved_clocks, source_digest
+from .plans import MIN_SCORE, FlightPlan, PlannedCut, compilation_name, load_flight_plans, save_flight_plan, shorts_dir, signals_path
 from .render import FrameCut, _run_with_frames, add_soundtrack, cut_pictures
-from .signals import SIGNALS_VERSION, load_signals, measure, require_fields, save_signals
+from .signals import SIGNALS_VERSION, Signals, load_signals, measure, require_fields, save_signals
 from .sources import Source, flight_source, video_extensions
 from .soundtrack import pick_excerpt, pick_random
 from .state import FlightRecord, SavedSync, _read_sync, load_state, logs_digest, write_text_atomic
 from .sync import SYNC_VERSION, ClockModel, SyncError, TrackedPoints, align
+from .sync_trace import CompilationTrace, ElectedFlight, HighlightTrace
 from .tracks import Track
 
 MANIFEST_VERSION = 1
 HEIGHT = 720   # px, the DVR records 576 lines
 CRF = 18       # x264 quality, close to the noise of the analog video
+TRACE_STEP = 3  # frames between two samples of the search shown in the ground station
+
+type Aligned = tuple[list[Flight], ClockModel, float]  # the armings, their clock and the length of the video
 
 
 @dataclass
@@ -61,19 +74,26 @@ class _Flight:
     item: Source
     digest: str
     youtube_id: str | None
-    analysis: Analysis
     logs: str
     sync: SavedSync | None
-    aligned: tuple[list[Flight], ClockModel, float] | None = None
+    analysis: Analysis | None = None  # only for a search
+    aligned: Aligned | None = None
 
-    def part(self, start: float, end: float, kind: str, score: float, events: Iterable[Event], output_start: float) -> Part:
-        return Part(self.digest, self.item.relative, self.youtube_id,
-                    round(start, 3), round(end, 3), round(output_start, 3), kind, round(score, 1), list(events))
+    @property
+    def key(self) -> str:
+        return signals_key(self.logs)
+
+    def cut(self, start: float, end: float, kind: str, score: float, events: Iterable[Event]) -> PlannedCut:
+        return PlannedCut.build(self.digest, start, end, kind, score, events)
+
+    def short(self, sequence: highlights.Sequence) -> PlannedCut:
+        return self.cut(*sequence_clip(self.analysis, sequence), sequence.type, sequence.score, sequence.events)
 
 
-def shorts_dir(cfg: Config, *, vertical: bool = False) -> Path:
-    directory = cfg.output_dir / "shorts"
-    return directory / "vertical" if vertical else directory
+
+def signals_key(logs: str) -> str:
+    """Name what the measurements of a flight depend on, besides its video."""
+    return f"{SIGNALS_VERSION}-{SYNC_VERSION}-{logs}"
 
 
 def find_flights(cfg: Config, names: Iterable[str]) -> list[Source]:
@@ -103,7 +123,7 @@ def find_flights(cfg: Config, names: Iterable[str]) -> list[Source]:
 
 
 def _align_flight(cfg: Config, item: Source, digest: str, logs: str, sync: SavedSync | None, binaries: tuple[Path, Path],
-                  observer: JobObserver, *, tracks: list[TrackedPoints] | None = None) -> tuple[list[Flight], ClockModel, float]:
+                  observer: JobObserver, *, tracks: list[TrackedPoints] | None = None) -> Aligned:
     """Reuse validated clocks from the flight record or the shorts cache. A caller measuring signals also needs motion."""
     ffmpeg, ffprobe = binaries
     observer.check()
@@ -133,32 +153,148 @@ def _align_flight(cfg: Config, item: Source, digest: str, logs: str, sync: Saved
     return flights, clock, duration
 
 
-def _analyse_flight(cfg: Config, item: Source, records: dict[str, FlightRecord], binaries: tuple[Path, Path],
-                    observer: JobObserver, *, vertical: bool) -> _Flight:
-    """Measure and rate a flight, or use the measurements of an earlier run."""
+def _open_flight(item: Source, records: dict[str, FlightRecord], observer: JobObserver) -> _Flight:
     observer.check()
     digest = source_digest(item, observer.check)
     record = records.get(digest)
-    sync = record.sync if record is not None else None
-    logs = logs_digest(item.logs)
-    key = f"{SIGNALS_VERSION}-{SYNC_VERSION}-{logs}"
-    cache = shorts_dir(cfg) / "cache" / f"{digest}.npz"
-    signals = load_signals(cache, key)
-    aligned = None
-    if signals is None:
-        observer.message(f"{item.relative}: measuring the flight, this takes minutes the first time")
-        tracks: list[TrackedPoints] = []
-        aligned = _align_flight(cfg, item, digest, logs, sync, binaries, observer, tracks=tracks)
-        flights, clock, duration = aligned
-        flights = [replace(flight, t=np.asarray(clock.to_video(flight.t))) for flight in flights]
-        observer.stage("HIGHLIGHTS")
-        signals = measure(binaries[0], item.video, duration, flights, tracks, observer)
-        try:
-            save_signals(cache, signals, key)
-        except OSError as exc:
-            raise FpvError(f"Cannot write {cache}: {exc}") from exc
     youtube_id = record.upload.youtube_id if record is not None and record.upload is not None else None
-    return _Flight(item, digest, youtube_id, analyse(signals), logs, sync, aligned if vertical else None)
+    return _Flight(item, digest, youtube_id, logs_digest(item.logs), record.sync if record is not None else None)
+
+
+def _measure(cfg: Config, flight: _Flight, tracks: list[TrackedPoints], ffmpeg: Path, observer: JobObserver) -> Signals:
+    """Measure an aligned flight and cache the result."""
+    flights, clock, duration = flight.aligned
+    timed = [replace(arming, t=np.asarray(clock.to_video(arming.t))) for arming in flights]
+    signals = measure(ffmpeg, flight.item.video, duration, timed, tracks, observer)
+    cache = signals_path(cfg, flight.digest)
+    try:
+        save_signals(cache, signals, flight.key)
+    except OSError as exc:
+        raise FpvError(f"Cannot write {cache}: {exc}") from exc
+    return signals
+
+
+def _analyse_flight(cfg: Config, item: Source, records: dict[str, FlightRecord], binaries: tuple[Path, Path],
+                    observer: JobObserver) -> _Flight:
+    """Measure and rate a flight, or use the measurements of an earlier run."""
+    flight = _open_flight(item, records, observer)
+    signals = load_signals(signals_path(cfg, flight.digest), flight.key)
+    if signals is None:
+        observer.message(f"{item.relative}: measuring the flight, this takes a while the first time")
+        tracks: list[TrackedPoints] = []
+        flight.aligned = _align_flight(cfg, item, flight.digest, flight.logs, flight.sync, binaries, observer, tracks=tracks)
+        observer.stage("HIGHLIGHTS")
+        signals = _measure(cfg, flight, tracks, binaries[0], observer)
+    flight.analysis = analyse(signals)
+    return flight
+
+
+def _plan(flight: _Flight, *, min_score: float = MIN_SCORE, crashes: bool = False) -> FlightPlan:
+    found = find_sequences(flight.analysis, crashes=crashes)
+    shorts = tuple(flight.short(sequence) for sequence in found if sequence.score >= min_score)
+    return FlightPlan(flight.key, round(len(flight.analysis.signals) / FPS, 3),
+                      max((sequence.score for sequence in found), default=None), shorts)
+
+
+def _show_search(flight: _Flight, plan: FlightPlan, observer: JobObserver) -> None:
+    """Send what the search saw, with the pose of the drone if the flight has a clock."""
+    if not observer.wants_sync:
+        return
+    frames = len(flight.analysis.signals)
+    poses = {}
+    if flight.aligned is not None:
+        flights, clock, _ = flight.aligned
+        poses = {name: values[::TRACE_STEP].astype(np.float32) for name, values in
+                 zip(("rotation", "offset", "centre"), portrait.volume_poses(flights, clock, frames), strict=True)}
+    observer.sync(HighlightTrace(
+        plan.seconds, FPS / TRACE_STEP, flight.analysis.interest[::TRACE_STEP].astype(np.float32),
+        tuple(flight.analysis.events), tuple(find_sequences(flight.analysis)), plan.shorts, MIN_SCORE, **poses))
+
+
+def _summary(plan: FlightPlan) -> str:
+    best = "" if plan.best is None else f", the best sequence has a score of {plan.best:.1f}"
+    return f"{len(plan.shorts)} short(s) with a score of {MIN_SCORE:g} or more{best}"
+
+
+def plan_flight(cfg: Config, item: Source, observer: JobObserver = JobObserver()) -> FlightPlan:
+    """Find the shorts of a flight, show the search and save the plan."""
+    binaries = resolve_binaries(cfg)
+    flight = _analyse_flight(cfg, item, load_state(cfg.flights_dir).flights, binaries, observer)
+    if observer.wants_sync and flight.aligned is None:
+        try:
+            flight.aligned = _align_flight(cfg, item, flight.digest, flight.logs, flight.sync, binaries, observer)
+        except SyncError as exc:
+            observer.message(f"{item.relative}: the drone cannot be shown ({exc})")
+    plan = _plan(flight)
+    save_flight_plan(cfg, flight.digest, plan)
+    _show_search(flight, plan, observer)
+    observer.message(f"{item.relative}: {_summary(plan)}")
+    return plan
+
+
+def plan_measured_flight(cfg: Config, item: Source, digest: str) -> bool:
+    """Save the plan of a flight that an earlier run measured. This takes a fraction of a second."""
+    flight = _Flight(item, digest, None, logs_digest(item.logs), None)
+    signals = load_signals(signals_path(cfg, digest), flight.key)
+    if signals is None:
+        return False
+    flight.analysis = analyse(signals)
+    save_flight_plan(cfg, digest, _plan(flight))
+    return True
+
+
+class _BesideObserver(JobObserver):
+    """Follow the search during a render without changing the stage and the progress of that render."""
+
+    def __init__(self, observer: JobObserver):
+        self.wants_sync = observer.wants_sync
+        self.sync, self.parent = observer.sync, observer
+        self.stopped = threading.Event()
+
+    def check(self):
+        self.parent.check()
+        if self.stopped.is_set():
+            raise FpvError("the render stopped")
+
+
+@contextmanager
+def search_beside_render(cfg: Config, item: Source, digest: str, aligned: Aligned, tracks: list[TrackedPoints],
+                         binaries: tuple[Path, Path], observer: JobObserver) -> Iterator[None]:
+    """Find the shorts of a flight in a thread while the caller renders its frames.
+
+    `tracks` holds the points of an optical flow that just ran, or nothing if the render reused a saved clock.
+    The shorts are a bonus: a failure is only reported. Leaving the context waits for the search, which stops with the render.
+    """
+    beside = _BesideObserver(observer)
+
+    def search() -> str:
+        flight = _Flight(item, digest, None, logs_digest(item.logs), None, aligned=aligned)
+        signals = load_signals(signals_path(cfg, digest), flight.key)
+        if signals is None:
+            require_fields(aligned[0])
+            if not tracks:
+                read_motion(*binaries, item.video, aligned[2], beside, voltage=None, tracks=tracks)
+            signals = _measure(cfg, flight, tracks, binaries[0], beside)
+        tracks.clear()  # the render that follows takes minutes
+        flight.analysis = analyse(signals)
+        plan = _plan(flight)
+        if plan != load_flight_plans(cfg).get(digest):
+            save_flight_plan(cfg, digest, plan)
+        _show_search(flight, plan, beside)
+        return _summary(plan)
+
+    with ThreadPoolExecutor(1, thread_name_prefix="shorts") as pool:
+        found = pool.submit(search)
+        try:
+            yield
+        except BaseException:
+            beside.stopped.set()
+            raise
+        try:
+            observer.message(f"  {found.result()}")
+        except Exception as exc:  # whatever fails here, the full flight must be saved
+            observer.check()
+            observer.message(f"  No search for shorts: {exc}")
 
 
 def build_command(ffmpeg: Path, cuts: Sequence[FrameCut], width: int, output: Path) -> list[str]:
@@ -171,37 +307,37 @@ def build_command(ffmpeg: Path, cuts: Sequence[FrameCut], width: int, output: Pa
 def _portrait_telemetry(cfg: Config, flight: _Flight, binaries: tuple[Path, Path],
                         observer: JobObserver) -> portrait.Telemetry | None:
     try:
-        aligned = flight.aligned
-        if aligned is None:
-            aligned = _align_flight(cfg, flight.item, flight.digest, flight.logs, flight.sync, binaries, observer)
+        if flight.aligned is None:
+            flight.aligned = _align_flight(cfg, flight.item, flight.digest, flight.logs, flight.sync, binaries, observer)
     except SyncError as exc:
         # A previous measurement still supplies the cuts. Leave the telemetry blank if its clock cannot be verified.
         observer.message(f"{flight.item.relative}: telemetry unavailable ({exc})")
         return None
-    flights, clock, duration = aligned
+    flights, clock, duration = flight.aligned
     sticks = OverlayRenderer(flights, clock, duration, style="osd")
     return portrait.Telemetry(flights, clock, sticks)
 
 
-def _write_clip(cfg: Config, name: str, kind: str, parts: list[Part], videos: dict[str, Path], binaries: tuple[Path, Path],
-                observer: JobObserver, *, tracks: list[Track], rng: random.Random,
-                telemetry: dict[str, portrait.Telemetry | None] | None = None) -> Path:
+def _render_clip(cfg: Config, name: str, kind: str, planned: Sequence[PlannedCut], flights: dict[str, _Flight],
+                 binaries: tuple[Path, Path], observer: JobObserver, *, vertical: bool, tracks: list[Track],
+                 rng: random.Random) -> Path:
     """Render a clip, verify it, then write its JSON file."""
-    vertical = telemetry is not None
+    telemetry = {digest: _portrait_telemetry(cfg, flights[digest], binaries, observer)
+                 for digest in dict.fromkeys(cut.flight for cut in planned)} if vertical else None
     output = shorts_dir(cfg, vertical=vertical) / f"{name}.mp4"
     part_file = output.with_suffix(".mp4.part")
     picture_file = output.with_suffix(".picture.part")
     cuts: list[FrameCut] = []
-    exact = []
+    parts = []
     frame = 0
-    for part in parts:
-        first, stop = round(part.start * FPS), round(part.end * FPS)
-        video = videos[part.flight]
+    for cut in planned:
+        flight = flights[cut.flight]
+        _, first, stop = cut.frames
         if not 0 <= first < stop:
-            raise FpvError(f"Invalid frame range for {video}: {first} to {stop}.")
-        cuts.append(FrameCut(video, first, stop))
-        exact.append(replace(part, start=round(first / FPS, 3), end=round(stop / FPS, 3),
-                             output_start=round(frame / FPS, 3)))
+            raise FpvError(f"Invalid frame range for {flight.item.video}: {first} to {stop}.")
+        cuts.append(FrameCut(flight.item.video, first, stop))
+        parts.append(Part(cut.flight, flight.item.relative, flight.youtube_id, cut.start, cut.end, round(frame / FPS, 3),
+                          cut.type, cut.score, list(cut.events)))
         frame += stop - first
     duration = frame / FPS
     ffmpeg, ffprobe = binaries
@@ -222,7 +358,7 @@ def _write_clip(cfg: Config, name: str, kind: str, parts: list[Part], videos: di
             raise FpvError(f"Got {frames} frame(s) in {output.name}, expected {frame}.")
         observer.check()
         observer.stage("SOUNDTRACK")
-        part_entries = [asdict(part) for part in exact]
+        part_entries = [asdict(part) for part in parts]
         if kind == "compilation":
             pieces = []
             previous = None
@@ -265,6 +401,22 @@ def _remove_old_shorts(directory: Path, name: str, count: int) -> None:
             manifest.unlink()
 
 
+def short_name(item: Source, number: int) -> str:
+    return f"{item.output_name}_{number:02d}"
+
+
+def render_clip(cfg: Config, name: str, kind: str, cuts: Sequence[PlannedCut], items: Iterable[Source],
+                observer: JobObserver = JobObserver()) -> Path:
+    """Render the portrait clip of a plan. `items` are the flights that its cuts come from."""
+    binaries = resolve_binaries(cfg)
+    records = load_state(cfg.flights_dir).flights
+    flights = {flight.digest: flight for flight in (_open_flight(item, records, observer) for item in items)}
+    if missing := {cut.flight for cut in cuts} - flights.keys():
+        raise FpvError(f"{len(missing)} video(s) of this clip changed since its cuts were chosen. Search the flight again.")
+    return _render_clip(cfg, name, kind, cuts, flights, binaries, observer, vertical=True,
+                        tracks=render_tracks(cfg, observer.message), rng=random.Random())
+
+
 def make_shorts(cfg: Config, name: str, *, min_score: float, crashes: bool = False, vertical: bool = False,
                 observer: JobObserver = JobObserver()) -> list[Path]:
     """Write one clip for each sequence of a flight that reaches the score. A flight can have none."""
@@ -272,25 +424,69 @@ def make_shorts(cfg: Config, name: str, *, min_score: float, crashes: bool = Fal
     if len(items) > 1:
         raise FpvError(f"{name} matches {len(items)} flights. Give one flight.")
     binaries = resolve_binaries(cfg)
-    flight = _analyse_flight(cfg, items[0], load_state(cfg.flights_dir).flights, binaries, observer, vertical=vertical)
-    found = find_sequences(flight.analysis, crashes=crashes)
-    kept = [sequence for sequence in found if sequence.score >= min_score]
-    best = f", the best has a score of {max(s.score for s in found):.1f}" if found else ""
-    observer.message(f"{items[0].relative}: {len(kept)} of {len(found)} sequence(s) reach a score of {min_score:g}{best}")
-    tracks = render_tracks(cfg, observer.message) if kept else []
+    flight = _analyse_flight(cfg, items[0], load_state(cfg.flights_dir).flights, binaries, observer)
+    plan = _plan(flight, min_score=min_score, crashes=crashes)
+    best = f", the best has a score of {plan.best:.1f}" if plan.best is not None else ""
+    observer.message(f"{items[0].relative}: {len(plan.shorts)} sequence(s) reach a score of {min_score:g}{best}")
+    tracks = render_tracks(cfg, observer.message) if plan.shorts else []
     rng = random.Random()
-    telemetry = {flight.digest: _portrait_telemetry(cfg, flight, binaries, observer)} if vertical and kept else None
     outputs = []
-    for number, sequence in enumerate(kept, 1):
-        start, end = sequence_clip(flight.analysis, sequence)
-        part = flight.part(start, end, sequence.type, sequence.score, sequence.events, 0)
-        output = _write_clip(cfg, f"{items[0].output_name}_{number:02d}", "sequence", [part],
-                             {flight.digest: items[0].video}, binaries, observer, tracks=tracks, rng=rng, telemetry=telemetry)
-        observer.message(f"  {output.name}: {format_clock(round(start))}-{format_clock(round(end))}, score {sequence.score:.1f}, "
-                         f"{_describe(sequence.events)}")
+    for number, cut in enumerate(plan.shorts, 1):
+        output = _render_clip(cfg, short_name(items[0], number), "sequence", [cut], {flight.digest: flight}, binaries,
+                              observer, vertical=vertical, tracks=tracks, rng=rng)
+        observer.message(f"  {output.name}: {format_clock(round(cut.start))}-{format_clock(round(cut.end))}, "
+                         f"score {cut.score:.1f}, {_describe(cut.events)}")
         outputs.append(output)
     _remove_old_shorts(shorts_dir(cfg, vertical=vertical), items[0].output_name, len(outputs))
     return outputs
+
+
+def _choose_cuts(flights: list[_Flight], *, length: float, min_score: float, observer: JobObserver) -> list[PlannedCut]:
+    """Elect the best moments of several flights and show the election."""
+    pools: list[list[Moment]] = []
+    sequences = []
+    for i, flight in enumerate(flights):
+        good = [sequence for sequence in find_sequences(flight.analysis) if sequence.score >= min_score]
+        observer.message(f"{flight.item.relative}: {len(good)} sequence(s)")
+        sequences.append(good)
+        pools.append([moment for sequence in good for moment in find_moments(flight.analysis, sequence, i)])
+    elected = elect_moments([moment for pool in pools for moment in pool], length)
+    if not elected:
+        raise FpvError(f"No moment of these flights reaches a score of {min_score:g}.")
+    kept = [(moment.flight, flights[moment.flight].cut(moment.start, moment.end, moment.type, moment.score, moment.events))
+            for moment in join_moments(elected)]
+    if observer.wants_sync:
+        rank = {id(moment): i for i, moment in enumerate(elected, 1)}
+        observer.sync(CompilationTrace(tuple(
+            ElectedFlight(
+                flight.item.relative, len(flight.analysis.signals) / FPS,
+                flight.analysis.interest[::TRACE_STEP].astype(np.float32),
+                tuple(map(flight.short, good)),
+                tuple(pool), tuple(rank.get(id(moment), 0) for moment in pool),
+                tuple(cut for index, cut in kept if index == i))
+            for i, (flight, good, pool) in enumerate(zip(flights, sequences, pools, strict=True))
+        ), sum(cut.seconds for _, cut in kept)))
+    return [cut for _, cut in kept]
+
+
+def _analyse_flights(cfg: Config, items: Iterable[Source], binaries: tuple[Path, Path], observer: JobObserver,
+                     *, keep_logs: bool) -> list[_Flight]:
+    """Rate several flights. Their decoded logs take a lot of memory, so keep them only for the portrait telemetry."""
+    records = load_state(cfg.flights_dir).flights
+    flights = []
+    for item in items:
+        flight = _analyse_flight(cfg, item, records, binaries, observer)
+        if not keep_logs:
+            flight.aligned = None
+        flights.append(flight)
+    return flights
+
+
+def plan_compilation(cfg: Config, items: Iterable[Source], *, length: float,
+                     observer: JobObserver = JobObserver()) -> tuple[PlannedCut, ...]:
+    """Choose the cuts of a compilation, in the order of the flights."""
+    flights = _analyse_flights(cfg, items, resolve_binaries(cfg), observer, keep_logs=False)
+    return tuple(_choose_cuts(flights, length=length, min_score=MIN_SCORE, observer=observer))
 
 
 def make_compilation(cfg: Config, names: Iterable[str], *, length: float, min_score: float, name: str | None = None,
@@ -301,36 +497,16 @@ def make_compilation(cfg: Config, names: Iterable[str], *, length: float, min_sc
         raise FpvError(f"Invalid name {name!r}. Give a file name without a folder.")
     items = find_flights(cfg, names)
     binaries = resolve_binaries(cfg)
-    records = load_state(cfg.flights_dir).flights
-    flights: list[_Flight] = []
-    moments: list[Moment] = []
-    for item in items:
-        flight = _analyse_flight(cfg, item, records, binaries, observer, vertical=vertical)
-        sequences = [sequence for sequence in find_sequences(flight.analysis) if sequence.score >= min_score]
-        observer.message(f"{item.relative}: {len(sequences)} sequence(s)")
-        for sequence in sequences:
-            moments += find_moments(flight.analysis, sequence, len(flights))
-        flights.append(flight)
-    kept = pick_moments(moments, length)
-    if not kept:
-        raise FpvError(f"No moment of these flights reaches a score of {min_score:g}.")
-    tracks = render_tracks(cfg, observer.message)
-    parts: list[Part] = []
-    position = 0.0
-    for moment in kept:
-        parts.append(flights[moment.flight].part(moment.start, moment.end, moment.type, moment.score, moment.events, position))
-        position += parts[-1].end - parts[-1].start
+    flights = _analyse_flights(cfg, items, binaries, observer, keep_logs=vertical)
+    cuts = _choose_cuts(flights, length=length, min_score=min_score, observer=observer)
     if name is None:
-        first, last = (item.folder.name for item in (items[0], items[-1]))
-        name = f"compilation_{first}" if first == last else f"compilation_{first}_to_{last}"
-    by_digest = {f.digest: f for f in flights}
-    telemetry = None
-    if vertical:
-        telemetry = {digest: _portrait_telemetry(cfg, by_digest[digest], binaries, observer)
-                     for digest in dict.fromkeys(part.flight for part in parts)}
-    output = _write_clip(cfg, name, "compilation", parts, {key: f.item.video for key, f in by_digest.items()},
-                         binaries, observer, tracks=tracks, rng=random.Random(), telemetry=telemetry)
-    for part in parts:
-        observer.message(f"  {format_clock(round(part.output_start))} {part.source} {format_clock(round(part.start))}-"
-                         f"{format_clock(round(part.end))}, {_describe(part.events)}")
+        name = compilation_name(items[0].folder.name, items[-1].folder.name)
+    by_digest = {flight.digest: flight for flight in flights}
+    output = _render_clip(cfg, name, "compilation", cuts, by_digest, binaries, observer, vertical=vertical,
+                          tracks=render_tracks(cfg, observer.message), rng=random.Random())
+    position = 0.0
+    for cut in cuts:
+        observer.message(f"  {format_clock(round(position))} {by_digest[cut.flight].item.relative} "
+                         f"{format_clock(round(cut.start))}-{format_clock(round(cut.end))}, {_describe(cut.events)}")
+        position += cut.seconds
     return output

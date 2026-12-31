@@ -4,6 +4,7 @@ import random
 import shutil
 import stat
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -229,16 +230,19 @@ def flight_shocks(item: Source, duration: float, sync: SavedSync | None) -> list
 
 def _clocks(
     item: Source, digest: str, duration: float, cycles: list, *,
-    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver,
+    state: State, binaries: tuple[Path, Path], resync: bool, observer: JobObserver, tracks: list,
 ) -> list:
-    """Return the clock of each power cycle, saved by an earlier render of the same logs or found now."""
+    """Return the clock of each power cycle, saved by an earlier render of the same logs or found now.
+
+    A new sync adds the points of its optical flow to `tracks`, for the search for shorts.
+    """
     from .sync import SYNC_VERSION
 
     logs = logs_digest(item.logs)
     if not resync and (saved := saved_clocks(state.flights[digest].sync, logs, cycles)) is not None:
         observer.message("  Already synchronized, using the saved clock")
         return saved
-    clocks = measure_clocks(*binaries, item.video, duration, cycles, observer)
+    clocks = measure_clocks(*binaries, item.video, duration, cycles, observer, tracks=tracks)
     # Save the clock now: a render stopped or failed later must not cost the analysis again.
     state.update(digest, sync=SavedSync(SYNC_VERSION, logs, [clock and asdict(clock) for clock in clocks]))
     return clocks
@@ -248,11 +252,15 @@ def _prepare_overlay(
     cfg: Config, item: Source, digest: str, duration: float, *,
     state: State, binaries: tuple[Path, Path], resync: bool, crashes: list[Crash], observer: JobObserver,
 ):
-    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters."""
+    """Synchronize the blackbox logs, find idle footage to cut, and prepare panels and chapters.
+
+    Also return the search for shorts, a context in which to render the frames.
+    """
     # Defer importing NumPy, OpenCV, and Pillow until processing a flight folder
     from .chapters import build_chapters, format_chapters
     from .flightdata import load_cycles
     from .overlay import FPS, OverlayRenderer, frame_count
+    from .shorts import search_beside_render
     from .sync import align
     from .trim import build_timeline
 
@@ -264,7 +272,9 @@ def _prepare_overlay(
     observer.message(f"    {sum(map(len, cycles))} flight(s), {armed:.0f} s armed")
 
     observer.check()
-    clocks = _clocks(item, digest, duration, cycles, state=state, binaries=binaries, resync=resync, observer=observer)
+    tracks: list = []
+    clocks = _clocks(item, digest, duration, cycles, state=state, binaries=binaries, resync=resync, observer=observer,
+                     tracks=tracks)
     flights, clock = align(cycles, clocks)
 
     timeline = None
@@ -290,7 +300,8 @@ def _prepare_overlay(
     )
     observer.message(f"  {len(chapters)} chapter(s)" if chapters else
                      "  No chapters (YouTube requires three or more, each at least 10 s long)")
-    return renderer, format_chapters(chapters)
+    search = search_beside_render(cfg, item, digest, (flights, clock, duration), tracks, binaries, observer)
+    return renderer, format_chapters(chapters), search
 
 
 def next_index(cfg: Config, state: State, playlist: Iterable[youtube.PlaylistVideo]) -> int:
@@ -395,11 +406,12 @@ def render_source(
     duration = video_duration(ffprobe, item.video)
     overlay = None
     chapters = ""
+    search = nullcontext()
     logs = _shown_logs(item, cfg.overlay_style)
     if logs:
         observer.message(f"{label} ({format_clock(round(duration))}): flight folder")
-        overlay, chapters = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
-                                             resync=resync, crashes=crashes, observer=observer)
+        overlay, chapters, search = _prepare_overlay(cfg, item, digest, duration, state=state, binaries=binaries,
+                                                     resync=resync, crashes=crashes, observer=observer)
     timeline = overlay.timeline if overlay is not None else None
     output_duration = timeline.duration if timeline is not None else duration
     observer.stage("SOUNDTRACK")
@@ -407,10 +419,11 @@ def render_source(
     observer.stage("COPY" if overlay is None else "FRAMES")
     if overlay is not None:
         observer.message("  Rendering 1920x1080 video with telemetry (H.264)")
-    rendered = render_video(
-        ffmpeg, ffprobe, item.video, selected, cfg, overlay=overlay, name=item.output_name,
-        observer=observer,
-    )
+    with search:
+        rendered = render_video(
+            ffmpeg, ffprobe, item.video, selected, cfg, overlay=overlay, name=item.output_name,
+            observer=observer,
+        )
     try:
         size = rendered.stat().st_size
     except OSError as exc:

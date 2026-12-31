@@ -9,6 +9,7 @@ import yaml
 
 from fpv_ground_station import cli, shorts
 from fpv_ground_station.config import Config
+from fpv_ground_station.console import JobObserver
 from fpv_ground_station.errors import FpvError
 from fpv_ground_station.flightdata import Flight, body_to_earth
 from fpv_ground_station.highlights import Analysis, Event, Moment, Sequence, analyse
@@ -16,8 +17,9 @@ from fpv_ground_station.media import count_video_packets, probe
 from fpv_ground_station.osd_voltage import VoltageReader
 from fpv_ground_station.overlay import FPS, OverlayRenderer
 from fpv_ground_station.portrait import FLIGHT_LIMIT, PIPE_H, STRIP_W, VOLUME_SIZE, Cut, PortraitFrames, Telemetry
-from fpv_ground_station.portrait import _poses, _volume_centres, _world_points
-from fpv_ground_station.shorts import find_flights, make_compilation, make_shorts
+from fpv_ground_station.portrait import _poses, _volume_centres, world_points
+from fpv_ground_station.plans import CompilationPlan, load_compilations, load_flight_plans, save_compilation
+from fpv_ground_station.shorts import find_flights, make_compilation, make_shorts, plan_measured_flight, render_clip, search_beside_render
 from fpv_ground_station.signals import _camera_rotation, _rays, load_signals, measure, save_signals
 from fpv_ground_station.state import State, Upload, file_sha256
 from fpv_ground_station.sync import ClockModel, SyncError, compute_flow
@@ -189,8 +191,8 @@ def test_portrait_volume_follows_a_long_dive_with_world_fixed_points() -> None:
     np.testing.assert_array_equal(centres[:4], np.zeros((4, 3)))
     assert centres[-1, 0] < -9 and centres[-1, 2] < -7
     assert np.all(np.abs(path - centres) <= FLIGHT_LIMIT + 1e-12)
-    local0, _ = _world_points(centres[0])
-    local1, _ = _world_points(centres[12])
+    local0, _ = world_points(centres[0])
+    local1, _ = world_points(centres[12])
     origin = np.flatnonzero(np.isclose(local1 + centres[12], 0).all(axis=1)).item()
     assert np.isclose(local0, 0).all(axis=1).any() and local1[origin, 2] > 0
 
@@ -296,3 +298,54 @@ def test_cli_passes_the_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                      (["a", "b"], {"length": 60, "min_score": 3, "name": "x", "vertical": False})]
     assert cli.main(["shorts", "a", "--min-score", "0", "--config", str(config)]) == 1
     capsys.readouterr()
+
+
+def test_plan_of_a_measured_flight_and_its_render(analysed: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shorts, "find_sequences", two_sequences)
+    item, = find_flights(analysed, ["flight_1"])
+    digest = file_sha256(item.video)
+    assert plan_measured_flight(analysed, item, digest)
+    plan = load_flight_plans(analysed)[digest]
+    assert plan.best == 4 and [(cut.type, cut.start, cut.end) for cut in plan.shorts][0] == ("gap", 4, 9)
+    # The command line names the same clip, so its video and its upload belong to this short.
+    monkeypatch.setattr(shorts, "_render_clip", lambda cfg, name, kind, planned, *a, **k: [cut.frames for cut in planned])
+    assert render_clip(analysed, "x", "sequence", plan.shorts[:1], [item]) == [plan.shorts[0].frames]
+    (analysed.flights_dir / "shorts" / "plans" / f"{digest}.json").write_text("{", encoding="utf-8")
+    assert load_flight_plans(analysed) == {}
+
+    monkeypatch.setattr(shorts, "load_signals", lambda path, key: None)
+    assert not plan_measured_flight(analysed, item, digest)
+
+
+def test_compilation_plan_round_trip(tmp_path: Path) -> None:
+    cfg = Config(flights_dir=tmp_path)
+    assert load_compilations(cfg) == []
+    plan = CompilationPlan("day", ("a" * 64, "b" * 64), 60)
+    save_compilation(cfg, plan)
+    assert load_compilations(cfg) == [plan]
+    (tmp_path / "compilations" / "day.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(FpvError):
+        load_compilations(cfg)
+
+
+def test_search_beside_a_render_never_stops_it(analysed: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    item, = find_flights(analysed, ["flight_1"])
+    digest = file_sha256(item.video)
+    messages: list[str] = []
+    observer = JobObserver()
+    observer.message = messages.append
+    context = analysed, item, digest, ([], None, 0), [], (Path("ffmpeg"), Path("ffprobe")), observer
+    monkeypatch.setattr(shorts, "find_sequences", two_sequences)
+    with search_beside_render(*context):
+        pass
+    assert len(load_flight_plans(analysed)[digest].shorts) == 2 and "2 short(s)" in messages[-1]
+
+    def broken(signals):
+        raise ValueError("no motion")
+
+    monkeypatch.setattr(shorts, "analyse", broken)
+    with search_beside_render(*context):
+        pass
+    assert "No search for shorts: no motion" in messages[-1]
+    with pytest.raises(RuntimeError, match="render failed"), search_beside_render(*context):
+        raise RuntimeError("render failed")

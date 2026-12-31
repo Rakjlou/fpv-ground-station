@@ -234,7 +234,9 @@ class YouTubeClient:
         progress: ProgressFn | None = None,
         *,
         tags: tuple[str, ...] = (),
+        publish_at: str | None = None,
     ) -> str:
+        """Upload a video. With `publish_at` (ISO 8601), it stays private until YouTube makes it public at that time."""
         body = {
             "snippet": {"title": title, "description": description, "categoryId": cfg.category_id},
             # Since 2026-11-02, YouTube honors public and unlisted visibility
@@ -243,6 +245,10 @@ class YouTubeClient:
         }
         if tags:
             body["snippet"]["tags"] = list(tags)
+        if publish_at:
+            # YouTube only accepts a time on a private video that was never published.
+            # https://developers.google.com/youtube/v3/docs/videos#status.publishAt
+            body["status"] |= {"privacyStatus": "private", "publishAt": publish_at}
         try:
             mime = "video/mp4" if path.suffix.casefold() == ".mp4" else "video/quicktime"
             media = MediaFileUpload(
@@ -402,7 +408,7 @@ def connect(cfg: Config, *, interactive: bool = True) -> YouTubeClient:
 
 def upload_and_record[T](
     client: YouTubeClient, cfg: Config, path: Path, title: str, description: str, privacy: str,
-    save: Callable[[str], T], observer: JobObserver, *, tags: tuple[str, ...] = (),
+    save: Callable[[str], T], observer: JobObserver, *, tags: tuple[str, ...] = (), publish_at: str | None = None,
 ) -> T:
     """Persist the accepted video ID before forwarding the final progress update."""
     observer.check()
@@ -417,7 +423,7 @@ def upload_and_record[T](
             observer.check()
             observer.progress(done, total)
 
-    options = {"tags": tags} if tags else {}
+    options = {name: value for name, value in (("tags", tags), ("publish_at", publish_at)) if value}
     video_id = client.upload(path, title, description, privacy, cfg, progress=progress, **options)
     if not isinstance(video_id, str) or not video_id:
         raise UploadError("YouTube returned an invalid video ID after the upload.")

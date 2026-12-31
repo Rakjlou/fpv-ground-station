@@ -11,18 +11,22 @@ from PIL import Image
 from fpv_ground_station.config import Config
 from fpv_ground_station.console import JobObserver
 from fpv_ground_station.flightdata import OSD_VOLTAGE_TAU_S, Flight, ema
+from fpv_ground_station.highlights import Event, Moment
 from fpv_ground_station.importer import Device as ImportDevice, Phase, StagedFile
 from fpv_ground_station.osd_voltage import VOLTAGE_LATENCY_S, draw_text
 from fpv_ground_station.pipeline import PublishPreview
+from fpv_ground_station.plans import CompilationPlan, FlightPlan, PlannedCut
 from fpv_ground_station.sources import Source
 from fpv_ground_station.state import RenderTrack, SavedRender, Upload
 from fpv_ground_station.sync import MS_PER_SECOND, SAMPLE_SIZE, TRACKED_BAND, ClockModel, synchronize
-from fpv_ground_station.sync_trace import FlowSample, FrameTimes, LogProgress, VoltageCrop, VoltageSample, VoltageTrace
+from fpv_ground_station.sync_trace import (CompilationTrace, ElectedFlight, FlowSample, FrameTimes, HighlightTrace, LogProgress,
+                                            VoltageCrop, VoltageSample, VoltageTrace)
 from fpv_ground_station.trim import Timeline
 from fpv_ground_station.tui import GroundStationApp
+from fpv_ground_station.tui.desk import Scan
+from fpv_ground_station.tui.figures import scene_seconds
 from fpv_ground_station.tui.model import Clip, Device, Job, Links, Log, Recording, Status
 from fpv_ground_station.tui.preview import PreviewFrame, Telemetry
-from fpv_ground_station.tui.scope import SCENE_SECONDS
 from fpv_ground_station.tui.station import Station
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
@@ -100,6 +104,26 @@ def voltage_trace():
                              np.empty(0), np.empty((3, 0)), view))
     synchronize(demo_flow(flight, clock, duration + 10, rng), [[flight]], observer, voltage=view)
     return observer.items
+
+
+def demo_search():
+    """An invented flight along a rising and falling loop, and its two shorts."""
+    rate, seconds = 10, 180
+    t = np.arange(0, seconds, 1 / rate)
+    events = tuple(Event(kind, start, end, 1.0) for kind, start, end in (
+        ("low_fast", 8, 15), ("orbit", 20, 27), ("dive", 38, 44), ("trick", 47, 49), ("gap", 52, 53), ("slalom", 80, 90),
+        ("dive", 104, 111), ("trick", 114, 117), ("low_fast", 120, 130), ("gap", 133, 134)))
+    interest = 1 + np.sin(t / 5) ** 2 + 4 * sum(np.exp(-((t - (e.start + e.end) / 2) / 4) ** 2) for e in events)
+    shorts = tuple(PlannedCut.build("0" * 64, start, end, "dive", score, [e for e in events if start <= e.start < end])
+                   for start, end, score in ((35, 58, 3.6), (100, 138, 5.2)))
+    yaw = t / 4
+    rotation = np.zeros((len(t), 3, 3))
+    rotation[:, 0, 0] = rotation[:, 1, 1] = np.cos(yaw)
+    rotation[:, 0, 1], rotation[:, 1, 0] = -np.sin(yaw), np.sin(yaw)
+    rotation[:, 2, 2] = 1
+    offset = np.stack((np.cos(yaw), np.sin(yaw), np.sin(t / 3)), 1) * .5
+    centre = np.stack((t / 3, np.sin(t / 9), np.zeros(len(t))), 1)
+    return HighlightTrace(seconds, rate, interest, events, (), shorts, 3.0, rotation, offset, centre)
 
 
 class ScreenshotStation(Station):
@@ -197,7 +221,7 @@ class ScreenshotStation(Station):
         for item in items:
             self._sync_item(self.recordings[0], item)
         if scene:
-            end = self.clock() + SCENE_SECONDS[scene] - .01
+            end = self.clock() + scene_seconds(items[-1]) - .01
             self.clock = lambda: end
 
     def show_prelude(self, name):
@@ -224,6 +248,40 @@ class ScreenshotStation(Station):
             for batch in np.array_split(times, 4):
                 self._sync_item(record, FrameTimes(batch, duration))
             record.render.step.meter.update(round(times[-1] * MS_PER_SECOND), round(duration * MS_PER_SECOND), 1)
+
+    def show_clips(self, compilation=False):
+        """A published flight with its shorts, or the compilation of three flights."""
+        search = demo_search()
+        published = [r for r in self.recordings if r.status == Status.PUBLISHED]
+        if compilation:
+            published.reverse()  # the oldest first
+        cuts = []
+        for number, record in enumerate(published):
+            record.digest, record.selected = str(number) * 64, False
+            folder = self.cfg.done_dir / Path(record.name).parent
+            record.stored = Source(folder / "PICT0001.AVI", folder, [folder / "blackbox.bbl"])
+            cuts.append(tuple(replace(cut, flight=record.digest) for cut in search.shorts))
+        scan = Scan({r.digest: FlightPlan("", search.seconds, 5.2, own) for r, own in zip(published, cuts)})
+        if not compilation:
+            self.desk.apply(scan)
+            published[0].search = Job(done=True)
+            self._sync_item(published[0], search)
+            shown, progress = published[0], .47
+        else:
+            chosen = tuple(replace(own[1], start=101., end=120.) for own in cuts)
+            scan.compilations = [CompilationPlan("compilation", tuple(r.digest for r in published), 60, chosen)]
+            self.desk.apply(scan)
+            shown, progress = self.desk.compilations[0], .5
+            flights = []
+            for rank, (record, own, cut) in enumerate(zip(published, cuts, chosen), 1):
+                moments = [Moment(0, 38, 50, "dive", 3.1), Moment(0, 103, 118, "dive", 5.2), Moment(0, 120, 134, "low_fast", 2.8)]
+                flights.append(ElectedFlight(record.display_name.strip(), search.seconds, search.interest, own, tuple(moments),
+                                             (0, rank, 0), (cut,)))
+            self._sync_item(shown, CompilationTrace(tuple(flights), sum(cut.seconds for cut in chosen)))
+        at = self.clock() + scene_seconds(shown.trace.later[-1][1]) * progress
+        self.clock = lambda: at
+        self.add_event("Watching USB and card reader.")
+        return shown.key if compilation else shown.name
 
     def render_record(self, status):
         folder = self.cfg.videos_dir / "flight_2026-12-24_143959"
@@ -270,10 +328,11 @@ class ScreenshotStation(Station):
 async def main(folder):
     folder.mkdir(parents=True, exist_ok=True)
     for name in ("import", "import-running", "link", "render", "scope-logs", "scope-frames", "scope", "scope-voltage",
-                 "flight", "publish", "failed", "auto"):
+                 "flight", "publish", "failed", "auto", "shorts", "compilation"):
         station = ScreenshotStation()
         app = GroundStationApp(station.config_path, station=station)
         app.animation_level = "none"
+        focus = ""
         if name == "import":
             station.show_synced_import()
         elif name == "auto":
@@ -293,11 +352,13 @@ async def main(folder):
             station.show_prelude(name)
         elif name in ("render", "flight", "publish"):
             station.show_render(finished=name != "render")
+        elif name in ("shorts", "compilation"):
+            focus = app.unfolded = station.show_clips(compilation=name == "compilation")
         async with app.run_test(size=(120, 36)) as pilot:
             await pilot.pause(.2)
             if name not in ("import", "import-running", "link"):
                 app.fold_import()
-            app.focus_name = app.todo[-1 if name == "failed" else 0].name
+            app.focus_name = focus or app.todo[-1 if name == "failed" else 0].name
             if name == "publish":
                 app.open_review()
             for _ in range(3):

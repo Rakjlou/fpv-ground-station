@@ -14,7 +14,7 @@ The thresholds come from tests on 55 flights of one 75 mm whoop, reviewed by its
 """
 from collections import Counter
 from collections.abc import Iterable, Sequence as Items
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -473,8 +473,8 @@ def find_moments(analysis: Analysis, sequence: Sequence, flight: int) -> list[Mo
     return moments
 
 
-def pick_moments(moments: Items[Moment], length: float) -> list[Moment]:
-    """Choose the best moments with variety, up to about `length` seconds, and put them in the order of the flights."""
+def elect_moments(moments: Items[Moment], length: float) -> list[Moment]:
+    """Choose the best moments with variety, up to about `length` seconds, in the order of the choice."""
     kept: list[Moment] = []
     pool = list(moments)
     types: Counter[str] = Counter()
@@ -492,14 +492,17 @@ def pick_moments(moments: Items[Moment], length: float) -> list[Moment]:
     while more := [m for m in moments if m.score >= GOOD_MOMENT and not any(m is k for k in kept) and any(
             m.flight == k.flight and m.start > k.start and m.end > k.end and m.start - k.end < JOIN_S for k in kept)]:
         kept += more
+    return kept
 
+
+def join_moments(kept: Iterable[Moment]) -> list[Moment]:
+    """Put the chosen moments in the order of the flights and join those that follow each other closely."""
     joined: list[Moment] = []
     for moment in sorted(kept, key=lambda m: (m.flight, m.start)):
         previous = joined[-1] if joined else None
         if previous is not None and previous.flight == moment.flight and moment.start - previous.end < JOIN_S:
-            previous.events = sorted({*previous.events, *moment.events}, key=lambda event: event.start)
-            previous.end = max(previous.end, moment.end)
-            previous.score = max(previous.score, moment.score)
+            joined[-1] = replace(previous, end=max(previous.end, moment.end), score=max(previous.score, moment.score),
+                                 events=sorted({*previous.events, *moment.events}, key=lambda event: event.start))
         else:
             joined.append(moment)
     return joined

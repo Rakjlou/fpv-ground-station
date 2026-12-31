@@ -152,10 +152,11 @@ You can also double-click `fpv-ground-station.cmd` on Windows or `fpv-ground-sta
 
 ![The ground station, with a flight that is ready to publish](docs/tui-flight.svg)
 
-The ground station has one screen. The list on the left has three parts:
+The ground station has one screen. The list on the left has four parts:
 
 - **IMPORT**: the SD card and the drone. This part is folded when you do not use it.
 - **TO DO**: the flights that are not published, the most recent first. Each flight keeps its line from the import to YouTube.
+- **COMPILATIONS**: the videos that join moments of several flights. This part appears when you make one.
 - **PUBLISHED**: the flights on YouTube.
 
 The panel on the right shows the selected flight. Use the arrow keys or the mouse to select a flight.
@@ -242,6 +243,43 @@ and visibility. Press **R** to render it again.
 The station refreshes the flight number for each upload. If an edited flight number changes,
 review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
 including thumbnails and playlist additions. Press **O** to open the video of a published flight.
+
+#### Make shorts
+
+![A flight with its shorts, during the search](docs/tui-shorts.svg)
+
+The station finds the best moments of a flight while it renders the full flight. This does not render the shorts.
+The panel shows the search: the drone in its volume, one light for each type of figure, and a timeline.
+At the end, a box appears around each short. A flight can have no short.
+If a published flight has no search, select it and click **Find shorts**. The video and its logs must be in `done/`.
+
+A `▸` in the list shows that a flight has shorts. Press **H** or **Enter**, or click the `▸`, to show them. Only one line can be open.
+Each short has its own panel. Press **G** to render it, and **V** to play it. Then check its title and its visibility and press **G** to publish it.
+The full flight must be on YouTube before its shorts, because their titles contain its number.
+
+The panel of the flight handles all its shorts:
+
+- **Render all** renders the shorts that have no video.
+- **Publish all** sends them now, the oldest first.
+- **Publish every** makes the first one public now, and the others at the interval that you set. The station uploads all of them now.
+  YouTube keeps them private and makes each one public at its time. You can turn off the computer after the uploads.
+  If clips are already scheduled, the new ones come after them.
+
+**SHORTS TO DO** in the list holds the shorts of all the flights that still need a render or an upload, the oldest flight first.
+A short leaves it when it is on YouTube. Select the title to use the same three buttons for all of them. **H** folds it.
+
+The station always shows the list of clips and their dates before it sends them. It renders the missing videos first.
+
+#### Make a compilation
+
+![The election of the moments of a compilation](docs/tui-compilation.svg)
+
+1. Press **Space** on each published flight that you want.
+2. Press **M**. A line appears in **COMPILATIONS**. Press **H** to show its flights.
+3. Set the length and press **G**. The station chooses the best moments. The panel shows this election, flight by flight.
+4. Press **G** to render the video, and **G** again to publish it.
+
+To change the length after that, click **Choose the moments again**. **D** removes the compilation from the list. Its video stays in `output/shorts/vertical/`.
 
 #### Archive a recording
 
@@ -398,6 +436,7 @@ The `render` command does not read the playlist, so it does not show this line.
 ## Shorts
 
 The tool can find the best moments of a flight and cut them into short videos. The flight must be a flight folder with blackbox logs.
+The [ground station](#make-shorts) does all of this. This section is about the command line.
 Give the name of the folder. The tool looks in `videos/`, `done/` and `archive/`. Rendering clips leaves the original flights in place.
 
 ```sh

@@ -70,7 +70,7 @@ _midpoint = (_bounds.min(axis=0) + _bounds.max(axis=0)) / 2
 _focal = min(np.array([WIDTH - 84, MARGIN - 44]) / np.ptp(_bounds, axis=0))
 
 
-def _project(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def project(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     plane, depth = _perspective(points)
     return (plane - _midpoint) * _focal + (WIDTH / 2, MARGIN / 2), depth
 
@@ -82,7 +82,7 @@ def _guides() -> OsdLayer:
         for axis in range(3):
             end = corner.copy()
             end[axis] -= np.sign(end[axis]) * CORNER_REACH
-            points, _ = _project(np.stack((corner, end)))
+            points, _ = project(np.stack((corner, end)))
             osd.line(points, color)
     return osd
 
@@ -100,7 +100,7 @@ def _volume_centres(path: np.ndarray) -> np.ndarray:
     return centres
 
 
-def _world_points(centre: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def world_points(centre: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return fixed world points inside the volume and their opacity at its boundaries."""
     lo = np.ceil((centre - HALF) / POINT_SPACING).astype(int)
     hi = np.floor((centre + HALF) / POINT_SPACING).astype(int)
@@ -111,8 +111,8 @@ def _world_points(centre: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _draw_points(osd: OsdLayer, centre: np.ndarray) -> None:
-    local, fade = _world_points(centre)
-    points, depth = _project(local)
+    local, fade = world_points(centre)
+    points, depth = project(local)
     for (x, y), z, alpha in zip(points, depth, fade):
         osd.dot(x, y, (172, 172, 172, round(alpha * (118 if z < EYE_DEPTH else 81))))
 
@@ -166,6 +166,24 @@ def _poses(flight: Flight, clock: ClockModel, start: int, end: int) -> tuple[np.
     return basis @ rotation[skip:], (path - path[0]) @ basis.T / METRES_PER_UNIT
 
 
+def _armed_poses(flights: list[Flight], clock: ClockModel, start: int, end: int):
+    """Yield each stretch of the frames with poses: its first and last frame from `start`, the rotations and the path."""
+    times = clock.to_fc(np.arange(start, end) / FPS)
+    for flight in flights:
+        for a, b in true_runs((times >= flight.start) & (times <= flight.end)):
+            if (poses := _poses(flight, clock, start + a, start + b)) is not None:
+                yield a, b, *poses
+
+
+def volume_poses(flights: list[Flight], clock: ClockModel, frames: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the rotation of the drone, its position in the volume and the center of the volume, for a whole video."""
+    rotation, offset, centre = (np.full((frames, *shape), np.nan) for shape in ((3, 3), (3,), (3,)))
+    for a, b, turned, path in _armed_poses(flights, clock, 0, frames):
+        rotation[a:b], centre[a:b] = turned, _volume_centres(path)
+        offset[a:b] = path - centre[a:b]
+    return rotation, offset, centre
+
+
 class _Motion:
     """Projected poses and square trails for one uninterrupted stretch."""
 
@@ -173,9 +191,9 @@ class _Motion:
         self.path = position
         self.centres = _volume_centres(position)
         local = position - self.centres
-        self.drone, depth = _project(local)
+        self.drone, depth = project(local)
         edges = MODEL_SCALE * (WIRE_EDGES @ np.swapaxes(rotation[:, None], -1, -2)) + local[:, None, None, :]
-        self.points, edge_depth = _project(edges)
+        self.points, edge_depth = project(edges)
         self.depth = (edge_depth - depth[:, None, None]) / MODEL_SCALE
 
     def draw(self, osd: OsdLayer, frame: int) -> None:
@@ -189,7 +207,7 @@ class _Motion:
             edge = (HALF - np.abs(local)).min()
             if edge <= 0:
                 continue
-            point, _ = _project(local)
+            point, _ = project(local)
             if np.linalg.norm(point - last) < MIN_DOT_SPACING:
                 continue
             trail.append((point, 1 - (frame - sample) / TRAIL_FRAMES, sample, min(1.0, edge / POINT_EDGE_FADE)))
@@ -225,13 +243,9 @@ class _CutFrames:
         self.cut = cut
         self.motion: list[tuple[_Motion, int] | None] = [None] * (cut.end - cut.start)
         if cut.telemetry is not None:
-            clock = cut.telemetry.clock
-            times = clock.to_fc(np.arange(cut.start, cut.end) / FPS)
-            for flight in cut.telemetry.flights:
-                for start, end in true_runs((times >= flight.start) & (times <= flight.end)):
-                    if (poses := _poses(flight, clock, cut.start + start, cut.start + end)) is not None:
-                        motion = _Motion(*poses)
-                        self.motion[start:end] = [(motion, i) for i in range(end - start)]
+            for start, end, *poses in _armed_poses(cut.telemetry.flights, cut.telemetry.clock, cut.start, cut.end):
+                motion = _Motion(*poses)
+                self.motion[start:end] = [(motion, i) for i in range(end - start)]
 
     def draw(self, osd: OsdLayer, frame: int, sticks: np.ndarray) -> None:
         if (sample := self.motion[frame]) is not None:

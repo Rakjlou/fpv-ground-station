@@ -24,14 +24,18 @@ from textual.widgets import Static
 
 from ..console import format_clock
 from ..overlay import FPS
-from ..sync_trace import FrameTimes, RefineTrace, SearchTrace, VerifyTrace, VoltageTrace
+from ..sync_trace import CompilationTrace, FrameTimes, HighlightTrace, RefineTrace, SearchTrace, VerifyTrace, VoltageTrace
+from .figures import compilation_scene, highlight_scene, scene_seconds as figure_seconds
 from .model import LogPrelude
+from .plot import braille, palette, raster, styled
 from .widgets import AMBER, BLUE, GREEN, MUTED, OSD_WHITE, RED, SURFACE, stacked, thumbnail
 
 AXES = ("ROLL", "PITCH", "YAW")
 # Keyed like TITLES: optical flow has no item.
 SCENE_SECONDS = {type(None): 6, SearchTrace: 2.4, RefineTrace: 3.8, VerifyTrace: 2.8, VoltageTrace: 7}
 VERDICT_SCENES = (VerifyTrace, VoltageTrace)
+SHORTS_SCENES = {HighlightTrace: highlight_scene, CompilationTrace: compilation_scene}
+SHORTS_STEPS = 12              # pictures per second of these scenes, as fast as the station repaints
 MIN_WIDTH, MIN_HEIGHT = 32, 7  # cells, below which the scope stays empty
 LOCK_SECONDS = 1               # hold the verdict at the end of a verification scene
 LANDING_HOLD_SECONDS = .24     # two repaint intervals between the last landing and the verdict
@@ -66,75 +70,20 @@ TITLES = {
     RefineTrace: ("REFINE", "Sliding the video onto the gyro"),
     VerifyTrace: ("VERIFY", "Checking each 10-second window on its own"),
     VoltageTrace: ("VOLTAGE", "Matching the voltage on screen to the log"),
+    HighlightTrace: ("SHORTS", "Looking for the best sequences of the flight"),
+    CompilationTrace: ("COMPILATION", "Electing the best moments of the shorts"),
 }
 DEEP_AMBER = "#5A3A00"
 OUTLIER = "#AC706B"
 TOLERANCE_BG = "#22252A"
 PRELUDE_DIM = "#393C40"
-BRAILLE_BITS = np.array(((1, 8), (2, 16), (4, 32), (64, 128)), np.uint8)
-BRAILLE = np.array([chr(0x2800 + dots) if dots else " " for dots in range(256)])
 GRAY_PALETTE = tuple(f"#{i:02x}{i:02x}{i:02x}" for i in range(0, 256, 8))
 FLOW_PALETTE = (*GRAY_PALETTE, DEEP_AMBER, MUTED, AMBER)
 AMBER_PIXEL = len(FLOW_PALETTE) - 1
 
 
-def palette(stops, positions, count):
-    """Interpolate hex colors at evenly spaced points along the given stops."""
-    colors = [[int(color[i:i + 2], 16) for i in (1, 3, 5)] for color in stops]
-    points = np.linspace(0, 1, count)
-    channels = np.rint([np.interp(points, positions, channel) for channel in zip(*colors)])
-    return tuple("#%02x%02x%02x" % tuple(rgb) for rgb in channels.astype(int).T)
-
-
 HEAT_PALETTE = palette((SURFACE, DEEP_AMBER, AMBER, OSD_WHITE), (0, .35, .76, 1), HEAT_SHADES)
 LOG_PULSE = palette((MUTED, AMBER), (0, 1), LOG_PULSE_STEPS)
-
-
-def raster(x, y, width, height):
-    """Expand only the visible segments before reducing the dots to braille cells."""
-
-    dots = np.zeros((height, width), bool)
-    ok = np.isfinite(x) & np.isfinite(y)
-    cols = np.rint(np.clip(np.nan_to_num(x), 0, width - 1)).astype(int)
-    rows = np.rint(np.clip(np.nan_to_num(y), 0, height - 1)).astype(int)
-    dots[rows[ok], cols[ok]] = True
-    pairs = np.flatnonzero(ok[1:] & ok[:-1])
-    dx, dy = np.diff(cols)[pairs], np.diff(rows)[pairs]
-    count = np.maximum(np.abs(dx), np.abs(dy))
-    segments = np.repeat(np.arange(len(pairs)), count)
-    fraction = (np.arange(count.sum()) - np.repeat(np.cumsum(count) - count, count)) / count[segments]
-    col = np.rint(cols[pairs[segments]] + dx[segments] * fraction).astype(int)
-    row = np.rint(rows[pairs[segments]] + dy[segments] * fraction).astype(int)
-    dots[row, col] = True
-    return dots
-
-
-def bits(dots):
-    h, w = dots.shape
-    return (dots.reshape(h // 4, 4, w // 2, 2) * BRAILLE_BITS[None, :, None, :]).sum(axis=(1, 3))
-
-
-def styled(cells, colors):
-    """Join consecutive runs so Textual gets one span for each uninterrupted color."""
-
-    result = Text(no_wrap=True, end="")
-    start = 0
-    for i, color in enumerate(colors):
-        if color != colors[start]:
-            result.append("".join(cells[start:i]), colors[start])
-            start = i
-    if len(cells):
-        result.append("".join(cells[start:]), colors[start])
-    return result
-
-
-def braille(primary, secondary=None, color=AMBER, other=BLUE, overlap=OSD_WHITE):
-    primary = bits(primary)
-    if secondary is None:
-        return [Text("".join(BRAILLE[row]), color, end="") for row in primary]
-    secondary = bits(secondary)
-    return [styled(BRAILLE[a | b], np.where(b == 0, color, np.where(a == 0, other, overlap)).tolist())
-            for a, b in zip(primary, secondary)]
 
 
 @lru_cache(maxsize=2304)
@@ -287,6 +236,11 @@ def axis_plot(height, width, x, primary, *, label_w=AXIS_LABEL_W, other_x=None, 
     return rows
 
 
+def scene_seconds(item):
+    """Length of the scene of an item. The scenes about shorts depend on what they show."""
+    return figure_seconds(item) if type(item) in SHORTS_SCENES else SCENE_SECONDS[type(item)]
+
+
 def playback(later, now):
     """Return the index of the scene on screen at `now` and its progress from 0 to 1.
 
@@ -297,10 +251,15 @@ def playback(later, now):
         begin = max(end, at)
         if now < begin:
             return i - 1, 1.0
-        end = begin + SCENE_SECONDS[type(item)]
+        end = begin + scene_seconds(item)
         if now < end:
             return i, (now - begin) / (end - begin)
     return len(later) - 1, 1.0
+
+
+def played(later, now):
+    """The last scene has come to its end, or there is none."""
+    return not later or playback(later, now) == (len(later) - 1, 1.0)
 
 
 class SyncScope(Static):
@@ -338,7 +297,8 @@ class SyncScope(Static):
             index, progress = last, 1.0
         else:
             index, progress = playback(later, now)
-        behind = (index, progress) != (last, 1.0) and (synced or index < last)
+        behind = ((index, progress) != (last, 1.0) and (synced or index < last)
+                  and type(later[index][1]) not in SHORTS_SCENES)
         final_error = error if index == last else ""
         self.state(later[index][1], progress, note="Replay in slow motion" if behind else "", error=final_error)
 
@@ -381,6 +341,8 @@ class SyncScope(Static):
             position = reveal, pulse
         elif isinstance(item, FrameTimes):
             position = None
+        elif type(item) in SHORTS_SCENES:
+            position = round(p * scene_seconds(item) * SHORTS_STEPS)
         elif isinstance(item, SearchTrace):
             sweep_steps = len(item.drifts) * SEARCH_SCAN_STEPS
             position = (*divmod(min(sweep_steps, int(p / .85 * sweep_steps)), SEARCH_SCAN_STEPS), p >= .90)
@@ -435,6 +397,8 @@ class SyncScope(Static):
             body = self.logs(item, width, height - 1, *position)
         elif isinstance(item, FrameTimes):
             body = self.frame_times(item, width, height - 1)
+        elif type(item) in SHORTS_SCENES:
+            body = SHORTS_SCENES[type(item)](item, width, height - 1, p)
         elif isinstance(item, SearchTrace):
             body = self.search(item, width, height - 1, *position)
         elif isinstance(item, RefineTrace):
@@ -954,7 +918,7 @@ class SyncReplay(ModalScreen[None]):
 
     def compose(self):
         with Vertical(id="replay-dialog"):
-            yield Static(f"SYNC REPLAY · {self.record.display_name}", classes="section", markup=False)
+            yield Static(f"REPLAY · {self.record.display_name}", classes="section", markup=False)
             yield SyncScope(self.record, id="replay-scope")
             yield Static(id="replay-controls")
 
@@ -969,18 +933,19 @@ class SyncReplay(ModalScreen[None]):
 
         Live, optical flow comes first, because the same pass over the video also reads the voltage.
         """
-        scenes = [item for _, item in self.trace.later]
+        items = [item for _, item in self.trace.later]
+        scenes = [item for item in items if type(item) not in SHORTS_SCENES]
         if self.trace.samples:
             # Without a motion scene, the voltage scene stays last because it holds the verdict.
             scenes.insert(len(scenes) > 1 and isinstance(scenes[0], VoltageTrace), None)
-        return scenes
+        return scenes + [item for item in items if type(item) in SHORTS_SCENES]
 
     def tick(self):
         now = self.app.station.clock()
         if not self.paused and self.app.animation_level != "none":
             self.elapsed += now - self.clock
             scenes = self.scenes()
-            seconds = SCENE_SECONDS[type(scenes[self.scene])]
+            seconds = scene_seconds(scenes[self.scene])
             if self.elapsed >= seconds and self.scene < len(scenes) - 1:
                 self.elapsed -= seconds
                 self.scene += 1
@@ -992,7 +957,7 @@ class SyncReplay(ModalScreen[None]):
         item = scenes[self.scene]
         last = self.record.trace is self.trace and self.scene == len(scenes) - 1
         self.query_one(SyncScope).state(
-            item, self.elapsed / SCENE_SECONDS[type(item)], note="Replay",
+            item, self.elapsed / scene_seconds(item), note="Replay",
             error=self.record.sync_error if last else "")
 
     def controls(self):

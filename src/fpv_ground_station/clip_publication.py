@@ -10,8 +10,8 @@ import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from fractions import Fraction
-from hashlib import sha256
 from pathlib import Path
 
 from . import youtube
@@ -20,6 +20,7 @@ from .console import JobObserver
 from .errors import FpvError
 from .media import media_duration, probe, resolve_ffprobe
 from .overlay import FPS
+from .plans import clip_identity, publications_dir
 from .shorts import MANIFEST_VERSION
 from .state import DIGEST, RenderTrack, load_state, write_text_atomic
 
@@ -50,6 +51,13 @@ class Publication:
     privacy: str
     youtube_id: str | None = None
     version: int = RECORD_VERSION
+    publish_at: str | None = None  # UTC, when YouTube makes the clip public. It is private until then
+
+    @property
+    def scheduled(self) -> datetime | None:
+        """The time at which the clip becomes public, or None once it has passed."""
+        at = datetime.fromisoformat(self.publish_at) if self.publish_at else None
+        return at if at is not None and at > datetime.now(UTC) else None
 
     @property
     def number_tag(self) -> str:
@@ -57,10 +65,11 @@ class Publication:
 
     @property
     def url(self) -> str | None:
-        return f"https://youtu.be/{self.youtube_id}" if self.youtube_id else None
+        # This address opens the Shorts player. The usual one shows a Short as a normal video.
+        return f"https://www.youtube.com/shorts/{self.youtube_id}" if self.youtube_id else None
 
 
-def _read_clip(path: Path) -> Clip:
+def read_clip(path: Path) -> Clip:
     manifest = path.with_suffix(".json")
     if path.suffix.casefold() != ".mp4" or not path.is_file():
         raise FpvError(f"Give the path to a finished clip MP4: {path}.")
@@ -90,8 +99,7 @@ def _read_clip(path: Path) -> Clip:
             tracks.setdefault(file, RenderTrack(file, title, artist))
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise FpvError(f"Cannot read clip manifest {manifest}: {exc}.") from exc
-    identity = sha256(json.dumps([kind, cuts], separators=(",", ":")).encode("ascii")).hexdigest()
-    return Clip(path, identity, kind, cuts[0][0], duration, list(tracks.values()))
+    return Clip(path, clip_identity(kind, cuts), kind, cuts[0][0], duration, list(tracks.values()))
 
 
 def _verify_short(cfg: Config, clip: Clip) -> None:
@@ -130,7 +138,7 @@ def _numbering(cfg: Config, clip: Clip) -> tuple[str, str]:
     return scope, render_title(cfg, flight.upload.index) + " - Highlight #"
 
 
-def _load_publications(directory: Path) -> dict[str, Publication]:
+def load_publications(directory: Path) -> dict[str, Publication]:
     try:
         paths = sorted(directory.iterdir())
     except FileNotFoundError:
@@ -146,7 +154,8 @@ def _load_publications(directory: Path) -> dict[str, Publication]:
             if (type(record.version) is not int or record.version != RECORD_VERSION
                     or not SCOPE.fullmatch(record.scope) or type(record.number) is not int or record.number < 1
                     or not isinstance(record.title, str) or not record.title.strip() or record.privacy not in PRIVACIES
-                    or (record.youtube_id is not None and (not isinstance(record.youtube_id, str) or not record.youtube_id))):
+                    or (record.youtube_id is not None and (not isinstance(record.youtube_id, str) or not record.youtube_id))
+                    or (record.publish_at is not None and datetime.fromisoformat(record.publish_at).tzinfo is None)):
                 raise ValueError("invalid publication record")
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             raise FpvError(f"Cannot read clip publication {path}: {exc}.") from exc
@@ -200,19 +209,25 @@ def _number(
 
 def publish_clip(
     cfg: Config, path: Path, *, title: str | None = None, theme: str | None = None,
-    privacy: str = "unlisted", dry_run: bool = False, retry: bool = False,
+    privacy: str = "unlisted", publish_at: datetime | None = None, dry_run: bool = False, retry: bool = False,
     client_factory: Callable[[Config], youtube.YouTubeClient] = youtube.connect, observer: JobObserver = JobObserver(),
 ) -> Publication:
-    """Preview or upload exactly one clip without updating the full flight's records or playlist."""
+    """Preview or upload exactly one clip without updating the full flight's records or playlist.
+
+    With `publish_at`, YouTube makes the clip public at that time, whatever the `privacy`, even with this computer off.
+    """
     observer.check()
+    release = publish_at.astimezone(UTC).isoformat(timespec="seconds") if publish_at is not None else None
+    if release is not None:
+        privacy = "private"
     if privacy not in PRIVACIES:
         raise FpvError(f"Unknown YouTube privacy setting {privacy!r}.")
-    clip = _read_clip(path)
+    clip = read_clip(path)
     if theme is not None and (clip.kind != "compilation" or title is not None or not theme.strip()):
         raise FpvError("Use a nonempty theme only for a compilation with the default title.")
     validate_metadata(title=title)
-    directory = cfg.flights_dir / "shorts"
-    records = _load_publications(directory)
+    directory = publications_dir(cfg)
+    records = load_publications(directory)
     old = records.get(clip.identity)
     if old is not None and old.youtube_id:
         observer.message(f"Already uploaded: {old.title}")
@@ -229,11 +244,11 @@ def publish_clip(
         if theme is not None:
             heading += f" - {theme.strip()}"
         validate_metadata(title=heading)
-        return Publication(scope, number, heading, privacy)
+        return Publication(scope, number, heading, privacy, publish_at=release)
 
     def show(record: Publication) -> None:
         observer.message(record.title)
-        observer.message(f"Visibility: {record.privacy}")
+        observer.message(f"Visibility: {record.privacy}" + (f", public on {release}" if release else ""))
         if description:
             observer.message(description)
 
@@ -252,7 +267,7 @@ def publish_clip(
         return record
 
     with _publication_lock(directory):
-        records = _load_publications(directory)
+        records = load_publications(directory)
         old = records.get(clip.identity)
         if old is not None and old.youtube_id:
             observer.message(f"Already uploaded: {old.title}")
@@ -269,7 +284,8 @@ def publish_clip(
             if not number:
                 raise FpvError(f"This clip is already uploaded at https://youtu.be/{video.id}, but its number tag is missing.")
             observer.message(f"Found the previous upload: {video.title}")
-            return save(Publication(scope, number, video.title, video.privacy, video.id))
+            # An earlier time is kept: YouTube already has it and publishes the clip by itself.
+            return save(Publication(scope, number, video.title, video.privacy, video.id, publish_at=old and old.publish_at))
         if old is not None and not retry:
             raise FpvError("A previous upload did not finish locally. Check YouTube Studio. "
                            "If the clip did not upload, rerun with --retry.")
@@ -286,6 +302,7 @@ def publish_clip(
             return youtube.upload_and_record(
                 client, cfg, clip.path, record.title, description, privacy,
                 lambda video_id: save(replace(record, youtube_id=video_id)), observer, tags=(key, record.number_tag),
+                publish_at=release,
             )
         except youtube.UploadRejected:
             if old is None:
