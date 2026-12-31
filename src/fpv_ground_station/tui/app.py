@@ -1,8 +1,11 @@
 """Present the station as one list of flights and keep job state out of the views.
 
-Each flight keeps its line from the import to YouTube. The import section above the list opens when a device arrives.
-The panel on the right shows the flight under the cursor: its picture, its live render, or what it needs. It is built
-again only when `layout_key` changes, and painted on every tick. G does the next step of that flight.
+Each flight keeps its line from the import to YouTube. The import and the settings are lines too, and the cursor goes to
+the import when a device arrives. The panel shows the line under the cursor. It is built again only when `layout_key`
+changes, and painted on every tick. Its first button, also G, does the next step.
+
+The arrows do everything. In the list, Right unfolds a line, then enters its panel. In the panel, Up and Down go through
+its controls and Left goes back. A narrow terminal shows only the side that has the focus (`zone`).
 The shorts and the compilations are in clip_views.py.
 """
 
@@ -23,20 +26,20 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.compose import compose
 from textual.screen import ModalScreen
 from textual.theme import Theme
-from textual.widgets import Button, DataTable, Footer, Input, RichLog, Select, Static, TextArea
+from textual.widgets import Button, DataTable, Input, RichLog, Select, Static, TextArea
 
 from ..config import DESCRIPTION_LIMIT, TITLE_LIMIT, render_title
 from ..console import format_clock
 from ..damage import LEVEL_COLORS, MESSAGE_LIMIT, PARTS
 from ..errors import FpvError
 from ..importer import Device as ImportDevice, Phase
-from .clip_views import ClipViews
+from .clip_views import COMPILATIONS_ROW, FLIGHTS_ROW, FOLDED, PUBLISHED_ROW, SECTION_ROWS, TODO_ROW, UNFOLDED, ClipViews
 from .model import (ALL_CLIPS, PANELS, PUBLISHABLE, RENDERABLE, TICKABLE, VISIBILITIES, ClipRecord, Status, Templates,
                     metadata_error, time_label)
 from .scope import SyncReplay, SyncScope, played
 from .preview import RenderPreview
 from .station import EVENT_LIMIT, SYNC_NAMES, Station
-from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SECTION, SURFACE,
+from .widgets import (AMBER, CLIP_COLORS, GREEN, MUTED, OSD_WHITE, RED, SURFACE,
                       Checkbox, Rows, SyncControl, Thumbnail, button, checked, count_label, gauge, line, secondary,
                       select, table, timeline)
 
@@ -49,12 +52,16 @@ DEVICE_WARNINGS = {
 SYNC_SYMBOLS = {"pause": "‖", "resume": "▶", "retry": "↻"}
 STEP_NAMES = {"FRAMES": "Rendering", "COPY": "Rendering", "UPLOAD": "Uploading", "DECODE LOGS": "Reading logs",
               "CLIP": "Rendering", "HIGHLIGHTS": "Finding shorts", "SOUNDTRACK": "Adding music"}
-IMPORT_ROW = "\0import"  # key of the line of a running import. No file name can hold this character
-WIDE_COLUMNS = 100      # terminal width from which the list shows all its columns
-WIDE_WIDTHS = (1, 16, 6, 4, 25)  # tick, name, time, number and state
-NARROW_WIDTHS = (1, 16, 17)      # tick, name and state
-STATIC_LINES = ("warning", "youtube", "auto", "card-line", "drone-line", "import-title", "import-result", "import-now",
-                "go", "event-last")
+IMPORT_ROW, SETTINGS_ROW = "\0import", "\0settings"  # keys of these two lines. No file name can hold this character
+MIN_COLUMNS, MIN_ROWS = 72, 20  # below, the station shows only a message
+TWO_PANELS = 100                # terminal width from which the list and the panel stand side by side
+ROOMY = 120
+LIST_WIDTHS = {TWO_PANELS: 55, ROOMY: 64}  # columns of the list beside the panel
+LIST_COLUMNS = (1, 16, 6, 4)    # tick, name, time and number. The state takes the rest
+LIST_EDGES = 12                 # columns of the list for the space around the cells, the cursor bar and the scroll bar
+GO_FIRST = ("import", "importing", "review")  # panels where Enter must do the main action or nothing
+PANEL_TABLES = {"link": "#logs", "damage": "#crashes"}  # what gets the cursor when these panels open
+STATIC_LINES = ("too-small", "warning", "youtube", "go", "event-last", "keys")
 FIELDS = (Input, TextArea)
 GO_GUARD_SECONDS = .6
 AUTO_WARNING = """When the drone and an SD card with one new video are connected, Auto works alone:
@@ -64,20 +71,25 @@ AUTO_WARNING = """When the drone and an SD card with one new video are connected
 3. It renders the flight and publishes it as PUBLIC / {}.
 
 It goes on with each next flight, until you turn it off or quit."""
-HELP = """I  Open the import section, then import
-G  Do the next step of the flight, or of all ticked flights
-Arrows  Move through the flights
+HELP = """Up / Down  Move in the list or in the panel
+Right / Enter  Unfold a line (Right), then open its panel
+Left / Esc  Go back to the list, fold, or go up to the title
+Enter  Do the action under the cursor
+Tab / Shift+Tab  Go through all the controls
+
+Letters are shortcuts, never needed:
+G  Do the main action of the panel, also for all ticked flights
+I  Go to the import, then import   S  Settings
 Space  Tick a flight or a clip   Ctrl+A  Tick all clips
-H / Enter  Show or hide the shorts of a flight, or the flights of a compilation
+H  Show or hide the lines under a title, a flight or a compilation
 M  Make a compilation of the ticked published flights
 V  Watch the render in full width, replay its sync, or play a short
 K  Link logs   N  Render without telemetry   C  Crash damage
 E  Edit the title   R  Render again   D  Archive
-O  Open on YouTube   S  Settings   L  Job log
+O  Open on YouTube   L  Job log
 A  Auto: verify, erase clips + flash, render and publish publicly
-Tab / Shift+Tab  Move between areas
-Esc  Leave a field, go back or stop the job on screen
-Ctrl+P  Commands   Ctrl+Q  Quit"""
+Esc in the list  Stop the job on screen
+Ctrl+Q / Ctrl+C  Quit   Ctrl+P  Command palette"""
 
 
 def part_button(part):
@@ -244,26 +256,23 @@ class GroundStationApp(ClipViews, App[None]):
     TITLE = "FPV Ground Station"
     CSS_PATH = "app.tcss"
     AUTO_FOCUS = None
-    HORIZONTAL_BREAKPOINTS = [(0, "-narrow"), (WIDE_COLUMNS, "-wide")]
+    HORIZONTAL_BREAKPOINTS = [(0, "-one"), (TWO_PANELS, "-two"), (ROOMY, "-roomy")]
     COMMANDS = {StationCommands}
     BINDINGS = [
         *(Binding(str(i), f"assign({i})", show=False) for i in range(10)),
-        Binding("i", "import", "Import"),
-        Binding("g", "go", "GO"),
-        *(Binding(key, f"context('{action}')", label) for key, label, action in (
-            ("space", "Select", "toggle"), ("ctrl+a", "All", "all"), ("k", "Link logs", "link"),
-            ("x", "Unassign", "unassign"), ("u", "Undo", "undo"), ("b", "All clips", "every"),
-            ("n", "No telemetry", "plain"), ("c", "Crash damage", "damage"), ("e", "Edit title", "edit"), ("r", "Render again", "reroll"),
-            ("o", "Open", "open"), ("v", "Watch", "watch"), ("s", "Settings", "settings"),
-            ("d", "Archive", "archive"), ("h", "Shorts", "fold"), ("m", "Compilation", "compile"),
+        # Before the controls, which use some of these keys. check_action leaves them what they need.
+        *(Binding(key, f"move('{key}')", show=False, priority=True) for key in ("up", "down", "left", "right")),
+        # `context_actions` has the names that the user sees.
+        *(Binding(key, action, show=False) for key, action in (
+            ("i", "import"), ("g", "go"), ("a", "auto"), ("l", "log"), ("question_mark", "help"))),
+        *(Binding(key, f"context('{action}')", show=False) for key, action in (
+            ("space", "toggle"), ("ctrl+a", "all"), ("k", "link"), ("x", "unassign"), ("u", "undo"), ("b", "every"),
+            ("n", "plain"), ("c", "damage"), ("e", "edit"), ("r", "reroll"), ("o", "open"), ("v", "watch"),
+            ("s", "settings"), ("d", "archive"), ("h", "fold"), ("m", "compile"),
             # The same keys on a short or a compilation. Only the actions on offer are active.
-            ("r", "Render again", "rerender"), ("o", "Open", "open-clip"), ("v", "Play", "play"),
-            ("d", "Delete", "delete-compilation"),
+            ("r", "rerender"), ("o", "open-clip"), ("v", "play"), ("d", "delete-compilation"),
         )),
-        Binding("a", "auto", show=False),
-        Binding("l", "log", "Log"),
-        Binding("question_mark", "help", "Help", key_display="?"),
-        Binding("ctrl+q,ctrl+c", "quit", "Quit", show=False, priority=True),
+        Binding("ctrl+q,ctrl+c", "quit", show=False, priority=True),
         Binding("escape", "leave", show=False, priority=True),
     ]
 
@@ -280,51 +289,40 @@ class GroundStationApp(ClipViews, App[None]):
         self.draw_lock = Lock()
         self.painted = {}
         self.log_count = 0
-        self.focus_name = ""       # the flight on screen, or IMPORT_ROW
-        self.import_open = False
+        self.focus_name = ""       # key of the line on screen. An unknown one stands for the first flight
+        self.folded = set()        # titles that hide their lines
+        self.zone = "list"         # or "panel": the side that has the focus
+        self.settings_from = ""    # the line to go back to
+        self.placed = None         # the line of the last paint, and its row
         self.connected = set()     # devices seen on the last tick, to notice a new one
-        self.panel = ""            # "link", "damage", "settings" or "review" while one of them covers the flight
+        self.panel = ""            # "link", "damage" or "review" while one of them covers the flight
         self.wide = False          # the live view of a render covers the list
         self.saving_links = False
         self.follow_import = False
         self.followed_auto = self.followed_batch = self.followed_render = None
         self.go_guard = 0.0
         self.named, self.suffixes = [], {}  # the flights that flight_name knows, and what tells them apart
-        self.body_key = self.shown_actions = None
+        self.body_key = None
         self.body_place = None, ""  # mode and subject of the panel
 
     def compose(self):
-        s = self.station
+        yield line(id="too-small")
         with Horizontal(id="header"):
             yield line("FPV GROUND STATION", id="app-title")
             yield line(id="warning")
-            with Horizontal(id="account"):
-                yield line(id="youtube")
-                yield button("A AUTO OFF", "auto",
-                             tooltip="Verify, erase clips + flash, render and publish publicly")
+            yield line(id="youtube")
         with Horizontal(id="body"):
-            with Vertical(id="left"):
-                with Vertical(id="import"):
-                    yield button("▸ IMPORT", "import-title")
-                    with Vertical(id="import-room"):
-                        for device in ImportDevice:
-                            yield SyncControl(partial(self.activate_sync, device), partial(self.paint_device, device),
-                                              id=f"{device.name.lower()}-line", classes="device", markup=False)
-                        yield line(id="import-result")
-                        with Horizontal(id="import-options"):
-                            yield Checkbox("Erase originals", s.erase, id="default-erase", compact=True)
-                            yield button("i  Import", "import-now")
-                            yield button("Eject", "eject")
-                yield Rows(("",) * len(WIDE_WIDTHS), [], widths=WIDE_WIDTHS, id="flights")
-            yield VerticalScroll(id="detail", can_focus=False)
-        yield Horizontal(button("g  GO", "go"), id="actions")
+            yield Rows(("",) * (len(LIST_COLUMNS) + 1), [], widths=self.list_columns, id="flights")
+            with Vertical(id="right"):
+                yield button("", "go")
+                yield VerticalScroll(id="detail", can_focus=False)
         yield line(id="event-last")
         yield RichLog(id="event-log", max_lines=EVENT_LIMIT, min_width=1, wrap=True, auto_scroll=False)
-        yield Footer(compact=True, show_command_palette=False)
+        yield line(id="keys")
 
     async def on_mount(self):
         self.query_one("#event-log").display = False
-        self.query_one("#flights").focus()
+        self.focus_list()
         self.station.start()
         self.station.tick()
         await self.redraw()
@@ -345,10 +343,9 @@ class GroundStationApp(ClipViews, App[None]):
             return
         typing = isinstance(self.focused, FIELDS)  # the panel stays on what the user edits
         connected = {device for device in ImportDevice if s.connected(device)}
-        if connected - self.connected and not (self.panel or self.wide or s.importing or typing):
+        if connected - self.connected and not (self.panel or self.wide or s.importing or typing
+                                               or self.mode == "settings" and self.zone == "panel"):
             self.open_import()
-            # The user may be pressing I to open it. That press must not import, and erase, right away.
-            self.go_guard = monotonic() + GO_GUARD_SECONDS
         self.connected = connected
         if self.saving_links and "link" not in s.working:
             self.saving_links = False
@@ -357,7 +354,7 @@ class GroundStationApp(ClipViews, App[None]):
         if not typing:
             self.follow_jobs()
         if self.wide and not self.live_record:
-            self.set_wide(False)
+            self.show_zone("list")
         if not s.batch:
             if self.panel == "review":
                 s.prepare_publish(next((r for r in self.publish_batch if r.status == Status.RENDERED), None))
@@ -400,7 +397,7 @@ class GroundStationApp(ClipViews, App[None]):
             self.focus_name = records[0].name
             if records[0].status == Status.LINK and s.can_link(records[0]):
                 self.panel = "link"
-                self.go_guard = monotonic() + GO_GUARD_SECONDS
+                self.guard_go()
                 s.inspect_links(records[0])
             else:
                 self.follow_import = False
@@ -411,27 +408,168 @@ class GroundStationApp(ClipViews, App[None]):
         return [r for r in self.station.recordings if (r.source.folder if r.source else r.folder) in folders]
 
     def open_import(self):
-        self.import_open = True
-        self.query_one("#import-title").focus(scroll_visible=False)
-
-    def fold_import(self):
-        self.import_open = False
-        self.query_one("#flights").focus(scroll_visible=False)
+        """Go to the import. The focus reaches its button once it can import, so Enter is enough."""
+        self.panel, self.focus_name = "", IMPORT_ROW
+        self.wide = False
+        self.guard_go()
+        self.show_zone("panel")
 
     def show_import_row(self):
         self.panel, self.follow_import, self.focus_name = "", True, IMPORT_ROW
-        self.fold_import()
 
-    def set_wide(self, wide):
-        self.wide = wide
-        self.query_one("#go" if wide else "#flights").focus(scroll_visible=False)
-        self.query_one("#left").display = not wide
+    def guard_go(self):
+        """The main action changes by itself. A key that the user is pressing now must not import, erase or publish."""
+        self.go_guard = monotonic() + GO_GUARD_SECONDS
+
+    # The two sides and the cursor
+
+    @property
+    def one_panel(self):
+        return self.size.width < TWO_PANELS
+
+    @property
+    def too_small(self):
+        return self.size.width < MIN_COLUMNS or self.size.height < MIN_ROWS
+
+    @property
+    def list_width(self):
+        return next((LIST_WIDTHS[limit] for limit in (ROOMY, TWO_PANELS) if self.size.width >= limit), self.size.width)
+
+    @property
+    def list_columns(self):
+        """Widths of the columns. The state gets what the others leave."""
+        return (*LIST_COLUMNS, max(0, self.list_width - sum(LIST_COLUMNS) - LIST_EDGES))
+
+    def on_resize(self):
+        # Textual runs this before its own handler, thus self.size is still the size before
+        self.call_next(self.follow_size)
+
+    def follow_size(self):
+        if self.query("#right"):  # the first size can come before the widgets
+            self.show_zone(self.zone)
+
+    def show_zone(self, zone):
+        """Show the side that gets the focus. Without a focus, `draw` then puts it there."""
+        table, right = self.query_one("#flights"), self.query_one("#right")
+        moves = zone != self.zone
+        self.zone = zone
+        self.wide = self.wide and zone == "panel"  # the list takes its place back
+        self.screen_stack[0].set_class(self.too_small, "-tiny")
+        table.styles.width = self.list_width
+        table.display = not self.wide and (zone == "list" or not self.one_panel)
+        right.display = zone == "panel" or not self.one_panel
+        if moves and not isinstance(self.screen, ModalScreen):
+            self.screen.set_focus(None)
+
+    def focus_list(self):
+        self.show_zone("list")
+        self.cursor_to(self.query_one("#flights"))
+
+    @property
+    def controls(self):
+        """What the cursor can reach in the panel, from top to bottom."""
+        detail = self.query_one("#detail")
+        return [w for w in self.query_one("#right").query("*") if w.focusable and w.display and w is not detail
+                and not isinstance(w.parent, Select)]
+
+    def focus_panel(self):
+        """Go to the main action, or else to the first control. A panel without any keeps the focus itself."""
+        self.show_zone("panel")
+        go, detail = self.query_one("#go"), self.query_one("#detail")
+        if go.focusable:
+            target = go
+        elif self.mode in GO_FIRST or not self.controls:
+            detail.can_focus = True
+            target = detail
+        else:
+            target = self.controls[0]
+        self.cursor_to(target)
+
+    def cursor_to(self, widget, scroll=False):
+        # Not widget.focus(), which acts later: `draw` must know at once that something has the focus.
+        self.screen.set_focus(widget, scroll_visible=scroll)
 
     def on_descendant_focus(self, event: events.DescendantFocus):
-        if event.widget.id == "flights":
-            self.import_open = False
-        if isinstance(event.widget, FIELDS) or isinstance(event.widget.parent, Select):
+        widget, detail = event.widget, self.query_one("#detail")
+        if widget is not detail:
+            detail.can_focus = False
+        if widget.id == "flights":
+            self.zone = "list"
+        elif self.query_one("#right") in widget.ancestors:
+            self.zone = "panel"
+        if isinstance(widget, FIELDS) or isinstance(widget.parent, Select):
             self.follow_import = False
+
+    def can_move(self, key):
+        """An arrow moves the cursor, unless the control under it needs this arrow."""
+        widget = self.focused
+        if widget is None or self.query_one("#right") not in widget.ancestors:
+            return widget is not None and widget.id == "flights" and key in ("left", "right")
+        if isinstance(widget.parent, Select):  # its open list
+            return False
+        if isinstance(widget, Input):
+            return key in ("up", "down") or key == "left" and widget.cursor_position == 0
+        if isinstance(widget, TextArea):
+            return {"up": widget.cursor_at_first_line, "down": widget.cursor_at_last_line,
+                    "left": widget.cursor_location == (0, 0)}.get(key, False)
+        if isinstance(widget, DataTable):
+            return {"up": widget.cursor_row <= 0, "down": widget.cursor_row >= widget.row_count - 1}.get(key, True)
+        if widget.id == "detail":  # it scrolls
+            return key == "left" or key == "down" and bool(self.controls)
+        return True
+
+    async def action_move(self, key):
+        if self.focused.id == "flights":
+            if key == "right" and self.unfolds or key == "left" and self.folds:
+                self.fold()
+            elif key == "right":
+                self.focus_panel()
+            elif parent := self.parent_line:
+                self.focus_name = parent
+        elif target := self.neighbour(key):
+            self.cursor_to(target, scroll=True)
+            if isinstance(target, DataTable) and target.id != "crashes":  # a crash that is selected stays selected
+                target.move_cursor(row=0 if key == "down" else target.row_count - 1)
+        elif key == "left":
+            self.focus_list()
+        await self.redraw()
+
+    def neighbour(self, key):
+        """The nearest control in this direction."""
+        here = self.focused.region
+        others = [(w, w.region) for w in self.controls if w is not self.focused]
+        if key in ("left", "right"):
+            side = -1 if key == "left" else 1
+            row = [(abs(r.x - here.x), i) for i, (_, r) in enumerate(others) if r.y == here.y and (r.x - here.x) * side > 0]
+        else:
+            side = -1 if key == "up" else 1
+            row = [(abs(r.y - here.y), abs(r.x - here.x), i) for i, (_, r) in enumerate(others) if (r.y - here.y) * side > 0]
+        return others[min(row)[-1]][0] if row else None
+
+    def key_hints(self, can_go):
+        """The keys that work now, the most useful first."""
+        focused = self.focused
+        if isinstance(focused, FIELDS):
+            hints = [("↑↓", "Move"), ("Esc", "Done")]
+        elif self.zone == "panel":
+            enter = "Open" if isinstance(focused, Select) else "Tick" if isinstance(focused, Checkbox) else "Do it"
+            hints = [("↑↓", "Move"), ("Enter", enter), ("Esc", "Close") if self.panel else ("←", "Back to the list")]
+        else:
+            hints = [("↑↓", "Move"), ("→", "Unfold" if self.unfolds else "Open")]
+            if self.folds or self.parent_line:
+                hints.append(("←", "Fold" if self.folds else "Up"))
+        if not isinstance(focused, FIELDS):
+            names = {"space": "Space", "all": "Ctrl+A"}
+            if can_go:
+                hints.append(("g", "Go"))
+            hints += [(names.get(key, key), label) for key, (label, _) in self.context_actions().items()]
+        text, last = Text(), Text(" ?", f"bold {AMBER}").append(" Keys", MUTED)
+        for key, label in hints:
+            hint = Text(f" {key}", f"bold {AMBER}").append(f" {label} ", MUTED)
+            if text.cell_len + hint.cell_len + last.cell_len > self.size.width - 2:
+                break
+            text.append_text(hint)
+        return text.append_text(last)
 
     @property
     def todo(self):
@@ -444,16 +582,31 @@ class GroundStationApp(ClipViews, App[None]):
         return sorted((r for r in self.station.recordings if r.status == Status.PUBLISHED), key=lambda r: -r.number)
 
     @property
-    def import_row(self):
-        """An import has its own line until its flight is in the library."""
+    def sections(self):
+        """The titles in the list, with their name and what they hold."""
+        sections = {FLIGHTS_ROW: ("TO DO", self.todo), TODO_ROW: ("SHORTS TO DO", self.desk.todo),
+                    COMPILATIONS_ROW: ("COMPILATIONS", self.desk.compilations), PUBLISHED_ROW: ("PUBLISHED", self.published)}
+        return {key: value for key, value in sections.items() if value[1] or key == FLIGHTS_ROW}
+
+    fixed_rows = IMPORT_ROW, SETTINGS_ROW
+
+    @property
+    def section(self):
+        """The title under the cursor."""
+        name = self.focus_name
+        return name if name in SECTION_ROWS and name in self.sections else ""
+
+    @property
+    def landing(self):
+        """An import runs, or its flight is not in the library yet."""
         s = self.station
-        return s.importing or bool(self.follow_import and s.import_job.done and s.import_job.folders
+        return s.importing or bool(self.follow_import and s.import_job and s.import_job.done and s.import_job.folders
                                    and not self.imported_records)
 
     @property
     def record(self):
         """The flight on screen."""
-        if self.focus_name == IMPORT_ROW and self.import_row or self.clip_item or self.on_todo:
+        if self.focus_name in self.fixed_rows or self.section or self.clip_item:
             return None
         if self.member:
             return self.member
@@ -465,7 +618,14 @@ class GroundStationApp(ClipViews, App[None]):
         """Key of the line whose panel is on screen."""
         if item := self.clip_item:
             return item.key
-        return self.focus_name if self.on_todo else self.record.name if self.record else ""
+        if self.section or self.focus_name == SETTINGS_ROW:
+            return self.focus_name
+        return self.record.name if self.record else IMPORT_ROW
+
+    @property
+    def shown_line(self):
+        """Key of the line under the cursor. A short can have two lines, and so can a flight with a compilation."""
+        return self.focus_name if self.clip_item or self.member else self.subject
 
     @property
     def live_record(self):
@@ -497,15 +657,15 @@ class GroundStationApp(ClipViews, App[None]):
             return "config"
         if self.panel:
             return self.panel
-        if self.import_open and s.clips and not s.importing:
-            return "clips"
+        if self.focus_name == SETTINGS_ROW:
+            return "settings"
         if item := self.clip_item:
             return "short" if isinstance(item, ClipRecord) else "compilation"
-        if self.on_todo:
-            return "todo"
+        if self.section:
+            return "todo" if self.on_todo else "section"
         if self.record:
             return "flight"
-        return "importing" if self.import_row else "empty"
+        return "importing" if self.landing else "import"
 
     def layout_key(self):
         s, mode = self.station, self.mode
@@ -517,12 +677,16 @@ class GroundStationApp(ClipViews, App[None]):
             return mode, s.damage and (s.damage.name, len(s.damage.crashes)), s.damage_error, "damage" in s.working
         if mode == "settings":
             return (mode, s.authorized, s.youtube.detail, s.playlist_label, tuple(s.playlists.items()),
-                    s.cfg.overlay_style, s.cfg.trim_idle, s.auto_render, "account" in s.working)
+                    s.cfg.overlay_style, s.cfg.trim_idle, s.auto_render, s.auto, "account" in s.working)
+        if mode == "import":
+            return mode, bool(s.clips)
+        if mode == "section":
+            return mode, self.section
         if mode == "review":
             return mode, tuple((r.name, r.status, r.visibility) for r in self.publish_batch)
         if mode == "flight":
             r = self.record
-            return (mode, r.name, r.status, r.sync_failed, bool(r.trace), r.trace.has_replay, self.show_preview(r),
+            return (mode, r.name, r.status, self.one_panel, r.sync_failed, bool(r.trace), r.trace.has_replay, self.show_preview(r),
                     id(r.preview), r.pending, bool(s.batch), s.auto, s.can_link(r), self.archive_target is r,
                     s.can_damage(r), len(s.crashes(r)), r.publish.error if r.publish else "", *self.shorts_key(r))
         if mode in ("short", "compilation"):
@@ -553,6 +717,7 @@ class GroundStationApp(ClipViews, App[None]):
             await self.draw()
 
     async def draw(self):
+        self.follow_cursor()
         key = self.layout_key()
         if key != self.body_key:
             detail, place = self.query_one("#detail"), (key[0], self.subject)
@@ -561,10 +726,8 @@ class GroundStationApp(ClipViews, App[None]):
             held = self.hold_focus() if inside and same else None
             scroll = detail.scroll_y if same else 0
             self.body_key, self.body_place = key, place
-            if entering or inside:
-                # Leave the widgets that go away, on a side that keeps the import section as it is.
-                self.query_one("#go" if self.wide else "#import-title" if self.import_open else "#flights").focus(
-                    scroll_visible=False)
+            if inside:
+                self.screen.set_focus(None)  # leave the widgets that go away. No key can arrive before the end of this method
             await detail.remove_children()
             if not self.is_running:
                 return
@@ -579,23 +742,27 @@ class GroundStationApp(ClipViews, App[None]):
             self.call_after_refresh(detail.scroll_to, y=scroll, animate=False)
             for id in [id for id in self.painted if id not in STATIC_LINES]:
                 del self.painted[id]
-            target = {"link": "#logs", "damage": "#crashes", "clips": "#clips",
-                      "settings": entering and "#authorize"}.get(key[0])  # a change of a setting must not move the cursor
-            if target and (table := self.query_one_optional(target)) and (key[0] != "clips" or len(self.station.clips) > 1):
-                if key[0] == "damage":
+            table = self.query_one_optional(PANEL_TABLES[self.panel]) if self.panel in PANEL_TABLES else None
+            if table:
+                if self.panel == "damage":
                     table.move_cursor(row=self.station.damage.index)
-                table.focus(scroll_visible=False)
+                self.show_zone("panel")
+                self.cursor_to(table)
             elif held:
                 held()
+            elif entering and self.panel:
+                self.show_zone("panel")
+            self.follow_cursor()
             if key != self.layout_key():
                 self.body_key = None
                 return
         self.paint_header()
-        self.paint_import()
         self.paint_flights()
         caption, action = self.go_state()
-        self.set_label("go", f"g  {caption}")
-        self.query_one("#go").disabled = action is None or self.station.stopping
+        go = self.query_one("#go")
+        go.display = bool(caption)
+        self.set_label("go", f"▶ {caption}" if action else caption)
+        go.disabled = action is None or self.station.stopping
         s = self.station
         message = s.flow_error or s.events[-1]
         if s.auto and not s.auto_job:
@@ -604,10 +771,19 @@ class GroundStationApp(ClipViews, App[None]):
         if self.log_open and self.log_count != s.event_count:
             self.paint_events()
         self.paint_detail()
-        actions = self.context_actions()
-        if actions != self.shown_actions:
-            self.shown_actions = actions
-            self.refresh_bindings()
+        self.paint_focus()
+        self.set_text("keys", self.key_hints(action is not None))
+
+    def paint_focus(self):
+        """Never leave the user without a cursor."""
+        if self.too_small:
+            self.set_text("too-small", Text("The window is too small.\n", f"bold {AMBER}").append(
+                f"Now {self.size.width}×{self.size.height}. It needs {MIN_COLUMNS}×{MIN_ROWS}. The jobs go on.", MUTED), layout=True)
+        elif self.focused is None:
+            self.focus_panel() if self.zone == "panel" else self.focus_list()
+        elif self.focused.id == "detail" and (self.query_one("#go").focusable or self.controls and self.mode not in GO_FIRST):
+            self.guard_go()
+            self.focus_panel()
 
     def hold_focus(self):
         """Remember the widget that has the focus, before its panel is built again. Return what gives the focus back.
@@ -623,7 +799,7 @@ class GroundStationApp(ClipViews, App[None]):
         def give_back():
             after = self.query_one_optional(f"#detail #{before.id}")
             if after is not None and after.focusable:
-                after.focus(scroll_visible=False)
+                self.cursor_to(after)
                 if isinstance(after, FIELDS):
                     after.selection = before.selection
 
@@ -638,15 +814,8 @@ class GroundStationApp(ClipViews, App[None]):
         self.set_text("warning", Text(f"! {warning}" if warning else "", f"bold {RED if erasing else AMBER}"), layout=True)
         working = bool(s.working.keys() & {"account", "publish", "preview"})
         symbol, color = ("◆", AMBER) if working else ("●", GREEN) if s.authorized else ("○", MUTED)
-        self.set_text("youtube", Text(f"{symbol} {'YT' if self.narrow else 'YouTube'}", f"bold {color}"), layout=True)
-        auto = self.query_one("#auto", Button)
-        self.set_label("auto", "A AUTO ON" if s.auto else "A AUTO OFF")
-        auto.set_class(s.auto, "on")
-        auto.disabled = not self.can_toggle_auto()
-
-    @property
-    def narrow(self):
-        return self.size.width < WIDE_COLUMNS
+        self.set_text("youtube", Text("AUTO ON   " if s.auto else "", f"bold {GREEN}").append(
+            f"{symbol} YouTube", f"bold {color}"), layout=True)
 
     def can_toggle_auto(self):
         s = self.station
@@ -736,8 +905,7 @@ class GroundStationApp(ClipViews, App[None]):
         live = s.connected(device)
         symbol = "○" if not live else "●" if color in (GREEN, MUTED) else "◆"
         text = Text(f" {symbol}", GREEN if live and symbol == "●" else color).append(f" {SYNC_NAMES[device]:<8}", "bold")
-        if not self.narrow or fraction is None:
-            text.append(f"{detail:<17}", MUTED)
+        text.append(f"{detail:<17}", MUTED)
         if action and (control.is_mouse_over or control.has_focus):
             state, color = f"{SYNC_SYMBOLS[action]} Press to {action}", OSD_WHITE
         if fraction is not None:
@@ -763,32 +931,17 @@ class GroundStationApp(ClipViews, App[None]):
 
     def paint_import(self):
         s = self.station
-        title = Text().append("▾ IMPORT" if self.import_open else "▸ IMPORT")
-        if not self.import_open and not s.importing:
-            for device in ImportDevice:
-                _, fraction, _, _ = self.device_state(device)
-                if fraction is not None and s.connected(device):
-                    title.append("   " if len(title) < 9 else " · ", MUTED).append(
-                        f"{SYNC_NAMES[device]} " + ("✓" if fraction >= 1 else f"{fraction:.0%}"),
-                        GREEN if fraction >= 1 else AMBER)
-        self.set_label("import-title", title)
-        self.query_one("#import").set_class(self.import_open, "open")
-        self.query_one("#import-room").display = self.import_open
-        if not self.import_open:
-            return
         for device in ImportDevice:
             self.paint_device(device)
-        result = self.import_result()
-        self.set_text("import-result", result, layout=True)
-        frozen = s.auto or s.importing
+        self.set_text("import-result", self.import_result(), layout=True)
         option = self.query_one("#default-erase", Checkbox)
         with option.prevent(Checkbox.Changed):
             option.value = s.auto or s.erase
-        option.disabled = frozen or not s.cfg
-        now = self.query_one("#import-now", Button)
-        self.set_label("import-now", f"i  {import_caption(s, s.plan)}")
-        now.disabled = frozen or not s.can_import
+        option.disabled = s.auto or not s.cfg
         self.query_one("#eject", Button).display = s.can_eject  # also while paused: the way to take the card out early
+        if clips := self.query_one_optional("#clips", Rows):
+            clips.change(self.clip_rows())
+            self.query_one("#picture", Thumbnail).show(s.clip_picture(s.clips[min(clips.cursor_row, len(s.clips) - 1)]))
 
     # The list of flights
 
@@ -832,64 +985,91 @@ class GroundStationApp(ClipViews, App[None]):
         return Text(name, color)
 
     def import_state(self):
+        """What the line of the import says: its progress, or the copies of the devices."""
         s = self.station
-        for device, name in ((ImportDevice.CARD, "SD card"), (ImportDevice.DRONE, "drone")):
+        if not self.landing:
+            states = {device: self.device_state(device) for device in ImportDevice if s.connected(device)}
+            if not states:
+                return Text("No device", MUTED)
+            return Text(" ").join(
+                Text(device.name.title() + ("" if fraction is None else " ✓" if fraction >= 1 else f" {fraction:.0%}"),
+                     color if color != MUTED or not s.can_import else GREEN)
+                for device, (_, fraction, _, color) in states.items())
+        for device in ImportDevice:
             if s.lanes[device].phase == Phase.ERASING:
-                return Text(f"Erasing {name}", RED)
+                return Text(f"Erasing {device.name.lower()}", RED)
         if not s.armed:
             return Text("Importing", AMBER)
-        copies = [100 * self.device_state(device)[1] for device in ImportDevice if self.device_state(device)[1] is not None]
+        copies = [100 * done for device in ImportDevice if (done := self.device_state(device)[1]) is not None]
         return Text(f"Copying {min(copies, default=0):.0f}%", AMBER)
+
+    def settings_state(self):
+        s = self.station
+        if s.auto:
+            return Text("AUTO ON", GREEN)
+        return Text(s.playlist_label, MUTED) if s.authorized else Text("Sign in", AMBER)
 
     def flight_rows(self):
         def row(key, tick, name, seconds, number, state, color=""):
-            cells = (tick, Text(name, color), Text(f"{duration(seconds):>6}", color), Text(number, color), state)
-            return key, (*cells[:2], state) if self.narrow else cells
+            return key, (tick, Text(name, color), Text(f"{duration(seconds):>6}", color), Text(number, color), state)
 
-        def section(key, title=""):
-            return SECTION + key, tuple(Text(title if i == 1 else "", f"bold {MUTED}")
-                                        for i in range(len(NARROW_WIDTHS if self.narrow else WIDE_WIDTHS)))
+        def title(key, name, state="", count=""):
+            return key, ("", Text(name, "bold"), "", Text(count, MUTED), state)
 
         def name(r):
             return (self.fold_mark(r.name) if self.shorts_of(r) else "  ") + self.flight_name(r)
 
-        rows = [section("todo", "TO DO")]
-        if self.import_row:
-            job = self.station.import_job
-            lengths = [clip.seconds for clip in job.plan.clips]
-            rows.append(row(IMPORT_ROW, "", "  " + time_label(job.started), None if None in lengths else sum(lengths), "",
-                            self.import_state()))
-        for r in self.todo:
-            tick = checked(r.selected) if r.status in TICKABLE else "!" if r.status in (
-                Status.FAILED, Status.PROBLEM, Status.LINK) else ""
-            rows.append(row(r.name, tick, name(r), r.seconds,
-                            f"#{r.number}" if r.number else "", self.flight_state(r)))
-            rows += self.short_rows(r, row)
-        if len(rows) == 1:
-            rows.append(section("none", "  No flights" if self.desk.todo else "  Nothing to do"))
-        if self.desk.todo:
-            rows += [section("gap-shorts"), *self.todo_rows(row)]
-        if self.desk.compilations:
-            rows += [section("gap-compilations"), section("compilations", "COMPILATIONS"), *self.compilation_rows(row)]
-        if published := self.published:
-            rows += [section("gap"), section("published", "PUBLISHED")]
-            for r in published:
-                rows.append(row(r.name, checked(r.selected) if r.media else "", name(r), r.seconds, f"#{r.number}",
-                                self.flight_state(r), MUTED))
-                rows += self.short_rows(r, row)
+        def flights(records):
+            for r in records:
+                done = r.status == Status.PUBLISHED
+                tick = checked(r.selected) if self.tickable(r) else "!" if r.status in (
+                    Status.FAILED, Status.PROBLEM, Status.LINK) else ""
+                yield row(r.name, tick, name(r), r.seconds, f"#{r.number}" if r.number else "", self.flight_state(r),
+                          MUTED if done else "")
+                yield from self.short_rows(r, row)
+
+        lines = {FLIGHTS_ROW: flights, TODO_ROW: lambda _: self.todo_rows(row),
+                 COMPILATIONS_ROW: lambda _: self.compilation_rows(row), PUBLISHED_ROW: flights}
+        rows = [title(IMPORT_ROW, "  IMPORT", self.import_state())]
+        for key, (label, items) in self.sections.items():
+            folded = key in self.folded
+            state = "" if items else "Nothing to do"
+            if key == TODO_ROW:
+                missing = sum(not clip.path for clip in items)
+                state = f"{missing} to render" if missing else "All rendered"
+            rows.append(title(key, ((FOLDED if folded else UNFOLDED) if items else "  ") + label,
+                              Text(state, MUTED), f"{len(items):>4}" if items else ""))
+            if not folded:
+                rows += lines[key](items)
+        rows.append(title(SETTINGS_ROW, "  SETTINGS", self.settings_state()))
         return rows
+
+    def follow_cursor(self):
+        """Go to the line where the user moved the cursor since the last paint.
+
+        The message of the table can come after the next paint or the next key. Without this the paint puts the cursor back,
+        thus the arrow is lost, and the key acts on the line before.
+        """
+        table = self.query_one("#flights", Rows)
+        if table.has_focus and self.placed and self.placed[0] == self.shown_line and self.placed[1] != table.cursor_row:
+            self.focus_name, self.follow_import = table.names[table.cursor_row], False
+            if self.panel == "damage":  # the crashes of the other flight
+                self.close_panel()
 
     def paint_flights(self):
         table = self.query_one("#flights", Rows)
-        rows, widths = self.flight_rows(), NARROW_WIDTHS if self.narrow else WIDE_WIDTHS
+        widths = self.list_columns
         resized = table.widths != widths
         if resized:
-            table.widths, table.headings = widths, ("",) * len(widths)
-        table.change(rows, columns=resized)
-        r = self.record
-        name = self.focus_name if self.clip_item or self.member or self.on_todo else r.name if r else IMPORT_ROW
-        if name in table.names and table.names.index(name) != table.cursor_row:
-            table.move_cursor(row=table.names.index(name))
+            table.widths = widths
+        table.change(self.flight_rows(), columns=resized)
+        name = self.shown_line
+        if name in table.names:
+            if table.names.index(name) != table.cursor_row:
+                table.move_cursor(row=table.names.index(name))
+        else:  # the station moved to a line that its title hides
+            self.folded.discard(self.parent_line)
+        self.placed = name, table.cursor_row
 
     # The panel on the right: one *_view method for each mode
 
@@ -899,13 +1079,23 @@ class GroundStationApp(ClipViews, App[None]):
         if s.config_error:
             yield button("Reload", "reload", classes="gap")
 
-    def empty_view(self):
-        yield line("Plug in the drone or the SD card to import a flight.", classes="muted")
+    def import_view(self):
+        yield line(id="import-result")
+        for device in ImportDevice:
+            yield SyncControl(partial(self.activate_sync, device), partial(self.paint_device, device),
+                              id=f"{device.name.lower()}-line", classes="device", markup=False)
+        yield Checkbox("Erase originals", self.station.erase, id="default-erase", compact=True, classes="gap")
+        yield button("Eject the SD card", "eject")
+        if self.station.clips:
+            yield line("ON THE SD CARD", classes="section gap")
+            yield Rows(("", "Clip", "Time", "Size", "Status"), self.clip_rows(), widths=(1, 12, 5, 7, 8), id="clips")
+            yield Thumbnail(id="picture", classes="gap")
 
-    def clips_view(self):
-        yield line("ON THE SD CARD", classes="section")
-        yield Rows(("", "Clip", "Time", "Size", "Status"), self.clip_rows(), widths=(1, 12, 5, 7, 8), id="clips")
-        yield Thumbnail(id="picture", classes="gap")
+    def section_view(self):
+        yield line(self.sections[self.section][0], classes="section")
+        yield line({FLIGHTS_ROW: "Space ticks a flight. The main action then handles only the ticked ones.",
+                    COMPILATIONS_ROW: "Tick published flights and press M to make another one.",
+                    PUBLISHED_ROW: "Space ticks a flight for a compilation."}[self.section], classes="muted gap")
 
     def clip_rows(self):
         return [(str(c.path), (checked(c.selected), c.name, duration(c.seconds), f"{c.size / 1e6:.0f} MB",
@@ -932,14 +1122,17 @@ class GroundStationApp(ClipViews, App[None]):
         yield Checkbox("Trim idle", s.trim_for(), id="default-trim", compact=True)
         yield Checkbox("Render on import", s.auto_render, id="auto-render", compact=True)
         yield button("Add tracks", "add-music", classes="gap", disabled="music" in s.working)
-        yield button("Close", "close-panel", classes="gap")
+        yield line("AUTO", classes="section gap")
+        yield button("Turn Auto off" if s.auto else "Turn Auto on…", "auto", disabled=not self.can_toggle_auto())
+        yield line("Imports, ERASES the card and the flash, renders and publishes each flight.", classes="muted")
 
     def review_view(self):
         """Show what the next G uploads, with the number that each video should get."""
         yield line(id="review-title", classes="section")
-        for i, _ in enumerate(self.publish_batch):
-            yield Horizontal(Thumbnail(id=f"review-image-{i}"), line(id=f"review-{i}"), classes="review")
-        yield line("Space leaves a flight out. Esc goes back.", classes="muted gap")
+        for i, r in enumerate(self.publish_batch):
+            keep = Checkbox("Publish", True, compact=True, classes="keep")
+            keep.owner = r.name
+            yield Horizontal(Thumbnail(id=f"review-image-{i}"), Vertical(line(id=f"review-{i}"), keep), classes="review")
 
     def flight_view(self):
         s, r = self.station, self.record
@@ -950,7 +1143,10 @@ class GroundStationApp(ClipViews, App[None]):
                 yield RenderPreview(r, id="render-preview")
             elif r.trace:
                 yield SyncScope(r, id="sync-scope")
-            yield Horizontal(secondary("Stop render", "stop-render"), button("v  Full width", "watch"), classes="buttons")
+            with Horizontal(classes="buttons"):
+                yield secondary("Stop render", "stop-render")
+                if not self.one_panel:
+                    yield button("v  Full width", "watch")
             return
         if r.status == Status.PUBLISHING:
             yield line(id="pipeline", classes="gap")
@@ -978,7 +1174,6 @@ class GroundStationApp(ClipViews, App[None]):
             yield line(id="flight-info", classes="gap")
         with Horizontal(classes="buttons"):
             if r.status == Status.PUBLISHED:
-                yield secondary("o  Open", "open")
                 yield secondary("Copy link", "copy")
             elif "reroll" in self.offered:
                 yield secondary("r  Render again", "reroll")
@@ -1011,14 +1206,13 @@ class GroundStationApp(ClipViews, App[None]):
         return Text(r.problem if r.status == Status.PROBLEM else r.render.error, RED)
 
     def remedies(self, r):
-        """The useful actions for a flight that cannot go on, the best one first."""
+        """The useful actions for a flight that cannot go on, after the main one."""
         s = self.station
-        actions = [("k  Link logs to the clips" if r.status == Status.LINK else "k  Link other logs", "link", s.can_link(r)),
-                   ("v  Watch where the sync fails", "watch", r.trace.has_replay),
-                   ("n  Render without telemetry", "plain", r.sync_failed),
+        actions = [("v  Watch where the sync fails", "watch", r.trace.has_replay),
+                   ("n  Render without telemetry", "plain", r.sync_failed and s.can_link(r)),
                    ("d  Archive", "archive", self.archive_target is r)]
         if any(shown for _, _, shown in actions):
-            yield line("WHAT YOU CAN DO", classes="section gap")
+            yield line("OR", classes="section gap")
             for label, name, shown in actions:
                 if shown:
                     yield button(label, name)
@@ -1119,11 +1313,8 @@ class GroundStationApp(ClipViews, App[None]):
 
     def paint_detail(self):
         s, mode = self.station, self.mode
-        if mode == "clips":
-            table = self.query_one("#clips", Rows)
-            rows = self.clip_rows()
-            table.change(rows)
-            self.query_one("#picture", Thumbnail).show(s.clip_picture(s.clips[min(table.cursor_row, len(s.clips) - 1)]))
+        if mode == "import":
+            self.paint_import()
         elif mode == "importing":
             job = s.import_job
             self.set_text("flight-title", Text(time_label(job.started, True), "bold").append("  ").append_text(self.import_state()))
@@ -1267,6 +1458,8 @@ class GroundStationApp(ClipViews, App[None]):
             return "CHECK CONFIGURATION" if s.config_error else "LOADING", None
         if s.batch:
             return f"PUBLISHING  {s.batch_total - len(s.batch) + 1} / {s.batch_total}", None
+        if mode == "settings":
+            return "", None
         if s.auto:
             return (s.auto_wait or "AUTO READY") if not s.auto_job else "AUTO IN PROGRESS", None
         if self.linking:
@@ -1281,8 +1474,14 @@ class GroundStationApp(ClipViews, App[None]):
             return self.clip_go()
         if self.on_todo:
             return self.todo_go()
+        if mode == "section":
+            ready = (self.batch(RENDERABLE) or [r for r in s.recordings if r.status in RENDERABLE]
+                     if self.section == FLIGHTS_ROW else [])
+            return (f"RENDER {self.batch_label(ready, 'FLIGHT')}", partial(self.begin_render, ready)) if ready else ("", None)
+        if mode == "import":
+            return import_caption(s, s.plan), partial(self.begin_import, s.plan) if s.can_import else None
         if r is None:
-            return ("IMPORTING" if self.import_row else "NOTHING TO DO"), None
+            return "IMPORTING", None
         if r.status == Status.LINK:
             return f"LINK LOGS {self.batch_label([r])}", self.open_links if s.can_link(r) else None
         if r.status == Status.FAILED and r.sync_failed:
@@ -1338,15 +1537,15 @@ class GroundStationApp(ClipViews, App[None]):
             return actions
         if mode == "damage":
             return actions
-        if mode == "clips":
-            if not s.auto and not s.importing:
+        if mode == "import":
+            if s.clips and not s.auto:
                 actions.update(space=("Toggle", "toggle"), all=("Select all", "all"))
         elif mode in ("flight", "review") and r and self.tickable(r) and not s.batch:
             actions["space"] = ("Select", "toggle")
         if mode in ("short", "compilation"):
             actions.update(self.clip_actions())
-        if mode == "todo":
-            actions["h"] = ("Fold" if self.todo_open else "Unfold", "fold")
+        if self.section:
+            actions["h"] = ("Unfold" if self.section in self.folded else "Fold", "fold")
         if mode in ("flight", "short", "compilation") and self.compilation_flights():
             actions["m"] = ("Make a compilation", "compile")
         if mode == "flight":
@@ -1365,7 +1564,7 @@ class GroundStationApp(ClipViews, App[None]):
                     actions["r"] = ("Render again", "reroll")
             if r.link:
                 actions["o"] = ("Open on YouTube", "open")
-            if self.live_record or r.trace.has_replay:
+            if not self.one_panel if self.live_record else r.trace.has_replay:  # one panel is already as wide as it gets
                 actions["v"] = ("Watch", "watch")
             if self.archive_target is not None:
                 actions["d"] = ("Archive", "archive")
@@ -1402,6 +1601,9 @@ class GroundStationApp(ClipViews, App[None]):
         if isinstance(self.screen, ModalScreen):
             # Tab is an app action too. Dialogs need it to reach their buttons.
             return action in ("focus_next", "focus_previous")
+        if self.too_small:
+            return action == "quit"
+        self.follow_cursor()
         if self.station.stopping:
             return action == "log"
         if isinstance(self.focused, FIELDS) and action in ("import", "assign", "go", "log", "help", "context", "auto"):
@@ -1409,7 +1611,9 @@ class GroundStationApp(ClipViews, App[None]):
         if action == "import":
             return not self.linking
         if action == "leave":
-            return isinstance(self.focused, FIELDS) or bool(self.panel or self.wide) or self.escape_job() is not None
+            return self.zone == "panel" or bool(self.panel or self.wide) or self.escape_job() is not None
+        if action == "move":
+            return self.can_move(parameters[0])
         if action == "assign":
             return self.linking
         if action == "context":
@@ -1422,15 +1626,11 @@ class GroundStationApp(ClipViews, App[None]):
         await self.assign_logs(digit)
 
     async def action_import(self):
-        """Import, but only once the section has shown what the import takes and erases."""
-        s = self.station
-        if not self.import_open:
-            self.panel = ""
-            if self.wide:
-                self.set_wide(False)
-            self.open_import()
-        elif s.can_import and not s.auto and monotonic() >= self.go_guard:
-            self.begin_import(s.plan)
+        """Import, but only once the panel has shown what the import takes and erases."""
+        if self.mode == "import":
+            await self.action_go()
+            return
+        self.open_import()
         await self.redraw()
 
     async def action_go(self):
@@ -1449,8 +1649,6 @@ class GroundStationApp(ClipViews, App[None]):
             self.show_import_row()
 
     def begin_render(self, records):
-        if self.import_open:
-            self.fold_import()
         self.station.start_render(records)
         if not self.station.active(Status.RENDERING):
             self.focus_name = records[0].name  # the first in the queue, to show it live
@@ -1463,10 +1661,16 @@ class GroundStationApp(ClipViews, App[None]):
         for r in self.publish_batch:
             r.selected = True
         self.panel = "review"
-        self.go_guard = monotonic() + GO_GUARD_SECONDS
+        self.guard_go()
 
     def open_settings(self):
-        self.panel = "settings"
+        """Go to the settings, or back to the line that was on screen."""
+        if self.mode == "settings":
+            self.focus_name = self.settings_from
+            self.focus_list()
+        else:
+            self.panel, self.settings_from, self.focus_name = "", self.focus_name, SETTINGS_ROW
+            self.show_zone("panel")
 
     @property
     def linking(self):
@@ -1524,7 +1728,7 @@ class GroundStationApp(ClipViews, App[None]):
         if action == "toggle":
             if self.linking:
                 await self.assign_logs()
-            elif self.mode == "clips":
+            elif self.mode == "import":
                 self.toggle_clip(self.query_one("#clips", Rows).cursor_row)
             else:
                 r.selected = not r.selected
@@ -1540,10 +1744,12 @@ class GroundStationApp(ClipViews, App[None]):
         elif action == "plain":
             self.render_plain()
         elif action == "edit":
-            self.query_one("#title").focus()
+            self.show_zone("panel")
+            self.cursor_to(self.query_one("#title"), scroll=True)
         elif action == "watch":
             if self.live_record:
-                self.set_wide(not self.wide)
+                self.wide = not self.wide
+                self.show_zone("panel" if self.wide else "list")
             else:
                 self.push_screen(SyncReplay(r))
         elif action == "archive":
@@ -1560,7 +1766,7 @@ class GroundStationApp(ClipViews, App[None]):
         elif action == "open":
             s.open(r.link)
         elif action == "settings":
-            self.panel = "" if self.panel == "settings" else "settings"
+            self.open_settings()
         await self.redraw()
 
     def open_templates(self):
@@ -1578,6 +1784,7 @@ class GroundStationApp(ClipViews, App[None]):
     async def open_links(self):
         if self.station.can_link(self.record):
             self.panel = "link"
+            self.guard_go()
             self.station.inspect_links(self.record)
             await self.redraw()
 
@@ -1674,14 +1881,18 @@ class GroundStationApp(ClipViews, App[None]):
         return "publication" if s.batch or r.status == Status.PUBLISHING else None
 
     async def action_leave(self):
-        if isinstance(self.focused, FIELDS):
-            self.query_one("#flights").focus(scroll_visible=False)
+        if self.wide:
+            self.show_zone("list")
+        elif self.focused and isinstance(self.focused.parent, Select):
+            self.focused.action_dismiss()  # its open list
+        elif self.panel and isinstance(self.focused, FIELDS):
+            self.focus_panel()  # one more press closes the panel
         elif self.linking:
             self.close_links()
         elif self.panel:
             self.close_panel()
-        elif self.wide:
-            self.set_wide(False)
+        elif self.zone == "panel" or self.focused and self.focused.id == "event-log":
+            self.focus_list()
         elif what := self.escape_job():
             self.stop_job(what)
         await self.redraw()
@@ -1694,16 +1905,7 @@ class GroundStationApp(ClipViews, App[None]):
 
     @on(DataTable.RowHighlighted, "#flights")
     async def row_highlighted(self, event):
-        table, key = event.data_table, event.row_key.value
-        if table.cursor_row != event.cursor_row or key not in table.names or key == self.focus_name:
-            return
-        if key.startswith(SECTION):
-            table.step(1 if event.cursor_row == 0 else -1)
-        elif table.has_focus:
-            self.focus_name, self.follow_import = key, False
-            if self.panel == "damage":  # the crashes of the other flight
-                self.close_panel()
-            await self.redraw()
+        await self.redraw()
 
     @on(DataTable.RowHighlighted, "#crashes")
     async def crash_highlighted(self, event):
@@ -1722,15 +1924,14 @@ class GroundStationApp(ClipViews, App[None]):
             self.toggle_clip(row)
         elif table.id == "logs":
             await self.assign_logs()
-        elif column is None:
-            if self.panel == "review":
-                await self.action_go()
-            elif event.row_key.value == self.fold_target():
+        elif table.id == "flights":
+            key = event.row_key.value
+            if column == 0 and (r := self.station.get(key)) and self.tickable(r):
+                r.selected = not r.selected
+            elif column is not None and (key in SECTION_ROWS or column == 1 and (self.unfolds or self.folds)):
                 self.fold()
-        elif column == 0 and (r := self.station.get(event.row_key.value)) and self.tickable(r):
-            r.selected = not r.selected
-        elif column == 1 and event.row_key.value == self.fold_target():
-            self.fold()
+            elif column is None or self.one_panel:
+                self.focus_panel()
         await self.redraw()
 
     @on(Button.Pressed)
@@ -1739,8 +1940,7 @@ class GroundStationApp(ClipViews, App[None]):
         if s.stopping:
             return
         actions = {
-            "go": self.action_go, "auto": self.action_auto, "import-now": self.action_import,
-            "import-title": self.fold_import if self.import_open else self.open_import,
+            "go": self.action_go, "auto": self.action_auto,
             "templates": self.open_templates, "authorize": partial(s.account, sign_in=True), "add-music": s.add_music,
             "eject": s.eject_card, "close-link": self.close_links, "close-panel": self.close_panel,
             "reload": s.reload, "stop-import": partial(self.stop_job, "import"),
@@ -1748,7 +1948,7 @@ class GroundStationApp(ClipViews, App[None]):
         }
         if name and self.clip_action(name):
             pass
-        elif name in ("link", "damage", "plain", "watch", "open", "reroll", "archive"):
+        elif name in ("damage", "plain", "watch", "reroll", "archive"):
             await self.action_context(name)
         elif name.startswith("part-"):
             s.damage.current.cycle(name.removeprefix("part-"))
@@ -1768,6 +1968,8 @@ class GroundStationApp(ClipViews, App[None]):
         if not event.control.is_mounted:
             return
         s, name = self.station, event.checkbox.id
+        if event.checkbox.has_class("keep") and (r := s.get(event.checkbox.owner)):
+            r.selected = event.value
         if name == "default-trim":
             s.change_config(trim_idle=event.value)
         elif name == "default-erase" and not s.auto:

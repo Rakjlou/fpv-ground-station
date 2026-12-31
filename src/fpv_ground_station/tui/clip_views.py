@@ -24,7 +24,9 @@ DEFAULT_HOURS = "24"
 MAX_HOURS = 24 * 30
 FOLDED, UNFOLDED, CHILD = "▸ ", "▾ ", "  └ "
 MEMBER = "\0member "  # starts the key of a flight under its compilation
-TODO_ROW = "\0todo"     # key of the title of the shorts to do
+# Keys of the titles in the list, which fold their lines
+FLIGHTS_ROW, TODO_ROW, COMPILATIONS_ROW, PUBLISHED_ROW = "\0flights", "\0todo", "\0compilations", "\0published"
+SECTION_ROWS = FLIGHTS_ROW, TODO_ROW, COMPILATIONS_ROW, PUBLISHED_ROW
 TODO_CLIP = "\0todo "  # starts the key of a short under this title. The same short can also be under its flight
 
 
@@ -36,7 +38,6 @@ class ClipViews:
     """Part of the app. It reads `station.desk`."""
 
     unfolded = ""          # key of the flight or compilation that shows its lines
-    todo_open = True       # the shorts to do show their lines
     hours = DEFAULT_HOURS  # between two publications
 
     @property
@@ -65,7 +66,7 @@ class ClipViews:
     @property
     def on_todo(self):
         """The cursor is on the title of the shorts to do."""
-        return self.focus_name == TODO_ROW and bool(self.desk.todo)
+        return self.section == TODO_ROW
 
     @property
     def clip_group(self):
@@ -85,7 +86,9 @@ class ClipViews:
 
     def fold_target(self):
         """The line that the fold key opens or closes: the one under the cursor, or the one that holds it."""
-        if self.on_todo or self.focus_name.startswith(TODO_CLIP):
+        if self.section:
+            return self.section
+        if self.focus_name.startswith(TODO_CLIP):
             return TODO_ROW
         item = self.clip_item
         if isinstance(item, Compilation):
@@ -98,13 +101,40 @@ class ClipViews:
     def fold(self):
         if not (key := self.fold_target()):
             return
-        if key == TODO_ROW:
-            self.todo_open, self.focus_name = not self.todo_open, key
-        elif self.unfolded == key:
+        if key in SECTION_ROWS:
+            self.folded ^= {key}
+            self.focus_name = key
+        elif not self.is_folded(key):
             self.unfolded, self.focus_name = "", key  # the lines under it are gone
         else:
             self.unfolded = key
             self.call_after_refresh(self.show_unfolded, key)
+
+    def is_folded(self, key):
+        return key in self.folded if key in SECTION_ROWS else key != self.unfolded
+
+    @property
+    def unfolds(self):
+        """The line under the cursor has lines to show."""
+        return self.fold_target() == self.subject and self.is_folded(self.subject)
+
+    @property
+    def folds(self):
+        """The line under the cursor shows its lines."""
+        return self.fold_target() == self.subject and not self.is_folded(self.subject)
+
+    @property
+    def parent_line(self):
+        """The line that holds the one under the cursor."""
+        if self.section or self.focus_name in self.fixed_rows:
+            return ""
+        if (key := self.fold_target()) and key != self.subject:
+            return key
+        if isinstance(self.clip_item, Compilation):
+            return COMPILATIONS_ROW
+        if self.record:
+            return PUBLISHED_ROW if self.record.status == Status.PUBLISHED else FLIGHTS_ROW
+        return ""
 
     def show_unfolded(self, key):
         """Scroll the list down to the lines that just appeared, but keep their parent in view."""
@@ -125,12 +155,7 @@ class ClipViews:
                       f"{cut.score:.1f}", self.clip_state(clip), figure(cut.type)[2])
 
     def todo_rows(self, row):
-        clips = self.desk.todo
-        missing = sum(not clip.path for clip in clips)
-        state = f"{missing} to render" if missing else "All rendered"
-        yield row(TODO_ROW, "", (UNFOLDED if self.todo_open else FOLDED) + "SHORTS TO DO",
-                  sum(clip.seconds for clip in clips), f"×{len(clips)}", Text(state, MUTED), f"bold {MUTED}")
-        for clip in clips if self.todo_open else ():
+        for clip in self.desk.todo:
             cut = clip.cuts[0]
             record = self.desk.flight(clip.owner)
             yield row(TODO_CLIP + clip.key, "", f"{CHILD}{clip.number} {figure(cut.type)[1].capitalize()}", clip.seconds,
@@ -224,7 +249,7 @@ class ClipViews:
         with Horizontal(classes="field"):
             yield select("clip-visibility", VISIBILITIES, self.unsent[0].visibility)
             yield button("Publish all", "publish-all")
-        with Horizontal(classes="field gap", id="releases"):
+        with Horizontal(classes="field gap"):
             yield button("Publish every", "publish-every")
             yield Input(self.hours, id="hours", compact=True, type="integer", max_length=3, select_on_focus=False)
             yield line("hours, public")
@@ -232,7 +257,6 @@ class ClipViews:
     def todo_view(self):
         yield line("SHORTS TO DO", classes="section")
         yield line(id="todo-info", classes="gap")
-        yield Horizontal(secondary("Render all", "render-all"), classes="buttons")
         if self.unsent:
             yield from self.publication_controls()
 
@@ -372,7 +396,6 @@ class ClipViews:
             if clip.path and self.desk.can_render(clip):
                 yield secondary("r  Render again", "rerender")
             if clip.link:
-                yield secondary("o  Open on YouTube", "open-clip")
                 yield secondary("Copy link", "copy-clip")
             if isinstance(item, Compilation):
                 yield from self.compilation_buttons(item)

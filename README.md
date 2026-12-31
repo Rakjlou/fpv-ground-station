@@ -152,35 +152,51 @@ You can also double-click `fpv-ground-station.cmd` on Windows or `fpv-ground-sta
 
 ![The ground station, with a flight that is ready to publish](docs/tui-flight.svg)
 
-The ground station has one screen. The list on the left has four parts:
+The ground station has one screen. The list on the left has these lines, from top to bottom:
 
-- **IMPORT**: the SD card and the drone. This part is folded when you do not use it.
+- **IMPORT**: the SD card and the drone.
 - **TO DO**: the flights that are not published, the most recent first. Each flight keeps its line from the import to YouTube.
+- **SHORTS TO DO**: the shorts that need a render or an upload. This part appears when there are some.
 - **COMPILATIONS**: the videos that join moments of several flights. This part appears when you make one.
 - **PUBLISHED**: the flights on YouTube.
+- **SETTINGS**: the account, the playlist, the options and Auto.
 
-The panel on the right shows the selected flight. Use the arrow keys or the mouse to select a flight.
-Press **G** to do the next step of the selected flight. The button at the bottom of the screen shows this step.
-Press **Space**, or click the box, to tick or clear a flight. If you ticked other flights at the same step, **G** includes them.
-The line below the button shows the last job message. Press **L** to see all messages.
-Press **S** for the settings, **?** for more keys and **Ctrl+Q** to quit.
+The panel on the right shows the selected line. The button at its top is the next step.
+
+You can do everything with these keys, or with the mouse:
+
+| Key | Action |
+| --- | --- |
+| **Up**, **Down** | Move in the list or in the panel. |
+| **Right** | Unfold the line. If it is unfolded, go into its panel. |
+| **Left** | Go back to the list. In the list, fold the line or go to its title. |
+| **Enter** | Do the action under the cursor. In the list, go into the panel. |
+| **Escape** | Close the panel or go back to the list. In the list, stop the job on the screen. |
+| **Space** | Tick a flight or a clip. |
+
+The amber bar shows where the cursor is. The last line of the screen shows the keys that work at that moment.
+The letters are shortcuts. For example, **G** does the next step from the list. If you ticked other flights at the same step, **G** includes them.
+Press **L** to see all job messages, **?** for all the keys and **Ctrl+Q** to quit.
+
+The list and the panel are side by side when the terminal has 100 columns or more. In a smaller terminal, the station shows one of them
+at a time, and the same keys go from one to the other. The station needs 72 columns and 20 rows. In a smaller window it shows a message, and the jobs continue.
 
 #### Import
 
 Connect the drone by USB and insert the DVR card. Close Betaflight Configurator if the port is in use.
-**IMPORT** opens automatically. It folds when you select a flight. You can also click its title.
+The station goes to **IMPORT** automatically, with the cursor on the import button. It does not move if you are typing or if you work in a panel.
 
 The station immediately copies each device and verifies the copy. This does not erase anything.
 Click the line of a device, or select it and press **Enter**, to pause, resume or retry the copy.
 The top of the screen shows a warning when you must not unplug the drone or remove the SD card.
 On macOS, click **Eject** to release the card. You can import a verified copy after you unplug the device.
 
-The station selects the new clips. The panel on the right shows them. Press **Space** or click a clip to change the selection.
+The station selects the new clips. The panel shows them. Press **Space** or click a clip to change the selection.
 Press **Ctrl+A** to select or clear all clips.
 
 1. Read the line above **Erase originals**. It shows what the import erases.
 2. Clear **Erase originals** to keep the originals. The station saves this setting.
-3. Press **I**, or click **Import**.
+3. Press **Enter** on **Import**. From another line, press **I** two times.
 
 You can start the import before the end of the copies. A new line in **TO DO** shows the progress.
 The station erases originals only after it verified all copies, and only on connected devices.
@@ -191,7 +207,7 @@ The render starts automatically. To prevent this, clear **Render on import** in 
 
 **Auto is off when the station opens. If you turn it on, you authorize the station to erase the originals after verification
 and to upload public videos to YouTube, until you turn it off or quit.** First, choose the account and the playlist and enable telemetry in the settings.
-Click **Auto** or press **A**, then confirm. When both devices are connected, the card holds exactly one video, this video is new,
+Then select **Turn Auto on** in the settings, or press **A**, and confirm. When both devices are connected, the card holds exactly one video, this video is new,
 and the drone has blackbox data, Auto confirms the import. It waits for verification and erases the originals,
 even if **Erase originals** is clear. Then it synchronizes, renders and publishes that flight, and waits for the next flight.
 The other flights stay untouched.
@@ -211,8 +227,7 @@ When several flights have the same date and time in the list, a suffix identifie
 
 During a render, the panel shows each step of the synchronization, then the video with its live
 telemetry. The picture comes from the source at the corresponding time after cuts. A video without logs
-shows the picture only. Press **V** to use the full width of the screen. In a narrow terminal, the telemetry
-needs the full width. After the render, press **V** to replay the synchronization. Press **Escape** to stop a render.
+shows the picture only. Press **V** to use the full width of the screen. After the render, press **V** to replay the synchronization. To stop a render, select **Stop render**, or press **Escape** in the list.
 
 If the synchronization fails, the panel shows the step that failed and what you can do: link other logs, replay the
 synchronization, render without telemetry (**N**) or archive the flight.
@@ -237,8 +252,8 @@ Press **S** to sign in and to select a playlist in the settings. Select a render
 and visibility. Press **R** to render it again.
 
 1. Press **G**. The panel shows each video that the station will send, with its title and visibility. Nothing is sent yet.
-2. Press **Space** to leave out the selected flight, or **Escape** to go back.
-3. Press **G** or **Enter** to send the videos. The default visibility is public.
+2. Clear the box of a flight to leave it out, or press **Escape** to go back.
+3. Press **Enter** on the button, or **G**, to send the videos. The default visibility is public.
 
 The station refreshes the flight number for each upload. If an edited flight number changes,
 review the edits before continuing. A failure stops the queue. Retry to finish pending steps,
@@ -253,7 +268,7 @@ The panel shows the search: the drone in its volume, one light for each type of 
 At the end, a box appears around each short. A flight can have no short.
 If a published flight has no search, select it and click **Find shorts**. The video and its logs must be in `done/`.
 
-A `▸` in the list shows that a flight has shorts. Press **H** or **Enter**, or click the `▸`, to show them. Only one line can be open.
+A `▸` in the list shows that a flight has shorts. Press **Right**, or click the `▸`, to show them. Only one line can be open.
 Each short has its own panel. Press **G** to render it, and **V** to play it. Then check its title and its visibility and press **G** to publish it.
 The full flight must be on YouTube before its shorts, because their titles contain its number.
 
@@ -266,7 +281,7 @@ The panel of the flight handles all its shorts:
   If clips are already scheduled, the new ones come after them.
 
 **SHORTS TO DO** in the list holds the shorts of all the flights that still need a render or an upload, the oldest flight first.
-A short leaves it when it is on YouTube. Select the title to use the same three buttons for all of them. **H** folds it.
+A short leaves it when it is on YouTube. Select the title to publish all of them with the same buttons. **Left** folds it.
 
 The station always shows the list of clips and their dates before it sends them. It renders the missing videos first.
 
@@ -275,7 +290,7 @@ The station always shows the list of clips and their dates before it sends them.
 ![The election of the moments of a compilation](docs/tui-compilation.svg)
 
 1. Press **Space** on each published flight that you want.
-2. Press **M**. A line appears in **COMPILATIONS**. Press **H** to show its flights.
+2. Press **M**. A line appears in **COMPILATIONS**. Press **Right** to show its flights.
 3. Set the length and press **G**. The station chooses the best moments. The panel shows this election, flight by flight.
 4. Press **G** to render the video, and **G** again to publish it.
 

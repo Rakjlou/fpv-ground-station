@@ -42,9 +42,12 @@ The launchers at the root (`fpv-ground-station.cmd`/`.ps1` for Windows, `fpv-gro
 **Ground station (`tui/`).** `station.py` runs the CLI backend in workers and applies queued updates in
 `Station.tick`. The views only display station state. `apart.py` runs the jobs that compute for long (renders, searches,
 log decoding) in a child process, because a thread that decodes a log blocks the keys. These jobs are module-level functions
-and their arguments and results are pickled. `app.py` has one screen: the foldable IMPORT section and the
-list of flights on the left, the flight under the cursor on the right. `app.mode` picks one `*_view` method for that panel,
-`layout_key` says when to build it again, and the `paint_*` methods update it on each tick. A panel that is built again keeps the focus and the text being typed. `go_state` gives the next step
+and their arguments and results are pickled. `app.py` has one screen. The list (`#flights`) is a tree that holds
+everything: IMPORT, the sections, their flights and clips, and SETTINGS. The panel (`#right`) shows the line under the cursor. `app.mode` picks one `*_view` method for that panel,
+`layout_key` says when to build it again, and the `paint_*` methods update it on each tick. A panel that is built again keeps the focus and the text being typed.
+**Every control must be reachable with the arrows alone.** `can_move` says when an arrow moves the cursor, `neighbour` finds the nearest control in the panel, `zone` is the side with the focus,
+and `paint_focus` never leaves the user without a cursor. Letters are only shortcuts. From `TWO_PANELS` columns both sides are visible, below that only the one with the focus (`show_zone`).
+A device that arrives moves the cursor to the import, except while the user types or works in a panel. `go_state` gives the next step
 of the flight, and publishing always goes through the recap (`review_view`). Config and saved state arrive before the library
 scan so device detection and sign-in can start while sources are hashed. Source digests and durations
 are cached by device, inode, size and modification time, including across link renames. The card has

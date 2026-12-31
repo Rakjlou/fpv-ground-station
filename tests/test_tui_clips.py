@@ -217,6 +217,7 @@ def test_unreadable_publications_refuse_every_upload(rig):
 @pytest.mark.parametrize("size", [(80, 24), (130, 40)])
 def test_pilot_unfolds_renders_and_publishes(rig, monkeypatch, size):
     from fpv_ground_station.tui import GroundStationApp
+    from fpv_ground_station.tui.clip_views import TODO_ROW
 
     opened = []
 
@@ -227,7 +228,7 @@ def test_pilot_unfolds_renders_and_publishes(rig, monkeypatch, size):
             app.focus_name = rig.desk.flight(FLIGHTS[0]).name
             await pilot.pause()
             assert "└ 1 Dive" in listed(app)  # in the shorts to do
-            app.todo_open = False
+            app.folded.add(TODO_ROW)
             assert "└ 1 Dive" not in listed(app)
             await pilot.press("h")
             assert "▾ 25 Dec" in listed(app) and "└ 1 Dive" in listed(app) and "└ 2 Orbit" in listed(app)
@@ -267,7 +268,7 @@ def test_pilot_handles_all_the_shorts_to_do(rig, monkeypatch):
             await until(pilot, lambda: rig.desk.shorts and rig.station.settled and rig.station.authorized)
             text = listed(app)
             assert text.index("SHORTS TO DO") < text.index("#1 Ready to render") < text.index("PUBLISHED")
-            assert "×3 3 to render" in text and "└ 1 Trick" in text
+            assert "3 3 to render" in text and "└ 1 Trick" in text
             app.focus_name = TODO_ROW
             await until(pilot, lambda: app.query("#todo-info"))
             assert app.record is None and app.go_state()[0] == "RENDER 3 SHORTS"
@@ -275,7 +276,7 @@ def test_pilot_handles_all_the_shorts_to_do(rig, monkeypatch):
             assert "└" not in listed(app) and app.focus_name == TODO_ROW
             await pilot.press("h", "g")
             await until(pilot, lambda: len(rig.made) == 3 and rig.station.settled)
-            assert app.go_state()[0] == "PUBLISH 3 SHORTS…" and app.query_one("#render-all").disabled
+            assert app.go_state()[0] == "PUBLISH 3 SHORTS…"
             clips = rig.desk.todo
             assert [(clip.owner, clip.cuts[0].start) for clip in clips] == [(FLIGHTS[0], 10), (FLIGHTS[0], 40), (FLIGHTS[1], 30)]
             rig.station.recordings.reverse()  # the order of the list of flights does not count

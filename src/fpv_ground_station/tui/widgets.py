@@ -18,7 +18,6 @@ SIDE_BY_SIDE_ASPECT = 4  # cells of width per row, so a view twice as wide as it
 # back color, since swapping the two colors gives the other half of the patterns.
 QUADRANTS = " ▘▝▀▖▌▞▛"
 QUADRANT_SPLITS = [np.array([i & 1, i & 2, i & 4, 0], bool) for i in range(len(QUADRANTS))]
-SECTION = "\0#"  # starts the key of a row that only separates others. No file name can hold it
 CLIP_COLORS = (BLUE, "#E58CFF", "#FFB37A", "#7FE0D0")
 
 
@@ -61,11 +60,15 @@ def count_label(count, noun):
 
 class Checkbox(TextualCheckbox):
     def render(self):
-        return Text(checked(self.value), GREEN if self.value else MUTED).append(" " + self.label.plain)
+        # On the amber cursor, the box takes the color of the text.
+        color = "" if self.has_focus else GREEN if self.value else MUTED
+        return Text(checked(self.value), color).append(" " + self.label.plain)
 
 
 class Rows(DataTable):
     """Make a single click select a row, even when the cursor started elsewhere."""
+
+    BINDINGS = [Binding("home", "scroll_top", show=False), Binding("end", "scroll_bottom", show=False)]  # DataTable moves the column
 
     def __init__(self, columns, rows, widths=None, **kwargs):
         super().__init__(show_row_labels=False, cursor_type="row", show_header=any(columns), **kwargs)
@@ -107,20 +110,6 @@ class Rows(DataTable):
     @property
     def names(self):
         return [key for key, _ in self.cells]
-
-    def step(self, delta):
-        """Move the cursor to the next row that is not a section, if there is one."""
-        row = self.cursor_row + delta
-        while 0 <= row < len(self.cells) and self.cells[row][0].startswith(SECTION):
-            row += delta
-        if 0 <= row < len(self.cells):
-            self.move_cursor(row=row)
-
-    def action_cursor_up(self):
-        self.step(-1)
-
-    def action_cursor_down(self):
-        self.step(1)
 
     def on_click(self, event):
         row, column = event.style.meta.get("row", -1), event.style.meta.get("column", -1)
